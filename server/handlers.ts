@@ -95,44 +95,55 @@ async function resolveTargetAgentForReply(
     }
   }
 
-  // Fallback to the best non-archived main builder agent in this workspace/directory.
-  const candidates = entries.filter(
+  // Fallback Tier 1: best non-archived main builder agent in this workspace/directory.
+  const sortCandidates = (list: typeof entries) =>
+    list.sort((a, b) => {
+      const runA =
+        a.agent.status === "running" || a.agent.status === "initializing"
+          ? 2
+          : a.agent.status !== "closed"
+            ? 1
+            : 0;
+      const runB =
+        b.agent.status === "running" || b.agent.status === "initializing"
+          ? 2
+          : b.agent.status !== "closed"
+            ? 1
+            : 0;
+      if (runA !== runB) return runB - runA;
+      return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+        a.agent.lastUserMessageAt ?? a.agent.updatedAt,
+      );
+    });
+
+  const nonAdvisoryInProject = entries.filter(
     (entry) =>
       inSameProject(entry) &&
       !entry.agent.background &&
-      !isDelegatedSubagent(entry.agent.labels) &&
       !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
       entry.agent.labels?.["brief/readonly"] !== "true",
   );
-  candidates.sort((a, b) => {
-    const runA =
-      a.agent.status === "running" || a.agent.status === "initializing"
-        ? 2
-        : a.agent.status !== "closed"
-          ? 1
-          : 0;
-    const runB =
-      b.agent.status === "running" || b.agent.status === "initializing"
-        ? 2
-        : b.agent.status !== "closed"
-          ? 1
-          : 0;
-    if (runA !== runB) return runB - runA;
-    return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
-      a.agent.lastUserMessageAt ?? a.agent.updatedAt,
-    );
-  });
-  const fallback = candidates[0];
-  if (fallback) {
-    return { id: fallback.agent.id, usedFallback: true, reason: "ok" };
+
+  const mainCandidates = sortCandidates(
+    nonAdvisoryInProject.filter((entry) => !isDelegatedSubagent(entry.agent.labels)),
+  );
+  if (mainCandidates[0]) {
+    return { id: mainCandidates[0].agent.id, usedFallback: true, reason: "ok" };
+  }
+
+  // Fallback Tier 2: if this workspace only has an agent spawned by another agent (e.g., cross-repo
+  // or dedicated worktree owner stamped with `paseo.parent-agent-id`), route replies to it.
+  const spawnedCandidates = sortCandidates([...nonAdvisoryInProject]);
+  if (spawnedCandidates[0]) {
+    return { id: spawnedCandidates[0].agent.id, usedFallback: true, reason: "ok" };
   }
 
   return {
     id: null,
     usedFallback: false,
     reason: preferredAgentId
-      ? "The asking agent was archived and no active main agent was found in this workspace."
-      : "No active main agent was found in this workspace.",
+      ? "The asking agent was archived and no active agent was found in this workspace."
+      : "No active agent was found in this workspace.",
   };
 }
 
@@ -155,6 +166,8 @@ function collectProjectSubagents(params: {
   allAgents: readonly ListedAgentEntry[];
   projectWorkspaceIds: ReadonlySet<string>;
   projectMainAgentIds: ReadonlySet<string>;
+  projectId?: string | null;
+  workspaceProjectIdById?: ReadonlyMap<string, string>;
   rootBranchName: string;
   workspaceBranchById: ReadonlyMap<string, string>;
   trackedSubagents?: ReturnType<typeof getTrackedSubagentRunsForWorkspace>;
@@ -163,6 +176,8 @@ function collectProjectSubagents(params: {
     allAgents,
     projectWorkspaceIds,
     projectMainAgentIds,
+    projectId,
+    workspaceProjectIdById,
     rootBranchName,
     workspaceBranchById,
     trackedSubagents = [],
@@ -194,9 +209,17 @@ function collectProjectSubagents(params: {
 
   for (const { agent } of allAgents) {
     if (agent.archivedAt) continue;
+    // Never list a project's own promoted main agent as a subagent.
+    if (projectMainAgentIds.has(agent.id)) continue;
     const parentId = getParentAgentId(agent.labels);
     const isSub = parentId !== null || Boolean(agent.background);
     if (!isSub) continue;
+
+    // Cross-repo spawned agents (different Paseo projectId) own their own project card, not this one.
+    if (projectId && workspaceProjectIdById && agent.workspaceId) {
+      const agentProjectId = workspaceProjectIdById.get(agent.workspaceId);
+      if (agentProjectId && agentProjectId !== projectId) continue;
+    }
 
     const inProjectWorkspace = Boolean(
       agent.workspaceId && projectWorkspaceIds.has(agent.workspaceId),
@@ -260,15 +283,16 @@ async function pickWorkspaceBuilderAgent(
   preferredAgentId?: string,
 ): Promise<{ id: string; title: string } | null> {
   const { entries } = await paseo.agents.list();
-  const candidates = entries.filter(
+  const baseCandidates = entries.filter(
     (entry) =>
       entry.agent.workspaceId === workspaceId &&
       !entry.agent.archivedAt &&
       !entry.agent.background &&
-      !isDelegatedSubagent(entry.agent.labels) &&
       !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
       entry.agent.labels?.["brief/readonly"] !== "true",
   );
+  const mainOnly = baseCandidates.filter((entry) => !isDelegatedSubagent(entry.agent.labels));
+  const candidates = mainOnly.length > 0 ? mainOnly : baseCandidates;
 
   if (preferredAgentId) {
     const exact = candidates.find((entry) => entry.agent.id === preferredAgentId);
@@ -315,17 +339,25 @@ async function loadWorkspaceBriefWithAgent(
   const allWorkspaces = listedWorkspaces.entries;
   const resolvedCwd = path.resolve(cwd);
 
+  const currentWs = allWorkspaces.find((w) => w.id === workspaceId);
+  const currentProjectId = currentWs?.projectId ?? null;
+  const workspaceProjectIdById = new Map<string, string>();
   const projectWorkspaceIds = new Set<string>([workspaceId]);
   const workspaceBranchById = new Map<string, string>();
   for (const ws of allWorkspaces) {
     if (ws.archivingAt) continue;
     const wsName = ws.name ?? ws.title ?? "";
     if (wsName) workspaceBranchById.set(ws.id, wsName);
+    if (ws.projectId) workspaceProjectIdById.set(ws.id, ws.projectId);
     if (ws.workspaceDirectory && path.resolve(ws.workspaceDirectory) === resolvedCwd) {
       projectWorkspaceIds.add(ws.id);
     }
-    if (ws.parentWorkspaceId && projectWorkspaceIds.has(ws.parentWorkspaceId)) {
-      // Include delegated child workspaces (no standalone main agent of their own).
+    if (
+      ws.parentWorkspaceId &&
+      projectWorkspaceIds.has(ws.parentWorkspaceId) &&
+      (!currentProjectId || ws.projectId === currentProjectId)
+    ) {
+      // Include same-repo delegated child workspaces (no standalone main agent of their own).
       const hasStandaloneMain = allAgents.some(
         (e) =>
           e.agent.workspaceId === ws.id &&
@@ -339,16 +371,20 @@ async function loadWorkspaceBriefWithAgent(
     }
   }
 
-  const mainCandidates = allAgents.filter(
+  const baseCandidates = allAgents.filter(
     (entry) =>
       entry.agent.workspaceId &&
       projectWorkspaceIds.has(entry.agent.workspaceId) &&
       !entry.agent.archivedAt &&
       !entry.agent.background &&
-      !isDelegatedSubagent(entry.agent.labels) &&
       !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
       entry.agent.labels?.["brief/readonly"] !== "true",
   );
+  const nonDelegatedCandidates = baseCandidates.filter(
+    (entry) => !isDelegatedSubagent(entry.agent.labels),
+  );
+  const mainCandidates =
+    nonDelegatedCandidates.length > 0 ? nonDelegatedCandidates : baseCandidates;
   mainCandidates.sort((a, b) => {
     const runA =
       a.agent.status === "running" || a.agent.status === "initializing"
@@ -375,6 +411,8 @@ async function loadWorkspaceBriefWithAgent(
     allAgents,
     projectWorkspaceIds,
     projectMainAgentIds,
+    projectId: currentProjectId,
+    workspaceProjectIdById,
     rootBranchName: payload.git.branch ?? payload.branch?.branch ?? "",
     workspaceBranchById,
     trackedSubagents,
@@ -845,14 +883,25 @@ export async function handleGetInbox(
     });
   }
 
-  // Step 2: Roll up delegated child workspaces (parentWorkspaceId pointing to an active parent
-  // AND having no standalone main agent of their own — all agents are delegated subagents with
-  // `paseo.parent-agent-id` or background helpers). Independent handoff/branch-off workspaces
-  // that have their own main agent stay top-level project cards.
+  // Step 2: Roll up same-repo delegated child workspaces (parentWorkspaceId pointing to an active
+  // parent in the SAME projectId/repo AND having no standalone main agent of their own).
+  // Cross-repo spawned workspaces (different projectId) and independent handoff/branch-off
+  // workspaces with their own main agent stay top-level project cards.
   const isDelegatedChildUnit = (unit: LoadedUnit): boolean => {
     if (!unit.parentWorkspaceId) return false;
     // If this workspace has a standalone main agent (not a delegated subagent), it is its own project.
     if (unit.inboxAgents.length > 0) return false;
+    const mappedParent = aliasToCanonicalId.get(unit.parentWorkspaceId) ?? unit.parentWorkspaceId;
+    const parentUnit = canonicalUnits.get(mappedParent);
+    if (!parentUnit) return false;
+    // Never roll a workspace from a different repo/projectId into its spawner's project card.
+    if (
+      parentUnit.canonicalWorkspace.projectId &&
+      unit.canonicalWorkspace.projectId &&
+      parentUnit.canonicalWorkspace.projectId !== unit.canonicalWorkspace.projectId
+    ) {
+      return false;
+    }
     return true;
   };
 
@@ -887,16 +936,21 @@ export async function handleGetInbox(
     }
   }
 
-  // Build workspaceId -> branchName lookup for subagent branch pills.
+  // Build workspaceId -> branchName and projectId lookups for subagent pills & cross-repo filtering.
   const workspaceBranchById = new Map<string, string>();
+  const workspaceProjectIdById = new Map<string, string>();
   for (const unit of canonicalUnits.values()) {
     for (const member of unit.mergedWorkspaces) {
       workspaceBranchById.set(member.id, unit.branchName);
+      if (member.projectId) workspaceProjectIdById.set(member.id, member.projectId);
     }
   }
   for (const ws of workspaces) {
     if (!workspaceBranchById.has(ws.id) && (ws.name || ws.title)) {
       workspaceBranchById.set(ws.id, ws.name || ws.title || "");
+    }
+    if (ws.projectId && !workspaceProjectIdById.has(ws.id)) {
+      workspaceProjectIdById.set(ws.id, ws.projectId);
     }
   }
 
@@ -1092,16 +1146,41 @@ export async function handleGetInbox(
           ? `Recent session: ${latestAgentTitle}`
           : "No Shared Brief yet. Open workspace to sync.");
 
+    // If a top-level project card has no non-parented main agent (e.g., cross-repo workspace
+    // spawned by an agent in another repo), promote its own non-background agent as primary.
+    if (mergedAgentsById.size === 0) {
+      const promoted = root.wsAgents
+        .filter(
+          (entry) =>
+            !entry.agent.background &&
+            !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
+            entry.agent.labels?.["brief/readonly"] !== "true",
+        )
+        .slice()
+        .sort((a, b) => (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+          a.agent.lastUserMessageAt ?? a.agent.updatedAt,
+        ));
+      for (const { agent } of promoted.slice(0, 6)) {
+        mergedAgentsById.set(agent.id, {
+          id: agent.id,
+          title: agent.title?.trim() || agent.provider,
+          provider: agent.provider,
+          status: agent.status,
+          isRunning: agent.status === "running" || agent.status === "initializing",
+        });
+      }
+    }
+
     const mergedAgents = Array.from(mergedAgentsById.values()).slice(0, 6);
     const primaryAgent = root.primaryAgent ?? mergedAgents[0] ?? null;
 
     // Collect every delegated subagent belonging to this project (same workspace, rolled-up
-    // child worktrees, or spawned anywhere by one of this project's main agents).
+    // child worktrees, or spawned within the same repo/project by one of this project's main agents).
     const projectWorkspaceIds = new Set<string>();
     const projectMainAgentIds = new Set<string>();
     const projectTrackedSubagents = [...root.trackedSubagents];
     for (const m of root.mergedWorkspaces) projectWorkspaceIds.add(m.id);
-    for (const a of root.inboxAgents) projectMainAgentIds.add(a.id);
+    for (const a of mergedAgents) projectMainAgentIds.add(a.id);
     for (const child of children) {
       for (const m of child.mergedWorkspaces) projectWorkspaceIds.add(m.id);
       projectTrackedSubagents.push(...child.trackedSubagents);
@@ -1110,6 +1189,8 @@ export async function handleGetInbox(
       allAgents: agentEntries,
       projectWorkspaceIds,
       projectMainAgentIds,
+      projectId: root.canonicalWorkspace.projectId ?? null,
+      workspaceProjectIdById,
       rootBranchName: root.branchName,
       workspaceBranchById,
       trackedSubagents: projectTrackedSubagents,

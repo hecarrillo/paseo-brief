@@ -45,11 +45,13 @@ import { createBriefTools, SHARED_BRIEF_SYSTEM_PROMPT } from "./server/tools";
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
-function isDelegatedSubagentLabels(labels?: Readonly<Record<string, string>> | null): boolean {
-  if (!labels) return false;
+function getParentAgentIdFromLabels(
+  labels?: Readonly<Record<string, string>> | null,
+): string | null {
+  if (!labels) return null;
   const val =
     labels[PARENT_AGENT_ID_LABEL] ?? labels.parentAgentId ?? labels["paseo/parentAgentId"];
-  return typeof val === "string" && val.trim().length > 0;
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -73,20 +75,41 @@ export default function contribute(server: PluginServerContext) {
   server.handle(requestRefreshRpc, (input, { paseo }) => handleRequestRefresh(input, paseo));
   server.handle(watchBriefSubscription, (input, ctx) => handleWatchBrief(input, ctx));
 
-  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.background || request.purpose === "history") {
       return;
     }
 
-    // Delegated subagents (spun up by a main agent, stamped with `paseo.parent-agent-id` —
-    // whether in the same workspace or inside a spun-up child worktree) report back to their
-    // main agent and must never create or mutate their own Shared Brief.
-    // Standalone main agents in branched/handoff worktrees have no `paseo.parent-agent-id`
-    // and keep full Shared Brief write tools.
-    const isSubagent = isDelegatedSubagentLabels(request.labels);
+    // Same-project delegated subagents (stamped with `paseo.parent-agent-id` inside the parent's
+    // workspace or a same-repo child worktree) stay read-only (`brief_get` only) so they report
+    // back to their main agent instead of mutating the Shared Brief.
+    // Cross-repo spawned agents (different Paseo `projectId`, e.g. repo A spawning a dedicated
+    // worktree agent in repo B) own their own Shared Brief and keep full write tools.
+    const parentAgentId = getParentAgentIdFromLabels(request.labels);
+    let isSameProjectSubagent = Boolean(parentAgentId);
+    if (parentAgentId && request.workspaceId) {
+      try {
+        const [{ entries: allWorkspaces }, { entries: allAgents }] = await Promise.all([
+          paseo.workspaces.list(),
+          paseo.agents.list(),
+        ]);
+        const myWs = allWorkspaces.find((w) => w.id === request.workspaceId);
+        const parentAgent = allAgents.find((e) => e.agent.id === parentAgentId)?.agent;
+        const parentWs = parentAgent?.workspaceId
+          ? allWorkspaces.find((w) => w.id === parentAgent.workspaceId)
+          : myWs?.parentWorkspaceId
+            ? allWorkspaces.find((w) => w.id === myWs.parentWorkspaceId)
+            : undefined;
+        if (myWs?.projectId && parentWs?.projectId && myWs.projectId !== parentWs.projectId) {
+          isSameProjectSubagent = false;
+        }
+      } catch {
+        // Default conservatively to read-only if lookup fails.
+      }
+    }
 
     const isReadOnlyAgent =
-      isSubagent ||
+      isSameProjectSubagent ||
       Boolean(request.title?.startsWith("[Advisor]")) ||
       request.labels["brief/readonly"] === "true";
 
