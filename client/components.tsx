@@ -2150,28 +2150,94 @@ export function QuestionCard({
               <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
                 Delivery failed: {question.deliveryError ?? "Agent did not receive reply."}
               </Text>
-              <Pressable
-                disabled={submitting}
-                accessibilityRole="button"
-                onPress={() =>
-                  onSubmitAnswer({
-                    questionId: question.id,
-                    sendToAgent: true,
-                    retryDelivery: true,
-                  })
-                }
-                style={{
-                  alignSelf: "flex-start",
-                  backgroundColor: theme.colors.statusWarning,
-                  paddingHorizontal: 12,
-                  paddingVertical: 7,
-                  borderRadius: 8,
-                }}
-              >
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
-                  {submitting ? "Retrying..." : "Retry reply"}
-                </Text>
-              </Pressable>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <Pressable
+                  disabled={submitting}
+                  accessibilityRole="button"
+                  onPress={() =>
+                    onSubmitAnswer({
+                      questionId: question.id,
+                      sendToAgent: true,
+                      retryDelivery: true,
+                    })
+                  }
+                  style={{
+                    backgroundColor: theme.colors.statusWarning,
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    opacity: submitting ? 0.55 : 1,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
+                    {submitting ? "Retrying..." : "Retry reply"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={submitting}
+                  accessibilityRole="button"
+                  onPress={() =>
+                    onSubmitAnswer({
+                      questionId: question.id,
+                      sendToAgent: false,
+                      retryDelivery: true,
+                    })
+                  }
+                  style={{
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                    borderWidth: 1,
+                    paddingHorizontal: 11,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    opacity: submitting ? 0.55 : 1,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    Keep saved (dismiss)
+                  </Text>
+                </Pressable>
+                {onOpenBrief && (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={onOpenBrief}
+                    style={{
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.border,
+                      borderWidth: 1,
+                      paddingHorizontal: 11,
+                      paddingVertical: 7,
+                      borderRadius: 8,
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                      Open brief
+                    </Text>
+                  </Pressable>
+                )}
+                {onOpenAgent && (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={onOpenAgent}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.accent,
+                      borderWidth: 1,
+                      paddingHorizontal: 11,
+                      paddingVertical: 7,
+                      borderRadius: 8,
+                    }}
+                  >
+                    <Icon name="MessageSquare" size={12} color={theme.colors.accent} />
+                    <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                      {agentLabel ? `Agent: ${agentLabel}` : "Open agent"}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
           ) : (
             <Text style={{ color: theme.colors.statusSuccess, fontSize: 12, fontWeight: "600" }}>

@@ -70,25 +70,70 @@ async function resolveWorkspaceDirectory(
 }
 
 // Closed Paseo agents resume automatically on send(); only reject archived or missing agents.
-async function resolveSpecificAgentId(
+// Matches exact agent across same workspaceId or same resolved directory, falling back to the
+// workspace's active main builder agent when no asking agent was recorded or it was archived.
+async function resolveTargetAgentForReply(
   paseo: PaseoServerApi,
   workspaceId: string,
-  agentId?: string,
-): Promise<{ id: string | null; reason: string }> {
-  if (!agentId) {
-    return { id: null, reason: "No asking agent was recorded for this question." };
-  }
+  cwd: string,
+  preferredAgentId?: string,
+): Promise<{ id: string | null; usedFallback: boolean; reason: string }> {
   const { entries } = await paseo.agents.list();
-  const match = entries.find(
-    (entry) =>
-      entry.agent.id === agentId &&
-      entry.agent.workspaceId === workspaceId &&
-      !entry.agent.archivedAt,
-  );
-  if (!match) {
-    return { id: null, reason: "The asking agent was archived or removed from this workspace." };
+  const resolvedCwd = path.resolve(cwd);
+
+  const inSameProject = (entry: (typeof entries)[number]) =>
+    !entry.agent.archivedAt &&
+    (entry.agent.workspaceId === workspaceId ||
+      (Boolean(entry.agent.cwd) && path.resolve(entry.agent.cwd) === resolvedCwd));
+
+  if (preferredAgentId) {
+    const exact = entries.find(
+      (entry) => entry.agent.id === preferredAgentId && inSameProject(entry),
+    );
+    if (exact) {
+      return { id: exact.agent.id, usedFallback: false, reason: "ok" };
+    }
   }
-  return { id: match.agent.id, reason: "ok" };
+
+  // Fallback to the best non-archived main builder agent in this workspace/directory.
+  const candidates = entries.filter(
+    (entry) =>
+      inSameProject(entry) &&
+      !entry.agent.background &&
+      !isDelegatedSubagent(entry.agent.labels) &&
+      !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
+      entry.agent.labels?.["brief/readonly"] !== "true",
+  );
+  candidates.sort((a, b) => {
+    const runA =
+      a.agent.status === "running" || a.agent.status === "initializing"
+        ? 2
+        : a.agent.status !== "closed"
+          ? 1
+          : 0;
+    const runB =
+      b.agent.status === "running" || b.agent.status === "initializing"
+        ? 2
+        : b.agent.status !== "closed"
+          ? 1
+          : 0;
+    if (runA !== runB) return runB - runA;
+    return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+      a.agent.lastUserMessageAt ?? a.agent.updatedAt,
+    );
+  });
+  const fallback = candidates[0];
+  if (fallback) {
+    return { id: fallback.agent.id, usedFallback: true, reason: "ok" };
+  }
+
+  return {
+    id: null,
+    usedFallback: false,
+    reason: preferredAgentId
+      ? "The asking agent was archived and no active main agent was found in this workspace."
+      : "No active main agent was found in this workspace.",
+  };
 }
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
@@ -1400,7 +1445,7 @@ export async function handleAnswerQuestion(
 
   if (input.sendToAgent) {
     const preferredId = input.targetAgentId ?? prepared.question.askedByAgentId;
-    const target = await resolveSpecificAgentId(paseo, input.workspaceId, preferredId);
+    const target = await resolveTargetAgentForReply(paseo, input.workspaceId, cwd, preferredId);
 
     if (!target.id) {
       deliveryStatus = "failed";
@@ -1434,7 +1479,9 @@ export async function handleAnswerQuestion(
         await paseo.agents.ref(target.id).send(promptLines.join("\n"));
         deliveryStatus = "delivered";
         deliveredToAgentId = target.id;
-        deliveryNote = "Decision locked and sent to the asking agent.";
+        deliveryNote = target.usedFallback
+          ? "Decision locked and sent to the workspace main agent."
+          : "Decision locked and sent to the asking agent.";
         deliveryOk = true;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2028,22 +2075,20 @@ export async function handleSubmitBatch(
     };
 
     for (const q of prepared.preparedQuestions) {
-      if (q.askedByAgentId) {
-        const resolved = await resolveSpecificAgentId(paseo, input.workspaceId, q.askedByAgentId);
-        if (resolved.id) {
-          getBucket(resolved.id).questions.push(q);
-        } else {
-          deliveryOk = false;
-          errors.push(`${q.questionId}: ${resolved.reason}`);
-          questionOutcomes.set(q.questionId, { status: "failed", error: resolved.reason });
-        }
+      const resolved = await resolveTargetAgentForReply(
+        paseo,
+        input.workspaceId,
+        cwd,
+        q.askedByAgentId,
+      );
+      if (resolved.id) {
+        getBucket(resolved.id).questions.push(q);
       } else if (defaultAgentId) {
         getBucket(defaultAgentId).questions.push(q);
       } else {
         deliveryOk = false;
-        const reason = "No workspace agent found to receive reply.";
-        errors.push(`${q.questionId}: ${reason}`);
-        questionOutcomes.set(q.questionId, { status: "failed", error: reason });
+        errors.push(`${q.questionId}: ${resolved.reason}`);
+        questionOutcomes.set(q.questionId, { status: "failed", error: resolved.reason });
       }
     }
 
