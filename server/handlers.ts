@@ -617,14 +617,24 @@ export async function handleGetInbox(
     });
   }
 
-  // Step 2: Roll up child workspaces (spun up from a parent workspace via parentWorkspaceId)
-  // into their active root project so strictly ONE card appears per project.
+  // Step 2: Roll up delegated child workspaces (parentWorkspaceId pointing to an active parent
+  // AND having no standalone main agent of their own — all agents are delegated subagents with
+  // `paseo.parent-agent-id` or background helpers). Independent handoff/branch-off workspaces
+  // that have their own main agent stay top-level project cards.
+  const isDelegatedChildUnit = (unit: LoadedUnit): boolean => {
+    if (!unit.parentWorkspaceId) return false;
+    // If this workspace has a standalone main agent (not a delegated subagent), it is its own project.
+    if (unit.inboxAgents.length > 0) return false;
+    return true;
+  };
+
   const resolveRootId = (unitId: string): string => {
     let currId = unitId;
     const visited = new Set<string>([currId]);
     while (true) {
       const unit = canonicalUnits.get(currId);
-      const rawParent = unit?.parentWorkspaceId;
+      if (!unit || !isDelegatedChildUnit(unit)) return currId;
+      const rawParent = unit.parentWorkspaceId;
       if (!rawParent) return currId;
       const mappedParent = aliasToCanonicalId.get(rawParent) ?? rawParent;
       if (!canonicalUnits.has(mappedParent) || visited.has(mappedParent)) {

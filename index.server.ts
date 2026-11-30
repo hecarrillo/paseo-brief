@@ -69,35 +69,20 @@ export default function contribute(server: PluginServerContext) {
   server.handle(requestRefreshRpc, (input, { paseo }) => handleRequestRefresh(input, paseo));
   server.handle(watchBriefSubscription, (input, ctx) => handleWatchBrief(input, ctx));
 
-  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background || request.purpose === "history") {
       return;
     }
 
-    // Delegated subagents (spun up by a main agent) report back to their main agent
-    // and must never create or mutate their own Shared Brief.
+    // Delegated subagents (spun up by a main agent, stamped with `paseo.parent-agent-id` —
+    // whether in the same workspace or inside a spun-up child worktree) report back to their
+    // main agent and must never create or mutate their own Shared Brief.
+    // Standalone main agents in branched/handoff worktrees have no `paseo.parent-agent-id`
+    // and keep full Shared Brief write tools.
     const isSubagent = isDelegatedSubagentLabels(request.labels);
-
-    // Agents running inside a child worktree spun up from an active parent workspace
-    // belong to the parent project; only the main agent owns the Shared Brief.
-    let isChildWorkspace = false;
-    if (!isSubagent && request.workspaceId) {
-      try {
-        const ws = await paseo.workspaces.ref(request.workspaceId).refresh();
-        if (ws?.parentWorkspaceId) {
-          const parentWs = await paseo.workspaces.ref(ws.parentWorkspaceId).refresh();
-          if (parentWs && !parentWs.archivingAt) {
-            isChildWorkspace = true;
-          }
-        }
-      } catch {
-        // Ignore transient lookup errors and fall back to normal behavior.
-      }
-    }
 
     const isReadOnlyAgent =
       isSubagent ||
-      isChildWorkspace ||
       Boolean(request.title?.startsWith("[Advisor]")) ||
       request.labels["brief/readonly"] === "true";
 
