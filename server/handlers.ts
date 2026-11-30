@@ -89,6 +89,15 @@ async function resolveSpecificAgentId(
   return { id: match.agent.id, reason: "ok" };
 }
 
+const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+
+function isDelegatedSubagent(labels?: Readonly<Record<string, string>> | null): boolean {
+  if (!labels) return false;
+  const val =
+    labels[PARENT_AGENT_ID_LABEL] ?? labels.parentAgentId ?? labels["paseo/parentAgentId"];
+  return typeof val === "string" && val.trim().length > 0;
+}
+
 async function pickWorkspaceBuilderAgent(
   paseo: PaseoServerApi,
   workspaceId: string,
@@ -100,6 +109,7 @@ async function pickWorkspaceBuilderAgent(
       entry.agent.workspaceId === workspaceId &&
       !entry.agent.archivedAt &&
       !entry.agent.background &&
+      !isDelegatedSubagent(entry.agent.labels) &&
       !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
       entry.agent.labels?.["brief/readonly"] !== "true",
   );
@@ -420,8 +430,7 @@ export async function handleGetInbox(
         const looksLikeSubagent =
           Boolean(agent.background) ||
           trackedIds.has(agent.id) ||
-          Boolean(agent.labels?.parentAgentId) ||
-          Boolean(agent.labels?.["paseo/parentAgentId"]) ||
+          isDelegatedSubagent(agent.labels) ||
           Boolean(agent.title && SUBAGENT_TITLE_RE.test(agent.title));
         if (looksLikeSubagent && bgRunning === 0) {
           runningSubagentsCount += 1;
@@ -447,8 +456,9 @@ export async function handleGetInbox(
     const isSubagentDriven = runningSubagentsCount > 0 || runningAgentsCount >= 2;
     const isLiveRunning = runningAgentsCount > 0 || runningSubagentsCount > 0 || anyRunningStatus;
 
+    // Track ONLY main agents (exclude background helpers and delegated subagents spun up by a main agent).
     const visibleWorkspaceAgents = wsAgents
-      .filter((entry) => !entry.agent.background)
+      .filter((entry) => !entry.agent.background && !isDelegatedSubagent(entry.agent.labels))
       .slice()
       .sort((a, b) => {
         const rank = (entry: (typeof wsAgents)[number]) => {
@@ -701,25 +711,22 @@ export async function handleGetInbox(
         }
       }
 
-      // Include running or primary child agents in the parent card's agent quick-links.
-      for (const ca of child.inboxAgents) {
-        if ((ca.isRunning || ca.id === child.primaryAgent?.id) && !mergedAgentsById.has(ca.id)) {
-          mergedAgentsById.set(ca.id, ca);
-        }
+      // Only surface a child worktree chip if it actually has pending items needing attention;
+      // otherwise child worktrees roll silently into the parent project's live build/subagent count.
+      if (cSum.openQuestions > 0 || cSum.needsCallDecisions > 0 || cSum.driftedDecisions > 0) {
+        childWorkspaces.push({
+          workspaceId: child.canonicalWorkspace.id,
+          title: child.payload.branch?.title ?? child.workspaceName,
+          branchName: child.branchName,
+          repoName: child.repoName,
+          isRunning: child.isLiveRunning,
+          openQuestions: cSum.openQuestions,
+          needsCallDecisions: cSum.needsCallDecisions,
+          driftedDecisions: cSum.driftedDecisions,
+          primaryAgentId: child.primaryAgent?.id ?? null,
+          primaryAgentTitle: child.primaryAgent?.title ?? null,
+        });
       }
-
-      childWorkspaces.push({
-        workspaceId: child.canonicalWorkspace.id,
-        title: child.payload.branch?.title ?? child.workspaceName,
-        branchName: child.branchName,
-        repoName: child.repoName,
-        isRunning: child.isLiveRunning,
-        openQuestions: cSum.openQuestions,
-        needsCallDecisions: cSum.needsCallDecisions,
-        driftedDecisions: cSum.driftedDecisions,
-        primaryAgentId: child.primaryAgent?.id ?? null,
-        primaryAgentTitle: child.primaryAgent?.title ?? null,
-      });
     }
 
     childWorkspaces.sort((a, b) => {

@@ -40,6 +40,15 @@ import {
 } from "./server/store";
 import { createBriefTools, SHARED_BRIEF_SYSTEM_PROMPT } from "./server/tools";
 
+const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+
+function isDelegatedSubagentLabels(labels?: Readonly<Record<string, string>> | null): boolean {
+  if (!labels) return false;
+  const val =
+    labels[PARENT_AGENT_ID_LABEL] ?? labels.parentAgentId ?? labels["paseo/parentAgentId"];
+  return typeof val === "string" && val.trim().length > 0;
+}
+
 export default function contribute(server: PluginServerContext) {
   const { readOnlyTools, allTools } = createBriefTools(server);
 
@@ -60,12 +69,35 @@ export default function contribute(server: PluginServerContext) {
   server.handle(requestRefreshRpc, (input, { paseo }) => handleRequestRefresh(input, paseo));
   server.handle(watchBriefSubscription, (input, ctx) => handleWatchBrief(input, ctx));
 
-  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.background || request.purpose === "history") {
       return;
     }
 
+    // Delegated subagents (spun up by a main agent) report back to their main agent
+    // and must never create or mutate their own Shared Brief.
+    const isSubagent = isDelegatedSubagentLabels(request.labels);
+
+    // Agents running inside a child worktree spun up from an active parent workspace
+    // belong to the parent project; only the main agent owns the Shared Brief.
+    let isChildWorkspace = false;
+    if (!isSubagent && request.workspaceId) {
+      try {
+        const ws = await paseo.workspaces.ref(request.workspaceId).refresh();
+        if (ws?.parentWorkspaceId) {
+          const parentWs = await paseo.workspaces.ref(ws.parentWorkspaceId).refresh();
+          if (parentWs && !parentWs.archivingAt) {
+            isChildWorkspace = true;
+          }
+        }
+      } catch {
+        // Ignore transient lookup errors and fall back to normal behavior.
+      }
+    }
+
     const isReadOnlyAgent =
+      isSubagent ||
+      isChildWorkspace ||
       Boolean(request.title?.startsWith("[Advisor]")) ||
       request.labels["brief/readonly"] === "true";
 
