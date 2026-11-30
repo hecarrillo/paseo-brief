@@ -325,6 +325,7 @@ function ProjectCard({
   compact,
   updatingStage,
   onOpen,
+  onOpenWorkspace,
   onOpenAgent,
   onSetStage,
 }: {
@@ -333,6 +334,7 @@ function ProjectCard({
   compact: boolean;
   updatingStage: boolean;
   onOpen: () => void;
+  onOpenWorkspace: (workspaceId: string) => void;
   onOpenAgent?: (agentId: string) => void;
   onSetStage: (stage: ProjectStage) => void;
 }) {
@@ -619,6 +621,60 @@ function ProjectCard({
           )}
         </View>
       </View>
+
+      {/* Spun-up child worktrees rolled up into this single project card */}
+      {project.childWorkspaces.length > 0 && (
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+            Sub-worktrees ({project.childWorkspaces.length}):
+          </Text>
+          {project.childWorkspaces.map((child) => {
+            const dotColor =
+              child.openQuestions > 0 || child.needsCallDecisions > 0
+                ? theme.colors.statusWarning
+                : child.driftedDecisions > 0
+                  ? theme.colors.statusDanger
+                  : child.isRunning
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted;
+            return (
+              <Pressable
+                key={child.workspaceId}
+                accessibilityRole="button"
+                onPress={(e) => {
+                  e.stopPropagation();
+                  onOpenWorkspace(child.workspaceId);
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor:
+                    child.isRunning || child.openQuestions > 0 || child.needsCallDecisions > 0
+                      ? dotColor
+                      : theme.colors.border,
+                  borderWidth: 1,
+                }}
+              >
+                <StatusDot color={dotColor} size={5} />
+                <Text
+                  style={{
+                    color: child.isRunning ? theme.colors.accent : theme.colors.foreground,
+                    fontSize: 10,
+                    fontWeight: "600",
+                  }}
+                >
+                  {truncateLabel(child.title || child.branchName, 26)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
 
       {/* Additional workspace agents quick links when multiple agents exist */}
       {project.agents.length > 1 && onOpenAgent && (
@@ -1067,6 +1123,10 @@ export function BriefInboxScreen({
                 onOpen={() => {
                   navigation?.openWorkspace({ workspaceId: project.workspaceId });
                   openBriefForWorkspace(project.workspaceId);
+                }}
+                onOpenWorkspace={(wsId) => {
+                  navigation?.openWorkspace({ workspaceId: wsId });
+                  openBriefForWorkspace(wsId);
                 }}
                 onOpenAgent={
                   navigation?.openAgent

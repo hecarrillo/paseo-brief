@@ -25,10 +25,12 @@ function BriefInboxSidebarItem({
     refetchInterval: 45_000,
   });
 
-  const openCount = Object.values(data?.summaries ?? {}).reduce(
-    (acc, s) => acc + Math.max(s.openQuestions, s.needsCallDecisions) + s.failedDeliveries,
-    0,
-  );
+  const openCount =
+    data?.totalWaiting ??
+    Object.values(data?.summaries ?? {}).reduce(
+      (acc, s) => acc + Math.max(s.openQuestions, s.needsCallDecisions) + s.failedDeliveries,
+      0,
+    );
 
   return (
     <SidebarRow

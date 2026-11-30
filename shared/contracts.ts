@@ -36,6 +36,20 @@ export const inboxAgentRefSchema = z.object({
 });
 export type InboxAgentRef = z.infer<typeof inboxAgentRefSchema>;
 
+export const inboxChildWorkspaceSchema = z.object({
+  workspaceId: z.string(),
+  title: z.string(),
+  branchName: z.string(),
+  repoName: z.string(),
+  isRunning: z.boolean(),
+  openQuestions: z.number().int().nonnegative(),
+  needsCallDecisions: z.number().int().nonnegative(),
+  driftedDecisions: z.number().int().nonnegative(),
+  primaryAgentId: z.string().nullable(),
+  primaryAgentTitle: z.string().nullable(),
+});
+export type InboxChildWorkspace = z.infer<typeof inboxChildWorkspaceSchema>;
+
 export const inboxQuestionItemSchema = z.object({
   workspaceId: z.string(),
   workspaceName: z.string(),
@@ -87,6 +101,8 @@ export const inboxProjectItemSchema = z.object({
   primaryAgentId: z.string().nullable(),
   primaryAgentTitle: z.string().nullable(),
   agents: z.array(inboxAgentRefSchema),
+  childWorkspaces: z.array(inboxChildWorkspaceSchema).default([]),
+  mergedWorkspacesCount: z.number().int().min(1).default(1),
   grillStatus: grillSessionStatusSchema.nullable(),
   grillRound: z.number().int().positive().nullable(),
   pendingPermissionsCount: z.number().int().nonnegative(),
@@ -122,6 +138,7 @@ export const listBriefSummariesRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     summaries: z.record(z.string(), briefSummarySchema),
+    totalWaiting: z.number().int().nonnegative().optional(),
   }),
 });
 
