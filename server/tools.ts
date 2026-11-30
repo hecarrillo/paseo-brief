@@ -15,6 +15,7 @@ import {
   nodeStatusSchema,
   projectStageSchema,
   proofItemSchema,
+  questionCommandSchema,
   questionKindSchema,
   questionOptionSchema,
   repoInvariantSchema,
@@ -57,7 +58,7 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- Attach real proof when marking decisions `built` or verifying architecture parts. For UI or visual work, save screenshots in `.brief/proofs/` and attach them via `proof` (`kind: \"screenshot\"`, `path` or `imagePath`) on the relevant decisions AND architecture nodes.",
   "- When running a grill-me session, run every round through the Shared Brief so the user stays on the diagram view: map the architecture first via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` anchored to diagram `affectedNodeIds` (1-line chat pointer), update the diagram and `agreed` decisions after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
   "- Never rewrite locked decision title, text, or rationale directly. Call `brief_ask_question` to propose a change (answering unlocks one rewrite), or mark the old decision `superseded` and add a new decision after user approval.",
-  "- Whenever you are waiting on the human for ANYTHING (design/schema/architecture question, PR merge approval, deploy/flag/migration sign-off, or manual action), you MUST call `brief_ask_question` first (use `kind: \"approval\"` or `kind: \"action\"` for merges, deploys, or manual steps). NEVER write \"Waiting on you\" or ask for sign-off in chat without an open card on the Shared Brief. Keep the chat reply to one short line.",
+  "- Whenever you are waiting on the human OR finishing work that leaves manual follow-up steps for the human (design/schema fork, PR merge approval, deploy/flag/migration sign-off, backfill/--apply commands, or manual QA/actions), you MUST call `brief_ask_question` first (use `kind: \"approval\"` or `kind: \"action\"` and attach runnable snippets in `commands: [{ label, command }]`). NEVER write \"Waiting on you\" or dump follow-up commands only in chat without an open card on the Shared Brief. Keep the chat reply to one short line.",
   "- If the user answers an open question in chat or the fork disappears, call `brief_close_question` so the card closes.",
   `- ASD-STE100 standard (enforced by tools): active voice, simple tenses, one idea per sentence, max ${STE_LIMITS.maxSentenceWords} words per sentence, max ${STE_LIMITS.maxNodeRoleWords} words per node role, max ${STE_LIMITS.maxSummarySentences} sentences for summary/decision, max ${STE_LIMITS.maxNodes} diagram nodes, no invented shorthand labels.`,
 ].join("\n");
@@ -743,6 +744,10 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           reminderParts.push(
             `ACTION REQUIRED: Your update says you are waiting on the user, but there are 0 open cards on the Shared Brief. Call brief_ask_question (kind: "approval" or "action") right now so it surfaces in Brief Inbox and the user can unblock you in one click.`,
           );
+        } else if (input.stage === "ready_to_test" && openQuestions.length === 0) {
+          reminderParts.push(
+            `NOTE: Stage is ready_to_test with 0 open cards. If any manual follow-up step, backfill/migration --apply command, deploy, flag toggle, or PR merge remains for the user, call brief_ask_question (kind: "action" or "approval", attaching runnable commands[]) before finishing your turn.`,
+          );
         }
         const reminder = reminderParts.length > 0 ? `\n\n${reminderParts.join("\n")}` : "";
 
@@ -953,18 +958,22 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
     name: "brief_ask_question",
     title: "Post Waiting-on-User Card",
     description:
-      "Post a self-contained STE card to the Shared Brief WHENEVER you are waiting on the user — design/schema/architecture questions (kind: decision), PR merge/deploy/flag approvals (kind: approval), or manual user actions (kind: action). NEVER say 'Waiting on you' in chat without posting a card here first.",
+      "Post a self-contained STE card to the Shared Brief WHENEVER you are waiting on the user OR leaving manual follow-up steps/commands — design/schema questions (kind: decision), PR merge/deploy/flag approvals (kind: approval), or manual actions/backfill commands (kind: action). Attach shell commands via commands[] so the user can copy or approve them from Brief Inbox.",
     input: z.object({
       id: z.string().min(1).optional().describe("Optional new question ID (auto-generated if omitted)"),
       kind: questionKindSchema
         .default("decision")
-        .describe("decision (design/schema fork) | approval (PR merge, deploy, flag, sign-off) | action (manual step needed from user)"),
+        .describe("decision (design/schema fork) | approval (PR merge, deploy, flag, sign-off) | action (manual step or runnable command needed from user)"),
       title: z.string().min(1).describe("Short headline (max 10 words)"),
       prompt: z.string().min(1).describe("Self-contained STE question or approval request (max 3 sentences, 20 words each)"),
       whyNow: z.string().min(1).describe("What triggered this or what is blocked (max 2 sentences, 20 words each)"),
       affectedDecisionIds: z.array(z.string()).default([]).describe("Existing decision IDs affected by this card"),
       affectedNodeIds: z.array(z.string()).default([]).describe("Existing diagram node IDs affected by this card"),
       options: z.array(questionOptionSchema).min(1).describe("Concrete options with STE summaries, impacts, and one recommended choice"),
+      commands: z
+        .array(questionCommandSchema)
+        .optional()
+        .describe("Optional runnable shell commands for kind=action or kind=approval (e.g. backfill, migration, deploy). Rendered as copyable code blocks."),
       flagDecisionsNeedsCall: z
         .boolean()
         .optional()
@@ -1032,6 +1041,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           affectedDecisionIds: input.affectedDecisionIds,
           affectedNodeIds: input.affectedNodeIds,
           options: input.options,
+          commands: input.commands ?? [],
           status: "open",
           askedByAgentId: agent.id,
           askedByAgentTitle: actor,

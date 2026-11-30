@@ -12,6 +12,7 @@ import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import {
   answerQuestionRpc,
+  closeQuestionRpc,
   completeGrillRpc,
   getBriefRpc,
   markSeenRpc,
@@ -37,6 +38,7 @@ import {
   GrillSessionBanner,
   LatestUpdatesSection,
   Pill,
+  ProjectSubagentsStrip,
   QuestionCard,
 } from "./components";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
@@ -87,6 +89,7 @@ export function BriefPanel({
   const getBrief = useRpc(getBriefRpc);
   const markSeen = useRpc(markSeenRpc);
   const answerQuestion = useRpc(answerQuestionRpc);
+  const closeQuestion = useRpc(closeQuestionRpc);
   const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
   const setProjectStage = useRpc(setProjectStageRpc);
   const startGrill = useRpc(startGrillRpc);
@@ -153,6 +156,20 @@ export function BriefPanel({
       toast.show(result.deliveryNote, {
         variant: result.deliveryOk ? "success" : "warning",
       });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const closeQuestionMutation = useMutation({
+    mutationFn: (payload: { questionId: string; reason: string }) =>
+      closeQuestion({ workspaceId, ...payload }),
+    onSuccess(result) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      toast.show(result.note, { variant: "success" });
     },
     onError(error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -492,7 +509,11 @@ export function BriefPanel({
             theme={theme}
             compact={layout.compact}
             defaultExpanded={idx === 0 || isGrillOpen || question.deliveryStatus === "failed"}
-            submitting={answerMutation.isPending || batchMutation.isPending}
+            submitting={
+              answerMutation.isPending ||
+              batchMutation.isPending ||
+              closeQuestionMutation.isPending
+            }
             queuedAnswer={queuedQuestions[question.id]}
             onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
             onQueueAnswer={(item) => {
@@ -507,6 +528,9 @@ export function BriefPanel({
               })
             }
             onSubmitAnswer={(payload) => answerMutation.mutate(payload)}
+            onCloseQuestion={(questionId, reason) =>
+              closeQuestionMutation.mutate({ questionId, reason })
+            }
           />
         ))}
       </View>
@@ -932,6 +956,21 @@ export function BriefPanel({
 
             {/* Open Questions ABOVE diagram in normal mode; BELOW diagram during Grill-me for diagram focus */}
             {!isGrillOpen && renderQuestionsBlock()}
+
+            {/* Project Subagents Strip (uncluttered per-project visibility) */}
+            {(data?.subagents?.length ?? 0) > 0 && (
+              <ProjectSubagentsStrip
+                subagents={data!.subagents}
+                theme={theme}
+                compact={layout.compact}
+                variant="panel"
+                onOpenAgent={
+                  navigation?.openAgent
+                    ? (agentId) => navigation.openAgent({ agentId, focusHost: true })
+                    : undefined
+                }
+              />
+            )}
 
             {/* Latest Updates Feed (above diagram in normal mode) */}
             {!isGrillOpen && (

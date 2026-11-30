@@ -10,6 +10,7 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   answerQuestionRpc,
+  closeQuestionRpc,
   getInboxRpc,
   setProjectStageRpc,
   updateDecisionStatusRpc,
@@ -19,7 +20,13 @@ import {
   type ProjectDeliveryStatus,
 } from "../shared/contracts";
 import type { DecisionStatus, ProjectStage } from "../shared/schema";
-import { formatShortTime, Pill, QuestionCard, StatusDot } from "./components";
+import {
+  formatShortTime,
+  Pill,
+  ProjectSubagentsStrip,
+  QuestionCard,
+  StatusDot,
+} from "./components";
 
 type Theme = PluginHostProps["theme"];
 type ProjectFilter =
@@ -726,6 +733,17 @@ function ProjectCard({
         </View>
       )}
 
+      {/* Project subagents grouped cleanly under this project card */}
+      {project.subagents.length > 0 && (
+        <ProjectSubagentsStrip
+          subagents={project.subagents}
+          theme={theme}
+          compact={compact}
+          variant="card"
+          onOpenAgent={onOpenAgent}
+        />
+      )}
+
       {project.pendingItemSummary && (
         <Text
           numberOfLines={1}
@@ -763,6 +781,7 @@ export function BriefInboxScreen({
   const queryClient = useQueryClient();
   const getInbox = useRpc(getInboxRpc);
   const answerQuestion = useRpc(answerQuestionRpc);
+  const closeQuestion = useRpc(closeQuestionRpc);
   const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
   const setProjectStage = useRpc(setProjectStageRpc);
 
@@ -795,6 +814,20 @@ export function BriefInboxScreen({
       toast.show(result.deliveryNote, {
         variant: result.deliveryOk ? "success" : "warning",
       });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const closeQuestionMutation = useMutation({
+    mutationFn: (payload: { workspaceId: string; questionId: string; reason: string }) =>
+      closeQuestion(payload),
+    onSuccess(result, variables) {
+      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      toast.show(result.note, { variant: "success" });
     },
     onError(error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -982,7 +1015,7 @@ export function BriefInboxScreen({
               theme={theme}
               compact={layout.compact}
               defaultExpanded={idx === 0}
-              submitting={answerMutation.isPending}
+              submitting={answerMutation.isPending || closeQuestionMutation.isPending}
               workspaceHeader={`${item.repoName} / ${item.branchName}`}
               onOpenBrief={() => {
                 navigation?.openWorkspace({ workspaceId: item.workspaceId });
@@ -996,6 +1029,9 @@ export function BriefInboxScreen({
               agentLabel={item.agentTitle ? truncateLabel(item.agentTitle, 20) : undefined}
               onSubmitAnswer={(payload) =>
                 answerMutation.mutate({ workspaceId: item.workspaceId, ...payload })
+              }
+              onCloseQuestion={(questionId, reason) =>
+                closeQuestionMutation.mutate({ workspaceId: item.workspaceId, questionId, reason })
               }
             />
           ))}

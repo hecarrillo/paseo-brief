@@ -12,21 +12,6 @@ import {
   repoBaselineSchema,
 } from "./schema";
 
-export const workspaceBriefPayloadSchema = z.object({
-  workspaceId: z.string(),
-  workspaceDir: z.string(),
-  htmlPath: z.string(),
-  htmlExists: z.boolean(),
-  parseError: z.string().nullable(),
-  primaryAgentId: z.string().nullable().optional(),
-  primaryAgentTitle: z.string().nullable().optional(),
-  branch: branchBriefSchema.nullable(),
-  repo: repoBaselineSchema.nullable(),
-  git: gitBriefStateSchema,
-  summary: briefSummarySchema,
-});
-export type WorkspaceBriefPayload = z.infer<typeof workspaceBriefPayloadSchema>;
-
 export const inboxAgentRefSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -35,6 +20,36 @@ export const inboxAgentRefSchema = z.object({
   isRunning: z.boolean(),
 });
 export type InboxAgentRef = z.infer<typeof inboxAgentRefSchema>;
+
+export const projectSubagentRefSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  provider: z.string(),
+  status: z.string(),
+  isRunning: z.boolean(),
+  parentAgentId: z.string().nullable(),
+  parentAgentTitle: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  branchName: z.string().nullable(),
+  updatedAt: z.string(),
+});
+export type ProjectSubagentRef = z.infer<typeof projectSubagentRefSchema>;
+
+export const workspaceBriefPayloadSchema = z.object({
+  workspaceId: z.string(),
+  workspaceDir: z.string(),
+  htmlPath: z.string(),
+  htmlExists: z.boolean(),
+  parseError: z.string().nullable(),
+  primaryAgentId: z.string().nullable().optional(),
+  primaryAgentTitle: z.string().nullable().optional(),
+  subagents: z.array(projectSubagentRefSchema).default([]),
+  branch: branchBriefSchema.nullable(),
+  repo: repoBaselineSchema.nullable(),
+  git: gitBriefStateSchema,
+  summary: briefSummarySchema,
+});
+export type WorkspaceBriefPayload = z.infer<typeof workspaceBriefPayloadSchema>;
 
 export const inboxChildWorkspaceSchema = z.object({
   workspaceId: z.string(),
@@ -101,6 +116,7 @@ export const inboxProjectItemSchema = z.object({
   primaryAgentId: z.string().nullable(),
   primaryAgentTitle: z.string().nullable(),
   agents: z.array(inboxAgentRefSchema),
+  subagents: z.array(projectSubagentRefSchema).default([]),
   childWorkspaces: z.array(inboxChildWorkspaceSchema).default([]),
   mergedWorkspacesCount: z.number().int().min(1).default(1),
   grillStatus: grillSessionStatusSchema.nullable(),
@@ -193,6 +209,19 @@ export const answerQuestionRpc = defineRpc({
     deliveryOk: z.boolean(),
     deliveredToAgentId: z.string().nullable(),
     deliveryNote: z.string(),
+  }),
+});
+
+export const closeQuestionRpc = defineRpc({
+  name: "brief.close-question",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    questionId: z.string().min(1),
+    reason: z.string().min(1).default("Completed by user"),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    note: z.string(),
   }),
 });
 

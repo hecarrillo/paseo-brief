@@ -6,6 +6,7 @@ import type { RpcInput, RpcOutput, SubscriptionInput } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   answerQuestionRpc,
+  closeQuestionRpc,
   completeGrillRpc,
   getBriefRpc,
   getInboxRpc,
@@ -19,6 +20,7 @@ import type {
   markSeenRpc,
   openHtmlRpc,
   ProjectDeliveryStatus,
+  ProjectSubagentRef,
   readProofImageRpc,
   requestRefreshRpc,
   setProjectStageRpc,
@@ -91,11 +93,120 @@ async function resolveSpecificAgentId(
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
-function isDelegatedSubagent(labels?: Readonly<Record<string, string>> | null): boolean {
-  if (!labels) return false;
+function getParentAgentId(labels?: Readonly<Record<string, string>> | null): string | null {
+  if (!labels) return null;
   const val =
     labels[PARENT_AGENT_ID_LABEL] ?? labels.parentAgentId ?? labels["paseo/parentAgentId"];
-  return typeof val === "string" && val.trim().length > 0;
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function isDelegatedSubagent(labels?: Readonly<Record<string, string>> | null): boolean {
+  return getParentAgentId(labels) !== null;
+}
+
+type ListedAgentEntry = Awaited<ReturnType<PaseoServerApi["agents"]["list"]>>["entries"][number];
+
+function collectProjectSubagents(params: {
+  allAgents: readonly ListedAgentEntry[];
+  projectWorkspaceIds: ReadonlySet<string>;
+  projectMainAgentIds: ReadonlySet<string>;
+  rootBranchName: string;
+  workspaceBranchById: ReadonlyMap<string, string>;
+  trackedSubagents?: ReturnType<typeof getTrackedSubagentRunsForWorkspace>;
+}): ProjectSubagentRef[] {
+  const {
+    allAgents,
+    projectWorkspaceIds,
+    projectMainAgentIds,
+    rootBranchName,
+    workspaceBranchById,
+    trackedSubagents = [],
+  } = params;
+
+  const agentById = new Map<string, ListedAgentEntry["agent"]>();
+  for (const entry of allAgents) {
+    agentById.set(entry.agent.id, entry.agent);
+  }
+
+  // Walk up parentAgentId chain (max 6 hops) to check if a subagent descends from a project main agent.
+  const descendsFromProjectMain = (agent: ListedAgentEntry["agent"]): boolean => {
+    let currParent = getParentAgentId(agent.labels);
+    const seen = new Set<string>([agent.id]);
+    for (let depth = 0; depth < 6 && currParent; depth += 1) {
+      if (projectMainAgentIds.has(currParent)) return true;
+      if (seen.has(currParent)) return false;
+      seen.add(currParent);
+      const parentObj = agentById.get(currParent);
+      if (!parentObj) return false;
+      if (parentObj.workspaceId && projectWorkspaceIds.has(parentObj.workspaceId)) return true;
+      currParent = getParentAgentId(parentObj.labels);
+    }
+    return false;
+  };
+
+  const seenIds = new Set<string>();
+  const collected: ProjectSubagentRef[] = [];
+
+  for (const { agent } of allAgents) {
+    if (agent.archivedAt) continue;
+    const parentId = getParentAgentId(agent.labels);
+    const isSub = parentId !== null || Boolean(agent.background);
+    if (!isSub) continue;
+
+    const inProjectWorkspace = Boolean(
+      agent.workspaceId && projectWorkspaceIds.has(agent.workspaceId),
+    );
+    if (!inProjectWorkspace && !descendsFromProjectMain(agent)) continue;
+    if (seenIds.has(agent.id)) continue;
+    seenIds.add(agent.id);
+
+    const parentObj = parentId ? agentById.get(parentId) : undefined;
+    const wsBranch = agent.workspaceId ? workspaceBranchById.get(agent.workspaceId) : undefined;
+    const branchName =
+      wsBranch && wsBranch !== rootBranchName ? wsBranch : null;
+
+    collected.push({
+      id: agent.id,
+      title: agent.title?.trim() || agent.provider,
+      provider: agent.provider,
+      status: agent.status,
+      isRunning: agent.status === "running" || agent.status === "initializing",
+      parentAgentId: parentId,
+      parentAgentTitle: parentObj ? (parentObj.title?.trim() || parentObj.provider) : null,
+      workspaceId: agent.workspaceId ?? null,
+      branchName,
+      updatedAt: agent.lastUserMessageAt ?? agent.updatedAt,
+    });
+  }
+
+  for (const run of trackedSubagents) {
+    if (seenIds.has(run.agentId)) continue;
+    seenIds.add(run.agentId);
+    const parentObj = run.parentAgentId ? agentById.get(run.parentAgentId) : undefined;
+    const wsBranch = run.workspaceId ? workspaceBranchById.get(run.workspaceId) : undefined;
+    collected.push({
+      id: run.agentId,
+      title: run.title?.trim() || run.provider,
+      provider: run.provider,
+      status: "running",
+      isRunning: true,
+      parentAgentId: run.parentAgentId ?? null,
+      parentAgentTitle: parentObj ? (parentObj.title?.trim() || parentObj.provider) : null,
+      workspaceId: run.workspaceId ?? null,
+      branchName: wsBranch && wsBranch !== rootBranchName ? wsBranch : null,
+      updatedAt: new Date(run.startedAt).toISOString(),
+    });
+  }
+
+  collected.sort((a, b) => {
+    const rank = (s: ProjectSubagentRef) =>
+      s.isRunning ? 3 : s.status === "error" ? 2 : s.status !== "closed" ? 1 : 0;
+    const diff = rank(b) - rank(a);
+    if (diff !== 0) return diff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+
+  return collected.slice(0, 20);
 }
 
 async function pickWorkspaceBuilderAgent(
@@ -149,14 +260,86 @@ async function loadWorkspaceBriefWithAgent(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof getBriefRpc>> {
-  const [payload, primaryAgent] = await Promise.all([
+  const [payload, listedAgents, listedWorkspaces] = await Promise.all([
     loadWorkspaceBrief(workspaceId, cwd, signal),
-    pickWorkspaceBuilderAgent(paseo, workspaceId).catch(() => null),
+    paseo.agents.list().catch(() => ({ entries: [] as ListedAgentEntry[] })),
+    paseo.workspaces.list().catch(() => ({ entries: [] })),
   ]);
+
+  const allAgents = listedAgents.entries;
+  const allWorkspaces = listedWorkspaces.entries;
+  const resolvedCwd = path.resolve(cwd);
+
+  const projectWorkspaceIds = new Set<string>([workspaceId]);
+  const workspaceBranchById = new Map<string, string>();
+  for (const ws of allWorkspaces) {
+    if (ws.archivingAt) continue;
+    const wsName = ws.name ?? ws.title ?? "";
+    if (wsName) workspaceBranchById.set(ws.id, wsName);
+    if (ws.workspaceDirectory && path.resolve(ws.workspaceDirectory) === resolvedCwd) {
+      projectWorkspaceIds.add(ws.id);
+    }
+    if (ws.parentWorkspaceId && projectWorkspaceIds.has(ws.parentWorkspaceId)) {
+      // Include delegated child workspaces (no standalone main agent of their own).
+      const hasStandaloneMain = allAgents.some(
+        (e) =>
+          e.agent.workspaceId === ws.id &&
+          !e.agent.archivedAt &&
+          !e.agent.background &&
+          !isDelegatedSubagent(e.agent.labels),
+      );
+      if (!hasStandaloneMain) {
+        projectWorkspaceIds.add(ws.id);
+      }
+    }
+  }
+
+  const mainCandidates = allAgents.filter(
+    (entry) =>
+      entry.agent.workspaceId &&
+      projectWorkspaceIds.has(entry.agent.workspaceId) &&
+      !entry.agent.archivedAt &&
+      !entry.agent.background &&
+      !isDelegatedSubagent(entry.agent.labels) &&
+      !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
+      entry.agent.labels?.["brief/readonly"] !== "true",
+  );
+  mainCandidates.sort((a, b) => {
+    const runA =
+      a.agent.status === "running" || a.agent.status === "initializing"
+        ? 2
+        : a.agent.status !== "closed"
+          ? 1
+          : 0;
+    const runB =
+      b.agent.status === "running" || b.agent.status === "initializing"
+        ? 2
+        : b.agent.status !== "closed"
+          ? 1
+          : 0;
+    if (runA !== runB) return runB - runA;
+    return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+      a.agent.lastUserMessageAt ?? a.agent.updatedAt,
+    );
+  });
+  const topMain = mainCandidates[0]?.agent ?? null;
+  const projectMainAgentIds = new Set<string>(mainCandidates.map((e) => e.agent.id));
+  const trackedSubagents = getTrackedSubagentRunsForWorkspace(workspaceId, cwd);
+
+  const subagents = collectProjectSubagents({
+    allAgents,
+    projectWorkspaceIds,
+    projectMainAgentIds,
+    rootBranchName: payload.git.branch ?? payload.branch?.branch ?? "",
+    workspaceBranchById,
+    trackedSubagents,
+  });
+
   return {
     ...payload,
-    primaryAgentId: primaryAgent?.id ?? null,
-    primaryAgentTitle: primaryAgent?.title ?? null,
+    primaryAgentId: topMain?.id ?? null,
+    primaryAgentTitle: topMain ? (topMain.title?.trim() || topMain.provider) : null,
+    subagents,
   };
 }
 
@@ -659,6 +842,19 @@ export async function handleGetInbox(
     }
   }
 
+  // Build workspaceId -> branchName lookup for subagent branch pills.
+  const workspaceBranchById = new Map<string, string>();
+  for (const unit of canonicalUnits.values()) {
+    for (const member of unit.mergedWorkspaces) {
+      workspaceBranchById.set(member.id, unit.branchName);
+    }
+  }
+  for (const ws of workspaces) {
+    if (!workspaceBranchById.has(ws.id) && (ws.name || ws.title)) {
+      workspaceBranchById.set(ws.id, ws.name || ws.title || "");
+    }
+  }
+
   // Step 3: Build strictly one InboxProjectItem per root project, aggregating all children.
   for (const root of rootUnits) {
     const children = childrenByRootId.get(root.canonicalWorkspace.id) ?? [];
@@ -854,6 +1050,26 @@ export async function handleGetInbox(
     const mergedAgents = Array.from(mergedAgentsById.values()).slice(0, 6);
     const primaryAgent = root.primaryAgent ?? mergedAgents[0] ?? null;
 
+    // Collect every delegated subagent belonging to this project (same workspace, rolled-up
+    // child worktrees, or spawned anywhere by one of this project's main agents).
+    const projectWorkspaceIds = new Set<string>();
+    const projectMainAgentIds = new Set<string>();
+    const projectTrackedSubagents = [...root.trackedSubagents];
+    for (const m of root.mergedWorkspaces) projectWorkspaceIds.add(m.id);
+    for (const a of root.inboxAgents) projectMainAgentIds.add(a.id);
+    for (const child of children) {
+      for (const m of child.mergedWorkspaces) projectWorkspaceIds.add(m.id);
+      projectTrackedSubagents.push(...child.trackedSubagents);
+    }
+    const projectSubagents = collectProjectSubagents({
+      allAgents: agentEntries,
+      projectWorkspaceIds,
+      projectMainAgentIds,
+      rootBranchName: root.branchName,
+      workspaceBranchById,
+      trackedSubagents: projectTrackedSubagents,
+    });
+
     projects.push({
       workspaceId: root.canonicalWorkspace.id,
       workspaceName: root.workspaceName,
@@ -871,6 +1087,7 @@ export async function handleGetInbox(
       primaryAgentId: primaryAgent?.id ?? null,
       primaryAgentTitle: primaryAgent?.title ?? null,
       agents: mergedAgents,
+      subagents: projectSubagents,
       childWorkspaces,
       mergedWorkspacesCount: root.mergedWorkspaces.length + children.length,
       grillStatus: grill?.status ?? null,
@@ -1193,9 +1410,16 @@ export async function handleAnswerQuestion(
     } else {
       const isOperationalCard =
         prepared.question.kind === "approval" || prepared.question.kind === "action";
+      const commandsBlock =
+        isOperationalCard && (prepared.question.commands?.length ?? 0) > 0
+          ? `Commands on this card:\n${prepared.question.commands
+              .map((c) => `- ${c.label}:\n${c.command}`)
+              .join("\n")}`
+          : null;
       const promptLines = [
         `Shared Brief ${isOperationalCard ? prepared.question.kind : "decision"} on ${prepared.question.id} ("${prepared.question.title}"):`,
         `Choice: ${prepared.answerSummary}`,
+        commandsBlock,
         !isOperationalCard && prepared.question.affectedDecisionIds.length > 0
           ? `Affected decisions (${prepared.question.affectedDecisionIds.join(", ")}) were updated to this choice and unlocked for one clean STE refinement if needed.`
           : null,
@@ -1251,6 +1475,84 @@ export async function handleAnswerQuestion(
     deliveryOk,
     deliveredToAgentId,
     deliveryNote,
+  };
+}
+
+export async function handleCloseQuestion(
+  input: RpcInput<typeof closeQuestionRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof closeQuestionRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+
+  const closedTitle = await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace.");
+    }
+
+    const existing = readRes.brief;
+    const idx = existing.questions.findIndex((q) => q.id === input.questionId);
+    if (idx < 0) {
+      throw new Error(`Question "${input.questionId}" was not found.`);
+    }
+
+    const target = existing.questions[idx];
+    const now = new Date().toISOString();
+    const nextQuestions = [...existing.questions];
+    nextQuestions[idx] = {
+      ...target,
+      status: "closed",
+      closedReason: input.reason.trim() || "Completed by user",
+      closedAt: now,
+    };
+
+    const nextDecisions = existing.decisions.map((dec) => {
+      if (!target.affectedDecisionIds.includes(dec.id) || dec.status !== "needs_call") {
+        return dec;
+      }
+      return {
+        ...dec,
+        status: dec.statusBeforeCall ?? ("agreed" as const),
+        statusBeforeCall: undefined,
+        driftNote: dec.driftNote?.startsWith(`${target.id}:`) ? undefined : dec.driftNote,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      };
+    });
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        decisions: nextDecisions,
+        questions: nextQuestions,
+        updates: prependBriefUpdate(existing.updates ?? [], {
+          at: now,
+          by: "User",
+          kind: "question_closed",
+          summary: `Closed ${target.id} (${target.title}): ${input.reason.trim() || "Completed by user"}`,
+          targetDecisionIds: target.affectedDecisionIds,
+          targetNodeIds: target.affectedNodeIds,
+        }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { advanceVerifiedCommit: false, signal },
+    );
+
+    return `${target.id} closed.`;
+  });
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  return {
+    brief,
+    note: closedTitle,
   };
 }
 

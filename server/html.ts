@@ -240,6 +240,15 @@ function renderQuestionAccordion(
     })
     .join("");
 
+  const commandsHtml = (question.commands ?? [])
+    .map(
+      (cmd) => `<div style="margin:8px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface2);">
+        <div style="padding:5px 10px;border-bottom:1px solid var(--border);font-size:11px;font-weight:600;color:var(--muted);">${escapeHtml(cmd.label)}</div>
+        <pre style="margin:0;padding:8px 10px;overflow-x:auto;font-size:12px;line-height:1.45;"><code>${escapeHtml(cmd.command)}</code></pre>
+      </div>`,
+    )
+    .join("");
+
   const optionsHtml = question.options
     .map(
       (opt) => `<div class="opt ${opt.recommended ? "opt-rec" : ""}">
@@ -274,6 +283,7 @@ function renderQuestionAccordion(
     <div class="acc-body">
       <p class="warn small">${escapeHtml(question.whyNow)}</p>
       <p>${escapeHtml(question.prompt)}</p>
+      ${commandsHtml}
       ${affectedHtml}
       ${optionsHtml ? `<div class="opt-list">${optionsHtml}</div>` : ""}
       ${

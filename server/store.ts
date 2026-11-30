@@ -880,6 +880,7 @@ export async function loadWorkspaceBrief(
     htmlPath: paths.htmlPath,
     htmlExists,
     parseError,
+    subagents: [],
     branch,
     repo,
     git,

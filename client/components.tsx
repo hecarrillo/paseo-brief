@@ -1,7 +1,8 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import type { ProjectSubagentRef } from "../shared/contracts";
 import { buildMermaidMarkdown } from "../shared/diagram";
 import {
   isScreenshotProof,
@@ -1548,6 +1549,7 @@ export function QuestionCard({
   onQueueAnswer,
   onRemoveQueuedAnswer,
   onSubmitAnswer,
+  onCloseQuestion,
 }: {
   question: OpenQuestion;
   decisionsById: Map<string, Decision>;
@@ -1571,6 +1573,7 @@ export function QuestionCard({
     sendToAgent: boolean;
     retryDelivery?: boolean;
   }) => void;
+  onCloseQuestion?: (questionId: string, reason: string) => void;
 }) {
   const defaultOptionId =
     queuedAnswer?.optionId ??
@@ -1580,6 +1583,19 @@ export function QuestionCard({
   const [selectedOptionId, setSelectedOptionId] = useState<string | undefined>(defaultOptionId);
   const [note, setNote] = useState(queuedAnswer?.note ?? "");
   const [peekDecisionId, setPeekDecisionId] = useState<string | null>(null);
+  const [copiedCommandIdx, setCopiedCommandIdx] = useState<number | null>(null);
+
+  const handleCopyCommand = async (idx: number, cmd: string) => {
+    try {
+      await copyText(cmd);
+      setCopiedCommandIdx(idx);
+      setTimeout(() => {
+        setCopiedCommandIdx((prev) => (prev === idx ? null : prev));
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable in some environments.
+    }
+  };
 
   const isOpen = question.status === "open";
   const isFailedDelivery = question.status === "answered" && question.deliveryStatus === "failed";
@@ -1634,6 +1650,9 @@ export function QuestionCard({
             {question.kind === "action" && (
               <Pill label="Action" color={theme.colors.statusWarning} />
             )}
+            {question.autoCaptured && (
+              <Pill label="From chat" color={theme.colors.foregroundMuted} />
+            )}
             <Text
               numberOfLines={expanded ? undefined : 1}
               style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", flex: 1 }}
@@ -1674,6 +1693,104 @@ export function QuestionCard({
           <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 19 }}>
             {question.prompt}
           </Text>
+
+          {(question.commands?.length ?? 0) > 0 && (
+            <View style={{ gap: 6 }}>
+              {question.commands.map((cmd, idx) => (
+                <View
+                  key={`${question.id}-cmd-${idx}`}
+                  style={{
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderBottomWidth: 1,
+                      borderBottomColor: theme.colors.border,
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
+                      <Icon name="Terminal" size={11} color={theme.colors.accent} />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: theme.colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: "600",
+                          flex: 1,
+                        }}
+                      >
+                        {cmd.label}
+                      </Text>
+                    </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void handleCopyCommand(idx, cmd.command)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 5,
+                        backgroundColor: theme.colors.surface1,
+                        borderColor:
+                          copiedCommandIdx === idx
+                            ? theme.colors.statusSuccess
+                            : theme.colors.border,
+                        borderWidth: 1,
+                      }}
+                    >
+                      <Icon
+                        name={copiedCommandIdx === idx ? "Check" : "Copy"}
+                        size={10}
+                        color={
+                          copiedCommandIdx === idx
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foreground
+                        }
+                      />
+                      <Text
+                        style={{
+                          color:
+                            copiedCommandIdx === idx
+                              ? theme.colors.statusSuccess
+                              : theme.colors.foreground,
+                          fontSize: 10,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {copiedCommandIdx === idx ? "Copied" : "Copy"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <View style={{ paddingHorizontal: 10, paddingVertical: 8 }}>
+                    <Text
+                      selectable
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: 11,
+                        lineHeight: 16,
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {cmd.command}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </View>
+          )}
 
           {(question.affectedDecisionIds.length > 0 || question.affectedNodeIds.length > 0) && (
             <View style={{ gap: 6 }}>
@@ -1957,6 +2074,35 @@ export function QuestionCard({
                     Save only
                   </Text>
                 </Pressable>
+                {onCloseQuestion && (question.kind === "action" || question.autoCaptured) && (
+                  <Pressable
+                    disabled={submitting}
+                    accessibilityRole="button"
+                    onPress={() =>
+                      onCloseQuestion(
+                        question.id,
+                        note.trim() || "Marked done by user",
+                      )
+                    }
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.statusSuccess,
+                      borderWidth: 1,
+                      paddingHorizontal: 11,
+                      paddingVertical: 8,
+                      borderRadius: 8,
+                      opacity: submitting ? 0.5 : 1,
+                    }}
+                  >
+                    <Icon name="Check" size={12} color={theme.colors.statusSuccess} />
+                    <Text style={{ color: theme.colors.statusSuccess, fontSize: 12, fontWeight: "700" }}>
+                      Mark done
+                    </Text>
+                  </Pressable>
+                )}
                 {onOpenBrief && (
                   <Pressable
                     accessibilityRole="button"
@@ -2288,6 +2434,248 @@ export function GrillSessionBanner({
               </Pressable>
             )}
           </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+/** Compact, uncluttered project subagent viewer for Brief Inbox cards and Brief Panel. */
+export function ProjectSubagentsStrip({
+  subagents,
+  theme,
+  compact,
+  variant = "panel",
+  onOpenAgent,
+}: {
+  subagents: ProjectSubagentRef[];
+  theme: Theme;
+  compact: boolean;
+  variant?: "panel" | "card";
+  onOpenAgent?: (agentId: string) => void;
+}) {
+  const runningCount = subagents.filter((s) => s.isRunning).length;
+  const errorCount = subagents.filter((s) => s.status === "error").length;
+  const [expanded, setExpanded] = useState(runningCount > 0 || errorCount > 0);
+
+  if (subagents.length === 0) return null;
+
+  const isCard = variant === "card";
+  const headerAccent =
+    errorCount > 0
+      ? theme.colors.statusDanger
+      : runningCount > 0
+        ? theme.colors.accent
+        : theme.colors.foregroundMuted;
+
+  const summaryText = [
+    `Subagents (${subagents.length})`,
+    runningCount > 0 ? `${runningCount} running` : null,
+    errorCount > 0 ? `${errorCount} error` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (isCard) {
+    return (
+      <View style={{ gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={(e) => {
+              e.stopPropagation();
+              setExpanded((prev) => !prev);
+            }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 999,
+              backgroundColor: theme.colors.surface0,
+              borderColor: runningCount > 0 || errorCount > 0 ? headerAccent : theme.colors.border,
+              borderWidth: 1,
+            }}
+          >
+            <Icon name="GitBranch" size={10} color={headerAccent} />
+            <Text style={{ color: headerAccent, fontSize: 10, fontWeight: "700" }}>
+              {summaryText}
+            </Text>
+            <Icon
+              name={expanded ? "ChevronUp" : "ChevronDown"}
+              size={10}
+              color={headerAccent}
+            />
+          </Pressable>
+        </View>
+
+        {expanded && (
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 5,
+              paddingLeft: 4,
+            }}
+          >
+            {subagents.map((sub) => {
+              const dotColor = sub.isRunning
+                ? theme.colors.accent
+                : sub.status === "error"
+                  ? theme.colors.statusDanger
+                  : theme.colors.foregroundMuted;
+              const shortTitle =
+                sub.title.length <= 28 ? sub.title : `${sub.title.slice(0, 27)}…`;
+              return (
+                <Pressable
+                  key={sub.id}
+                  disabled={!onOpenAgent}
+                  accessibilityRole="button"
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    onOpenAgent?.(sub.id);
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor:
+                      sub.isRunning || sub.status === "error" ? dotColor : theme.colors.border,
+                    borderWidth: 1,
+                  }}
+                >
+                  <StatusDot color={dotColor} size={5} />
+                  <Text
+                    style={{
+                      color: sub.isRunning ? theme.colors.accent : theme.colors.foreground,
+                      fontSize: 10,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {shortTitle}
+                  </Text>
+                  {sub.branchName && (
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 9 }}>
+                      ({sub.branchName.length <= 16 ? sub.branchName : `${sub.branchName.slice(0, 15)}…`})
+                    </Text>
+                  )}
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+      </View>
+    );
+  }
+
+  return (
+    <View
+      style={{
+        backgroundColor: theme.colors.surface1,
+        borderColor: runningCount > 0 ? theme.colors.accent : theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 10,
+        paddingHorizontal: 12,
+        paddingVertical: 9,
+        gap: 8,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => setExpanded((prev) => !prev)}
+        style={{
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+          <Icon name="GitBranch" size={13} color={headerAccent} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+            Subagents ({subagents.length})
+          </Text>
+          {runningCount > 0 && (
+            <Pill label={`${runningCount} running`} color={theme.colors.accent} />
+          )}
+          {errorCount > 0 && (
+            <Pill label={`${errorCount} error`} color={theme.colors.statusDanger} />
+          )}
+        </View>
+        <Icon
+          name={expanded ? "ChevronUp" : "ChevronDown"}
+          size={14}
+          color={theme.colors.foregroundMuted}
+        />
+      </Pressable>
+
+      {expanded && (
+        <View style={{ gap: 6 }}>
+          {subagents.map((sub) => {
+            const dotColor = sub.isRunning
+              ? theme.colors.accent
+              : sub.status === "error"
+                ? theme.colors.statusDanger
+                : theme.colors.foregroundMuted;
+            return (
+              <Pressable
+                key={sub.id}
+                disabled={!onOpenAgent}
+                accessibilityRole="button"
+                onPress={() => onOpenAgent?.(sub.id)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  paddingHorizontal: compact ? 8 : 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor:
+                    sub.isRunning || sub.status === "error" ? dotColor : theme.colors.border,
+                  borderWidth: 1,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1 }}>
+                  <StatusDot color={dotColor} size={6} />
+                  <View style={{ flex: 1, gap: 1 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: sub.isRunning ? theme.colors.accent : theme.colors.foreground,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {sub.title}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+                    >
+                      {sub.status} · {sub.provider}
+                      {sub.branchName ? ` · ${sub.branchName}` : ""}
+                      {sub.parentAgentTitle ? ` · via ${sub.parentAgentTitle}` : ""}
+                    </Text>
+                  </View>
+                </View>
+                {onOpenAgent && (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                    <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                      Open
+                    </Text>
+                    <Icon name="ChevronRight" size={12} color={theme.colors.accent} />
+                  </View>
+                )}
+              </Pressable>
+            );
+          })}
         </View>
       )}
     </View>

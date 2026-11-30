@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   answerQuestionRpc,
+  closeQuestionRpc,
   completeGrillRpc,
   getBriefRpc,
   getInboxRpc,
@@ -15,8 +16,10 @@ import {
   updateDecisionStatusRpc,
   watchBriefSubscription,
 } from "./shared/contracts";
+import { captureTurnActionItems } from "./server/action-detector";
 import {
   handleAnswerQuestion,
+  handleCloseQuestion,
   handleCompleteGrill,
   handleGetBrief,
   handleGetInbox,
@@ -57,6 +60,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getInboxRpc, (input, { paseo }) => handleGetInbox(input, paseo));
   server.handle(markSeenRpc, (input, { paseo }) => handleMarkSeen(input, paseo));
   server.handle(answerQuestionRpc, (input, { paseo }) => handleAnswerQuestion(input, paseo));
+  server.handle(closeQuestionRpc, (input, { paseo }) => handleCloseQuestion(input, paseo));
   server.handle(updateDecisionStatusRpc, (input, { paseo }) =>
     handleUpdateDecisionStatus(input, paseo),
   );
@@ -121,10 +125,20 @@ export default function contribute(server: PluginServerContext) {
     await notifyWorkspaceActivity(agent.cwd);
   });
 
-  const removeTurnAfterHook = server.addHook("agent.turn.after", async ({ agent }) => {
-    trackSubagentTurnEnd(agent.id);
-    await notifyWorkspaceActivity(agent.cwd);
-  });
+  const removeTurnAfterHook = server.addHook(
+    "agent.turn.after",
+    async ({ agent, turnId, outcome }, { paseo, signal }) => {
+      trackSubagentTurnEnd(agent.id);
+      if (outcome.kind === "completed") {
+        try {
+          await captureTurnActionItems(agent, turnId, paseo, signal);
+        } catch {
+          // Never fail turn-after lifecycle on heuristic capture errors.
+        }
+      }
+      await notifyWorkspaceActivity(agent.cwd);
+    },
+  );
 
   const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
     trackSubagentTurnEnd(agent.id);

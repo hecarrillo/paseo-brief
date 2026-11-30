@@ -144,6 +144,12 @@ export type QuestionDeliveryStatus = z.infer<typeof questionDeliveryStatusSchema
 export const questionKindSchema = z.enum(["decision", "approval", "action"]);
 export type QuestionKind = z.infer<typeof questionKindSchema>;
 
+export const questionCommandSchema = z.object({
+  label: z.string().min(1),
+  command: z.string().min(1),
+});
+export type QuestionCommand = z.infer<typeof questionCommandSchema>;
+
 export const openQuestionSchema = z.object({
   id: z.string().min(1),
   kind: questionKindSchema.default("decision"),
@@ -153,6 +159,9 @@ export const openQuestionSchema = z.object({
   affectedDecisionIds: z.array(z.string()).default([]),
   affectedNodeIds: z.array(z.string()).default([]),
   options: z.array(questionOptionSchema).default([]),
+  commands: z.array(questionCommandSchema).default([]),
+  autoCaptured: z.boolean().optional(),
+  sourceTurnId: z.string().optional(),
   status: z.enum(["open", "answered", "closed"]).default("open"),
   askedByAgentId: z.string().optional(),
   askedByAgentTitle: z.string().optional(),
