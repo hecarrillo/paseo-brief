@@ -4,7 +4,7 @@ import {
   useRpc,
   useSubscription,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -12,11 +12,13 @@ import {
   answerQuestionRpc,
   getInboxRpc,
   setProjectStageRpc,
+  updateDecisionStatusRpc,
   watchBriefSubscription,
+  type InboxPendingDecision,
   type InboxProjectItem,
   type ProjectDeliveryStatus,
 } from "../shared/contracts";
-import type { ProjectStage } from "../shared/schema";
+import type { DecisionStatus, ProjectStage } from "../shared/schema";
 import { formatShortTime, Pill, QuestionCard, StatusDot } from "./components";
 
 type Theme = PluginHostProps["theme"];
@@ -47,6 +49,274 @@ function projectStatusColor(status: ProjectDeliveryStatus, theme: Theme): string
 
 function truncateLabel(text: string, max = 28): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
+/** Interactive card for a needs_call or drifted decision that has no open question card yet. */
+function PendingDecisionCard({
+  item,
+  theme,
+  compact,
+  defaultExpanded,
+  submitting,
+  onOpenBrief,
+  onOpenAgent,
+  onSubmitAction,
+}: {
+  item: InboxPendingDecision;
+  theme: Theme;
+  compact: boolean;
+  defaultExpanded: boolean;
+  submitting: boolean;
+  onOpenBrief: () => void;
+  onOpenAgent?: () => void;
+  onSubmitAction: (payload: {
+    workspaceId: string;
+    decisionId: string;
+    status: DecisionStatus;
+    message: string;
+    notifyAgent: boolean;
+  }) => void;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [note, setNote] = useState("");
+  const dec = item.decision;
+  const isNeedsCall = dec.status === "needs_call";
+  const accentColor = isNeedsCall ? theme.colors.statusWarning : theme.colors.statusDanger;
+
+  return (
+    <View
+      style={{
+        backgroundColor: theme.colors.surface1,
+        borderColor: accentColor,
+        borderWidth: 1,
+        borderRadius: 10,
+        overflow: "hidden",
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => setExpanded((prev) => !prev)}
+        style={{
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          gap: 4,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+            <Pill label={dec.id} color={accentColor} backgroundColor={theme.colors.surface2} />
+            <Pill label={isNeedsCall ? "Needs call" : "Drifted"} color={accentColor} />
+            <Text
+              numberOfLines={expanded ? undefined : 1}
+              style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700", flex: 1 }}
+            >
+              {dec.title}
+            </Text>
+          </View>
+          <Icon
+            name={expanded ? "ChevronDown" : "ChevronRight"}
+            size={14}
+            color={theme.colors.foregroundMuted}
+          />
+        </View>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {item.repoName} / {item.branchName} · updated {formatShortTime(dec.updatedAt)}
+        </Text>
+      </Pressable>
+
+      {expanded && (
+        <View
+          style={{
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+            padding: compact ? 12 : 14,
+            gap: 10,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          {dec.driftNote && (
+            <Text style={{ color: accentColor, fontSize: 12, fontWeight: "600" }}>
+              {dec.driftNote}
+            </Text>
+          )}
+          <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 19 }}>
+            {dec.decision}
+          </Text>
+          {dec.rationale && (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              Why: {dec.rationale}
+            </Text>
+          )}
+
+          <TextInput
+            value={note}
+            onChangeText={setNote}
+            placeholder="Add instruction, approval condition, or note (optional)..."
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={{
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+              borderWidth: 1,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              color: theme.colors.foreground,
+              fontSize: 12,
+            }}
+          />
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable
+              disabled={submitting}
+              accessibilityRole="button"
+              onPress={() => {
+                const msg = note.trim()
+                  ? `Approved ${dec.id}: ${note.trim()}`
+                  : `Approved ${dec.id} ("${dec.title}"). Proceed with this decision.`;
+                onSubmitAction({
+                  workspaceId: item.workspaceId,
+                  decisionId: dec.id,
+                  status: "agreed",
+                  message: msg,
+                  notifyAgent: true,
+                });
+                setNote("");
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                backgroundColor: theme.colors.accent,
+                paddingHorizontal: 12,
+                paddingVertical: 8,
+                borderRadius: 8,
+                opacity: submitting ? 0.55 : 1,
+              }}
+            >
+              <Icon name="Check" size={13} color={theme.colors.accentForeground} />
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
+                {isNeedsCall ? "Approve & reply" : "Mark agreed & reply"}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              disabled={submitting}
+              accessibilityRole="button"
+              onPress={() => {
+                const extra = note.trim() ? ` Context: ${note.trim()}` : "";
+                onSubmitAction({
+                  workspaceId: item.workspaceId,
+                  decisionId: dec.id,
+                  status: dec.status,
+                  message: `Post concrete options for ${dec.id} ("${dec.title}") using brief_ask_question so I can choose from Brief Inbox.${extra}`,
+                  notifyAgent: true,
+                });
+                setNote("");
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+                borderWidth: 1,
+                paddingHorizontal: 11,
+                paddingVertical: 8,
+                borderRadius: 8,
+                opacity: submitting ? 0.55 : 1,
+              }}
+            >
+              <Icon name="Send" size={12} color={theme.colors.foreground} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                Ask for options
+              </Text>
+            </Pressable>
+
+            {note.trim().length > 0 && (
+              <Pressable
+                disabled={submitting}
+                accessibilityRole="button"
+                onPress={() => {
+                  onSubmitAction({
+                    workspaceId: item.workspaceId,
+                    decisionId: dec.id,
+                    status: dec.status,
+                    message: note.trim(),
+                    notifyAgent: true,
+                  });
+                  setNote("");
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: accentColor,
+                  borderWidth: 1,
+                  paddingHorizontal: 11,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  opacity: submitting ? 0.55 : 1,
+                }}
+              >
+                <Icon name="Send" size={12} color={accentColor} />
+                <Text style={{ color: accentColor, fontSize: 12, fontWeight: "700" }}>
+                  Send note
+                </Text>
+              </Pressable>
+            )}
+
+            <Pressable
+              accessibilityRole="button"
+              onPress={onOpenBrief}
+              style={{
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+                borderWidth: 1,
+                paddingHorizontal: 11,
+                paddingVertical: 8,
+                borderRadius: 8,
+              }}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                Open brief
+              </Text>
+            </Pressable>
+
+            {onOpenAgent && (
+              <Pressable
+                accessibilityRole="button"
+                onPress={onOpenAgent}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.accent,
+                  borderWidth: 1,
+                  paddingHorizontal: 11,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                }}
+              >
+                <Icon name="MessageSquare" size={12} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                  {item.agentTitle ? `Agent: ${truncateLabel(item.agentTitle, 20)}` : "Open agent"}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+      )}
+    </View>
+  );
 }
 
 function ProjectCard({
@@ -250,6 +520,12 @@ function ProjectCard({
           {project.summary.openQuestions > 0 && (
             <Pill label={`${project.summary.openQuestions} Q`} color={theme.colors.statusWarning} />
           )}
+          {project.summary.needsCallDecisions > 0 && (
+            <Pill
+              label={`${project.summary.needsCallDecisions} call`}
+              color={theme.colors.statusWarning}
+            />
+          )}
           {project.summary.driftedDecisions > 0 && (
             <Pill
               label={`${project.summary.driftedDecisions} drift`}
@@ -394,6 +670,20 @@ function ProjectCard({
         </View>
       )}
 
+      {project.pendingItemSummary && (
+        <Text
+          numberOfLines={1}
+          style={{
+            color:
+              project.status === "blocked" ? theme.colors.statusDanger : theme.colors.statusWarning,
+            fontSize: 11,
+            fontWeight: "600",
+          }}
+        >
+          Pending: {project.pendingItemSummary}
+        </Text>
+      )}
+
       {project.latestUpdateSummary && (
         <Text
           numberOfLines={1}
@@ -417,6 +707,7 @@ export function BriefInboxScreen({
   const queryClient = useQueryClient();
   const getInbox = useRpc(getInboxRpc);
   const answerQuestion = useRpc(answerQuestionRpc);
+  const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
   const setProjectStage = useRpc(setProjectStageRpc);
 
   const [filter, setFilter] = useState<ProjectFilter>("all");
@@ -468,8 +759,31 @@ export function BriefInboxScreen({
     },
   });
 
+  const decisionMutation = useMutation({
+    mutationFn: (payload: {
+      workspaceId: string;
+      decisionId: string;
+      status: DecisionStatus;
+      message: string;
+      notifyAgent: boolean;
+    }) => updateDecisionStatus(payload),
+    onSuccess(result, variables) {
+      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      toast.show(result.note, { variant: result.notifiedAgentId ? "success" : "info" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
   const projects = inboxQuery.data?.projects ?? [];
   const openQuestions = inboxQuery.data?.openQuestions ?? [];
+  const pendingDecisions = inboxQuery.data?.pendingDecisions ?? [];
+  const needsCallDecisions = pendingDecisions.filter((d) => d.decision.status === "needs_call");
+  const driftedDecisions = pendingDecisions.filter((d) => d.decision.status === "drifted");
+  const waitingTotal = openQuestions.length + needsCallDecisions.length;
   const failedDeliveries = inboxQuery.data?.failedDeliveries ?? [];
 
   const counts = useMemo(() => {
@@ -597,11 +911,11 @@ export function BriefInboxScreen({
         </View>
       )}
 
-      {/* Open questions, approvals & actions waiting on user across all worktrees */}
-      {openQuestions.length > 0 && (
+      {/* Open questions, approvals, actions & needs_call decisions waiting on user */}
+      {waitingTotal > 0 && (
         <View style={{ gap: 8 }}>
           <Text style={{ color: theme.colors.statusWarning, fontSize: 14, fontWeight: "700" }}>
-            Waiting on you ({openQuestions.length})
+            Waiting on you ({waitingTotal})
           </Text>
           {openQuestions.map((item, idx) => (
             <QuestionCard
@@ -627,6 +941,55 @@ export function BriefInboxScreen({
               onSubmitAnswer={(payload) =>
                 answerMutation.mutate({ workspaceId: item.workspaceId, ...payload })
               }
+            />
+          ))}
+          {needsCallDecisions.map((item, idx) => (
+            <PendingDecisionCard
+              key={`${item.workspaceId}:${item.decision.id}`}
+              item={item}
+              theme={theme}
+              compact={layout.compact}
+              defaultExpanded={openQuestions.length === 0 && idx === 0}
+              submitting={decisionMutation.isPending}
+              onOpenBrief={() => {
+                navigation?.openWorkspace({ workspaceId: item.workspaceId });
+                openBriefForWorkspace(item.workspaceId);
+              }}
+              onOpenAgent={
+                item.agentId && navigation?.openAgent
+                  ? () => navigation.openAgent({ agentId: item.agentId!, focusHost: true })
+                  : undefined
+              }
+              onSubmitAction={(payload) => decisionMutation.mutate(payload)}
+            />
+          ))}
+        </View>
+      )}
+
+      {/* Drifted decisions across worktrees (collapsed 1-liners, expand for options) */}
+      {driftedDecisions.length > 0 && (
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 14, fontWeight: "700" }}>
+            Drifted decisions ({driftedDecisions.length})
+          </Text>
+          {driftedDecisions.map((item) => (
+            <PendingDecisionCard
+              key={`${item.workspaceId}:${item.decision.id}`}
+              item={item}
+              theme={theme}
+              compact={layout.compact}
+              defaultExpanded={false}
+              submitting={decisionMutation.isPending}
+              onOpenBrief={() => {
+                navigation?.openWorkspace({ workspaceId: item.workspaceId });
+                openBriefForWorkspace(item.workspaceId);
+              }}
+              onOpenAgent={
+                item.agentId && navigation?.openAgent
+                  ? () => navigation.openAgent({ agentId: item.agentId!, focusHost: true })
+                  : undefined
+              }
+              onSubmitAction={(payload) => decisionMutation.mutate(payload)}
             />
           ))}
         </View>

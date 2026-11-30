@@ -714,7 +714,11 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           signal,
         });
 
-        const openQuestionsCount = saved.branch.questions.filter((q) => q.status === "open").length;
+        const openQuestions = saved.branch.questions.filter((q) => q.status === "open");
+        const coveredDecisionIds = new Set(openQuestions.flatMap((q) => q.affectedDecisionIds));
+        const unlinkedNeedsCallIds = touchedDecisions
+          .filter((d) => d.status === "needs_call" && !coveredDecisionIds.has(d.id))
+          .map((d) => d.id);
         const touchedNodeRoles = Array.from(touchedNodeIds).map(
           (id) => nodes.find((n) => n.id === id)?.role,
         );
@@ -725,12 +729,22 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           ...touchedNodeRoles,
           ...touchedDecisions.map((d) => d.driftNote),
         ];
-        const missingWaitingCard = openQuestionsCount === 0 && mentionsWaitingOnUser(waitingTexts);
+        const missingWaitingCard =
+          unlinkedNeedsCallIds.length > 0 ||
+          (openQuestions.length === 0 && mentionsWaitingOnUser(waitingTexts));
 
         const baseMsg = `Updated Shared Brief for ${saved.branch.repoName}/${saved.branch.branch} (${saved.branch.decisions.length} decisions, ${saved.branch.architecture.nodes.length} nodes). HTML rendered at ${saved.paths.htmlPath}.`;
-        const reminder = missingWaitingCard
-          ? `\n\nACTION REQUIRED: Your update says you are waiting on the user, but there are 0 open cards on the Shared Brief. Call brief_ask_question (kind: "approval" or "action") right now so it surfaces in Brief Inbox and the user can unblock you in one click.`
-          : "";
+        const reminderParts: string[] = [];
+        if (unlinkedNeedsCallIds.length > 0) {
+          reminderParts.push(
+            `ACTION REQUIRED: Decision(s) ${unlinkedNeedsCallIds.join(", ")} are marked needs_call without an open brief_ask_question card. Call brief_ask_question referencing ${unlinkedNeedsCallIds.join(", ")} with concrete options so the user sees options in Brief Inbox.`,
+          );
+        } else if (missingWaitingCard) {
+          reminderParts.push(
+            `ACTION REQUIRED: Your update says you are waiting on the user, but there are 0 open cards on the Shared Brief. Call brief_ask_question (kind: "approval" or "action") right now so it surfaces in Brief Inbox and the user can unblock you in one click.`,
+          );
+        }
+        const reminder = reminderParts.length > 0 ? `\n\n${reminderParts.join("\n")}` : "";
 
         return {
           text: `${baseMsg}${reminder}`,
@@ -920,8 +934,15 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         );
 
         const updated = saved.branch.decisions.find((d) => d.id === input.id);
+        const hasOpenCard = saved.branch.questions.some(
+          (q) => q.status === "open" && q.affectedDecisionIds.includes(input.id),
+        );
+        const needsCallReminder =
+          updated?.status === "needs_call" && !hasOpenCard
+            ? `\n\nACTION REQUIRED: Decision "${input.id}" is marked needs_call without an open brief_ask_question card. Call brief_ask_question referencing "${input.id}" with concrete options so the user sees options in Brief Inbox.`
+            : "";
         return {
-          text: `Decision ${input.id} is now "${updated?.status ?? "updated"}".`,
+          text: `Decision ${input.id} is now "${updated?.status ?? "updated"}".${needsCallReminder}`,
           structuredContent: updated,
         };
       });

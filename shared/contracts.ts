@@ -48,6 +48,17 @@ export const inboxQuestionItemSchema = z.object({
 });
 export type InboxQuestionItem = z.infer<typeof inboxQuestionItemSchema>;
 
+export const inboxPendingDecisionSchema = z.object({
+  workspaceId: z.string(),
+  workspaceName: z.string(),
+  repoName: z.string(),
+  branchName: z.string(),
+  agentId: z.string().nullable(),
+  agentTitle: z.string().nullable(),
+  decision: decisionSchema,
+});
+export type InboxPendingDecision = z.infer<typeof inboxPendingDecisionSchema>;
+
 export const projectDeliveryStatusSchema = z.enum([
   "needs_input",
   "blocked",
@@ -81,6 +92,7 @@ export const inboxProjectItemSchema = z.object({
   pendingPermissionsCount: z.number().int().nonnegative(),
   screenshotProofCount: z.number().int().nonnegative(),
   explicitStage: projectStageSchema.nullable(),
+  pendingItemSummary: z.string().nullable(),
   latestUpdateSummary: z.string().nullable(),
   latestUpdateAt: z.string().nullable(),
   activityAt: z.string().nullable(),
@@ -119,6 +131,7 @@ export const getInboxRpc = defineRpc({
   output: z.object({
     projects: z.array(inboxProjectItemSchema),
     openQuestions: z.array(inboxQuestionItemSchema),
+    pendingDecisions: z.array(inboxPendingDecisionSchema),
     failedDeliveries: z.array(inboxQuestionItemSchema),
     attentionWorkspaces: z.array(inboxAttentionWorkspaceSchema),
   }),

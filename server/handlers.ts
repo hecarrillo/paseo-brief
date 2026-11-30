@@ -11,6 +11,7 @@ import type {
   getInboxRpc,
   InboxAgentRef,
   InboxAttentionWorkspace,
+  InboxPendingDecision,
   InboxProjectItem,
   InboxQuestionItem,
   listBriefSummariesRpc,
@@ -228,6 +229,7 @@ export async function handleGetInbox(
 
   const projects: InboxProjectItem[] = [];
   const openQuestions: InboxQuestionItem[] = [];
+  const pendingDecisions: InboxPendingDecision[] = [];
   const failedDeliveries: InboxQuestionItem[] = [];
   const attentionWorkspaces: InboxAttentionWorkspace[] = [];
 
@@ -354,6 +356,7 @@ export async function handleGetInbox(
         const primaryAgent = inboxAgents[0] ?? null;
 
         let screenshotProofCount = 0;
+        let pendingItemSummary: string | null = null;
         if (branch) {
           for (const node of branch.architecture.nodes) {
             screenshotProofCount += node.proof.filter(isScreenshotProof).length;
@@ -363,6 +366,7 @@ export async function handleGetInbox(
           }
 
           const decById = new Map(branch.decisions.map((d) => [d.id, d]));
+          const coveredByOpenQuestion = new Set<string>();
           for (const q of branch.questions) {
             const affectedDecisions = q.affectedDecisionIds
               .map((id) => decById.get(id))
@@ -376,6 +380,12 @@ export async function handleGetInbox(
               null;
 
             if (q.status === "open") {
+              for (const decId of q.affectedDecisionIds) {
+                coveredByOpenQuestion.add(decId);
+              }
+              if (!pendingItemSummary) {
+                pendingItemSummary = `${q.id}: ${q.title}`;
+              }
               openQuestions.push({
                 workspaceId: workspace.id,
                 workspaceName,
@@ -397,6 +407,39 @@ export async function handleGetInbox(
                 question: q,
                 affectedDecisions,
               });
+            }
+          }
+
+          // Surface unlinked needs_call and drifted decisions directly in Inbox with actionable options.
+          for (const dec of branch.decisions) {
+            if (dec.status === "needs_call" && !coveredByOpenQuestion.has(dec.id)) {
+              const decAgent = dec.updatedByAgentId ? wsAgentsById.get(dec.updatedByAgentId) : undefined;
+              pendingDecisions.push({
+                workspaceId: workspace.id,
+                workspaceName,
+                repoName,
+                branchName,
+                agentId: decAgent?.id ?? primaryAgent?.id ?? null,
+                agentTitle: decAgent?.title?.trim() ?? dec.updatedByAgentTitle ?? primaryAgent?.title ?? null,
+                decision: dec,
+              });
+              if (!pendingItemSummary) {
+                pendingItemSummary = `Needs call (${dec.id}): ${dec.title}`;
+              }
+            } else if (dec.status === "drifted") {
+              const decAgent = dec.updatedByAgentId ? wsAgentsById.get(dec.updatedByAgentId) : undefined;
+              pendingDecisions.push({
+                workspaceId: workspace.id,
+                workspaceName,
+                repoName,
+                branchName,
+                agentId: decAgent?.id ?? primaryAgent?.id ?? null,
+                agentTitle: decAgent?.title?.trim() ?? dec.updatedByAgentTitle ?? primaryAgent?.title ?? null,
+                decision: dec,
+              });
+              if (!pendingItemSummary) {
+                pendingItemSummary = `Drifted (${dec.id}): ${dec.title}`;
+              }
             }
           }
         }
@@ -522,6 +565,7 @@ export async function handleGetInbox(
           pendingPermissionsCount,
           screenshotProofCount,
           explicitStage: branch?.stage ?? null,
+          pendingItemSummary,
           latestUpdateSummary: latestUpdate?.summary ?? null,
           latestUpdateAt: latestUpdate?.at ?? null,
           activityAt: branch?.updatedAt ?? workspace.activityAt ?? null,
@@ -549,6 +593,12 @@ export async function handleGetInbox(
   );
 
   openQuestions.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
+  pendingDecisions.sort((a, b) => {
+    const prioA = a.decision.status === "needs_call" ? 0 : 1;
+    const prioB = b.decision.status === "needs_call" ? 0 : 1;
+    if (prioA !== prioB) return prioA - prioB;
+    return b.decision.updatedAt.localeCompare(a.decision.updatedAt);
+  });
   failedDeliveries.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
   projects.sort((a, b) => {
     const prioDiff = PROJECT_STATUS_PRIORITY[a.status] - PROJECT_STATUS_PRIORITY[b.status];
@@ -569,7 +619,7 @@ export async function handleGetInbox(
     return scoreB - scoreA;
   });
 
-  return { projects, openQuestions, failedDeliveries, attentionWorkspaces };
+  return { projects, openQuestions, pendingDecisions, failedDeliveries, attentionWorkspaces };
 }
 
 export async function handleSetProjectStage(
