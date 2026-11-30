@@ -1,0 +1,362 @@
+import { z } from "zod";
+
+export const decisionStatusSchema = z.enum([
+  "agreed",
+  "built",
+  "drifted",
+  "needs_call",
+  "superseded",
+]);
+export type DecisionStatus = z.infer<typeof decisionStatusSchema>;
+
+export const nodeStatusSchema = z.enum([
+  "unchanged",
+  "changed",
+  "added",
+  "removed",
+  "at_risk",
+]);
+export type NodeStatus = z.infer<typeof nodeStatusSchema>;
+
+export const proofKindSchema = z.enum(["file", "screenshot", "check", "url"]);
+export type ProofKind = z.infer<typeof proofKindSchema>;
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+export function isImageFilePath(filePath?: string | null): boolean {
+  if (!filePath) return false;
+  return IMAGE_EXT_RE.test(filePath.trim());
+}
+
+export const decisionProofSchema = z.object({
+  label: z.string().min(1),
+  kind: proofKindSchema.optional(),
+  path: z.string().optional(),
+  imagePath: z.string().optional(),
+  detail: z.string().optional(),
+  capturedAt: z.string().optional(),
+  verifiedExists: z.boolean().optional(),
+  imageVerifiedExists: z.boolean().optional(),
+});
+export const proofItemSchema = decisionProofSchema;
+export type DecisionProof = z.infer<typeof decisionProofSchema>;
+export type ProofItem = DecisionProof;
+
+export function getProofScreenshotPath(proof: ProofItem): string | null {
+  if (proof.imagePath?.trim()) return proof.imagePath.trim();
+  if (proof.path?.trim() && (proof.kind === "screenshot" || isImageFilePath(proof.path))) {
+    return proof.path.trim();
+  }
+  return null;
+}
+
+export function isScreenshotProof(proof: ProofItem): boolean {
+  return Boolean(getProofScreenshotPath(proof));
+}
+
+export const decisionHistoryEntrySchema = z.object({
+  at: z.string(),
+  by: z.string(),
+  action: z.enum([
+    "created",
+    "status_changed",
+    "resolved_question",
+    "edited",
+    "proof_updated",
+  ]),
+  previousStatus: decisionStatusSchema.optional(),
+  previousTitle: z.string().optional(),
+  previousDecision: z.string().optional(),
+  previousRationale: z.string().optional(),
+  note: z.string().optional(),
+});
+export type DecisionHistoryEntry = z.infer<typeof decisionHistoryEntrySchema>;
+
+export const decisionSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  decision: z.string().min(1),
+  rationale: z.string().optional(),
+  status: decisionStatusSchema.default("agreed"),
+  statusBeforeCall: decisionStatusSchema.optional(),
+  pendingRewriteForQuestionId: z.string().optional(),
+  affectsNodes: z.array(z.string()).default([]),
+  proof: z.array(decisionProofSchema).default([]),
+  driftNote: z.string().optional(),
+  history: z.array(decisionHistoryEntrySchema).default([]),
+  updatedAt: z.string(),
+  updatedByAgentId: z.string().optional(),
+  updatedByAgentTitle: z.string().optional(),
+});
+export type Decision = z.infer<typeof decisionSchema>;
+
+export const architectureNodeSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  role: z.string().min(1),
+  layer: z.string().optional(),
+  status: nodeStatusSchema.default("unchanged"),
+  files: z.array(z.string()).default([]),
+  proof: z.array(proofItemSchema).default([]),
+});
+export type ArchitectureNode = z.infer<typeof architectureNodeSchema>;
+
+export const architectureEdgeSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().min(1),
+  changed: z.boolean().default(false),
+});
+export type ArchitectureEdge = z.infer<typeof architectureEdgeSchema>;
+
+export const architectureSchema = z.object({
+  summary: z.string().optional(),
+  nodes: z.array(architectureNodeSchema).default([]),
+  edges: z.array(architectureEdgeSchema).default([]),
+});
+export type ArchitectureMap = z.infer<typeof architectureSchema>;
+
+export const questionOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  summary: z.string().min(1),
+  impact: z.string().optional(),
+  recommended: z.boolean().default(false),
+});
+export type QuestionOption = z.infer<typeof questionOptionSchema>;
+
+export const questionAnswerSchema = z.object({
+  optionId: z.string().optional(),
+  optionLabel: z.string().optional(),
+  note: z.string().optional(),
+  answeredAt: z.string(),
+});
+export type QuestionAnswer = z.infer<typeof questionAnswerSchema>;
+
+export const questionDeliveryStatusSchema = z.enum([
+  "pending",
+  "delivered",
+  "failed",
+  "saved_only",
+]);
+export type QuestionDeliveryStatus = z.infer<typeof questionDeliveryStatusSchema>;
+
+export const questionKindSchema = z.enum(["decision", "approval", "action"]);
+export type QuestionKind = z.infer<typeof questionKindSchema>;
+
+export const openQuestionSchema = z.object({
+  id: z.string().min(1),
+  kind: questionKindSchema.default("decision"),
+  title: z.string().min(1),
+  prompt: z.string().min(1),
+  whyNow: z.string().min(1),
+  affectedDecisionIds: z.array(z.string()).default([]),
+  affectedNodeIds: z.array(z.string()).default([]),
+  options: z.array(questionOptionSchema).default([]),
+  status: z.enum(["open", "answered", "closed"]).default("open"),
+  askedByAgentId: z.string().optional(),
+  askedByAgentTitle: z.string().optional(),
+  askedAt: z.string(),
+  answer: questionAnswerSchema.optional(),
+  deliveryStatus: questionDeliveryStatusSchema.optional(),
+  deliveryError: z.string().optional(),
+  deliveredToAgentId: z.string().optional(),
+  closedReason: z.string().optional(),
+  closedAt: z.string().optional(),
+});
+export type OpenQuestion = z.infer<typeof openQuestionSchema>;
+
+export const briefUpdateKindSchema = z.enum([
+  "brief_created",
+  "brief_synced",
+  "decision_added",
+  "decision_updated",
+  "proof_added",
+  "architecture_updated",
+  "question_asked",
+  "question_answered",
+  "question_closed",
+  "user_note",
+  "grill_started",
+  "grill_completed",
+]);
+export type BriefUpdateKind = z.infer<typeof briefUpdateKindSchema>;
+
+export const briefUpdateEventSchema = z.object({
+  id: z.string().min(1),
+  at: z.string(),
+  by: z.string(),
+  kind: briefUpdateKindSchema,
+  summary: z.string().min(1),
+  targetDecisionIds: z.array(z.string()).default([]),
+  targetNodeIds: z.array(z.string()).default([]),
+  commit: z.string().optional(),
+});
+export type BriefUpdateEvent = z.infer<typeof briefUpdateEventSchema>;
+
+export const projectStageSchema = z.enum([
+  "planning",
+  "building",
+  "ready_to_test",
+  "done",
+]);
+export type ProjectStage = z.infer<typeof projectStageSchema>;
+
+export const grillSessionStatusSchema = z.enum([
+  "active",
+  "ready_to_lock",
+  "completed",
+]);
+export type GrillSessionStatus = z.infer<typeof grillSessionStatusSchema>;
+
+export const grillSessionSchema = z.object({
+  status: grillSessionStatusSchema,
+  round: z.number().int().min(1).default(1),
+  goal: z.string().optional(),
+  frontierSummary: z.string().optional(),
+  startedAt: z.string(),
+  completedAt: z.string().optional(),
+  startedByAgentId: z.string().optional(),
+  startedByAgentTitle: z.string().optional(),
+});
+export type GrillSession = z.infer<typeof grillSessionSchema>;
+
+export const branchBriefSchema = z.object({
+  version: z.literal(1).default(1),
+  repoName: z.string().min(1),
+  branch: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  impactSummary: z.string().optional(),
+  stage: projectStageSchema.optional(),
+  grillSession: grillSessionSchema.optional(),
+  nonGoals: z.array(z.string()).default([]),
+  architecture: architectureSchema.default({ nodes: [], edges: [] }),
+  decisions: z.array(decisionSchema).default([]),
+  questions: z.array(openQuestionSchema).default([]),
+  updates: z.array(briefUpdateEventSchema).default([]),
+  lastVerifiedCommit: z.string().optional(),
+  lastSeenByUserAt: z.string().optional(),
+  updatedAt: z.string(),
+  updatedByAgentId: z.string().optional(),
+  updatedByAgentTitle: z.string().optional(),
+});
+export type BranchBrief = z.infer<typeof branchBriefSchema>;
+
+export const repoInvariantSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  detail: z.string().min(1),
+});
+export type RepoInvariant = z.infer<typeof repoInvariantSchema>;
+
+export const glossaryEntrySchema = z.object({
+  term: z.string().min(1),
+  meaning: z.string().min(1),
+});
+export type GlossaryEntry = z.infer<typeof glossaryEntrySchema>;
+
+export const repoBaselineSchema = z.object({
+  version: z.literal(1).default(1),
+  repoName: z.string().min(1),
+  summary: z.string().min(1),
+  architecture: architectureSchema.default({ nodes: [], edges: [] }),
+  invariants: z.array(repoInvariantSchema).default([]),
+  glossary: z.array(glossaryEntrySchema).default([]),
+  updatedAt: z.string(),
+  updatedByAgentTitle: z.string().optional(),
+});
+export type RepoBaseline = z.infer<typeof repoBaselineSchema>;
+
+export const gitBriefStateSchema = z.object({
+  isGitRepo: z.boolean(),
+  isLinkedWorktree: z.boolean(),
+  branch: z.string().nullable(),
+  briefBranch: z.string().nullable(),
+  branchMismatch: z.boolean(),
+  headCommit: z.string().nullable(),
+  commitsSinceUpdate: z.number().int().nonnegative(),
+  dirtyFilesCount: z.number().int().nonnegative(),
+  gitError: z.string().nullable(),
+  repoRoot: z.string().nullable(),
+  gitTopLevel: z.string().nullable(),
+});
+export type GitBriefState = z.infer<typeof gitBriefStateSchema>;
+
+export const briefSummarySchema = z.object({
+  hasBrief: z.boolean(),
+  hasRepoBaseline: z.boolean(),
+  parseError: z.string().nullable(),
+  openQuestions: z.number().int().nonnegative(),
+  failedDeliveries: z.number().int().nonnegative(),
+  needsCallDecisions: z.number().int().nonnegative(),
+  driftedDecisions: z.number().int().nonnegative(),
+  builtDecisions: z.number().int().nonnegative(),
+  totalActiveDecisions: z.number().int().nonnegative(),
+  commitsSinceUpdate: z.number().int().nonnegative(),
+  dirtyFilesCount: z.number().int().nonnegative(),
+  branchMismatch: z.boolean(),
+  isStale: z.boolean(),
+  hasUnseenChanges: z.boolean(),
+  updatedAt: z.string().nullable(),
+});
+export type BriefSummary = z.infer<typeof briefSummarySchema>;
+
+export function summarizeBranchBrief(
+  branch: BranchBrief | null,
+  hasRepoBaseline: boolean,
+  git: GitBriefState,
+  parseError: string | null = null,
+): BriefSummary {
+  if (!branch) {
+    return {
+      hasBrief: false,
+      hasRepoBaseline,
+      parseError,
+      openQuestions: 0,
+      failedDeliveries: 0,
+      needsCallDecisions: 0,
+      driftedDecisions: 0,
+      builtDecisions: 0,
+      totalActiveDecisions: 0,
+      commitsSinceUpdate: 0,
+      dirtyFilesCount: git.dirtyFilesCount,
+      branchMismatch: false,
+      isStale: false,
+      hasUnseenChanges: false,
+      updatedAt: null,
+    };
+  }
+
+  const activeDecisions = branch.decisions.filter((d) => d.status !== "superseded");
+  // Do not mark active dirty worktrees stale on uncommitted edits alone; track committed drift,
+  // missing verification, branch mismatch, or git lookup errors.
+  const isStale =
+    git.commitsSinceUpdate > 0 ||
+    git.branchMismatch ||
+    (git.isGitRepo && !branch.lastVerifiedCommit) ||
+    Boolean(git.gitError);
+  const hasUnseenChanges = Boolean(
+    !branch.lastSeenByUserAt || branch.updatedAt > branch.lastSeenByUserAt,
+  );
+
+  return {
+    hasBrief: true,
+    hasRepoBaseline,
+    parseError,
+    openQuestions: branch.questions.filter((q) => q.status === "open").length,
+    failedDeliveries: branch.questions.filter(
+      (q) => q.status === "answered" && q.deliveryStatus === "failed",
+    ).length,
+    needsCallDecisions: activeDecisions.filter((d) => d.status === "needs_call").length,
+    driftedDecisions: activeDecisions.filter((d) => d.status === "drifted").length,
+    builtDecisions: activeDecisions.filter((d) => d.status === "built").length,
+    totalActiveDecisions: activeDecisions.length,
+    commitsSinceUpdate: git.commitsSinceUpdate,
+    dirtyFilesCount: git.dirtyFilesCount,
+    branchMismatch: git.branchMismatch,
+    isStale,
+    hasUnseenChanges,
+    updatedAt: branch.updatedAt,
+  };
+}

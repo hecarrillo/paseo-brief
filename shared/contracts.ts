@@ -1,0 +1,304 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+import {
+  branchBriefSchema,
+  briefSummarySchema,
+  decisionSchema,
+  decisionStatusSchema,
+  gitBriefStateSchema,
+  grillSessionStatusSchema,
+  openQuestionSchema,
+  projectStageSchema,
+  repoBaselineSchema,
+} from "./schema";
+
+export const workspaceBriefPayloadSchema = z.object({
+  workspaceId: z.string(),
+  workspaceDir: z.string(),
+  htmlPath: z.string(),
+  htmlExists: z.boolean(),
+  parseError: z.string().nullable(),
+  primaryAgentId: z.string().nullable().optional(),
+  primaryAgentTitle: z.string().nullable().optional(),
+  branch: branchBriefSchema.nullable(),
+  repo: repoBaselineSchema.nullable(),
+  git: gitBriefStateSchema,
+  summary: briefSummarySchema,
+});
+export type WorkspaceBriefPayload = z.infer<typeof workspaceBriefPayloadSchema>;
+
+export const inboxAgentRefSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  provider: z.string(),
+  status: z.string(),
+  isRunning: z.boolean(),
+});
+export type InboxAgentRef = z.infer<typeof inboxAgentRefSchema>;
+
+export const inboxQuestionItemSchema = z.object({
+  workspaceId: z.string(),
+  workspaceName: z.string(),
+  repoName: z.string(),
+  branchName: z.string(),
+  agentId: z.string().nullable(),
+  agentTitle: z.string().nullable(),
+  question: openQuestionSchema,
+  affectedDecisions: z.array(decisionSchema),
+});
+export type InboxQuestionItem = z.infer<typeof inboxQuestionItemSchema>;
+
+export const projectDeliveryStatusSchema = z.enum([
+  "needs_input",
+  "blocked",
+  "building",
+  "ready_to_test",
+  "in_progress",
+  "done",
+  "no_brief",
+]);
+export type ProjectDeliveryStatus = z.infer<typeof projectDeliveryStatusSchema>;
+
+export const inboxProjectItemSchema = z.object({
+  workspaceId: z.string(),
+  workspaceName: z.string(),
+  repoName: z.string(),
+  branchName: z.string(),
+  title: z.string(),
+  impactSummary: z.string(),
+  status: projectDeliveryStatusSchema,
+  statusLabel: z.string(),
+  isBuilding: z.boolean(),
+  isSubagentDriven: z.boolean(),
+  runningAgentsCount: z.number().int().nonnegative(),
+  runningSubagentsCount: z.number().int().nonnegative(),
+  activeAgentTitles: z.array(z.string()),
+  primaryAgentId: z.string().nullable(),
+  primaryAgentTitle: z.string().nullable(),
+  agents: z.array(inboxAgentRefSchema),
+  grillStatus: grillSessionStatusSchema.nullable(),
+  grillRound: z.number().int().positive().nullable(),
+  pendingPermissionsCount: z.number().int().nonnegative(),
+  screenshotProofCount: z.number().int().nonnegative(),
+  explicitStage: projectStageSchema.nullable(),
+  latestUpdateSummary: z.string().nullable(),
+  latestUpdateAt: z.string().nullable(),
+  activityAt: z.string().nullable(),
+  summary: briefSummarySchema,
+});
+export type InboxProjectItem = z.infer<typeof inboxProjectItemSchema>;
+
+export const inboxAttentionWorkspaceSchema = z.object({
+  workspaceId: z.string(),
+  workspaceName: z.string(),
+  repoName: z.string(),
+  branchName: z.string(),
+  summary: briefSummarySchema,
+});
+export type InboxAttentionWorkspace = z.infer<typeof inboxAttentionWorkspaceSchema>;
+
+export const getBriefRpc = defineRpc({
+  name: "brief.get",
+  input: z.object({
+    workspaceId: z.string().min(1),
+  }),
+  output: workspaceBriefPayloadSchema,
+});
+
+export const listBriefSummariesRpc = defineRpc({
+  name: "brief.summaries",
+  input: z.object({}),
+  output: z.object({
+    summaries: z.record(z.string(), briefSummarySchema),
+  }),
+});
+
+export const getInboxRpc = defineRpc({
+  name: "brief.inbox",
+  input: z.object({}),
+  output: z.object({
+    projects: z.array(inboxProjectItemSchema),
+    openQuestions: z.array(inboxQuestionItemSchema),
+    failedDeliveries: z.array(inboxQuestionItemSchema),
+    attentionWorkspaces: z.array(inboxAttentionWorkspaceSchema),
+  }),
+});
+
+export const setProjectStageRpc = defineRpc({
+  name: "brief.set-project-stage",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    stage: projectStageSchema,
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    stage: projectStageSchema,
+    note: z.string(),
+  }),
+});
+
+export const markSeenRpc = defineRpc({
+  name: "brief.mark-seen",
+  input: z.object({
+    workspaceId: z.string().min(1),
+  }),
+  output: z.object({
+    seenAt: z.string(),
+  }),
+});
+
+export const answerQuestionRpc = defineRpc({
+  name: "brief.answer-question",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    questionId: z.string().min(1),
+    optionId: z.string().optional(),
+    note: z.string().optional(),
+    sendToAgent: z.boolean().default(true),
+    targetAgentId: z.string().optional(),
+    retryDelivery: z.boolean().default(false),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    deliveryOk: z.boolean(),
+    deliveredToAgentId: z.string().nullable(),
+    deliveryNote: z.string(),
+  }),
+});
+
+export const updateDecisionStatusRpc = defineRpc({
+  name: "brief.update-decision-status",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    decisionId: z.string().min(1),
+    status: decisionStatusSchema,
+    driftNote: z.string().optional(),
+    message: z.string().optional(),
+    notifyAgent: z.boolean().default(true),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    notifiedAgentId: z.string().nullable(),
+    note: z.string(),
+  }),
+});
+
+export const openHtmlRpc = defineRpc({
+  name: "brief.open-html",
+  input: z.object({
+    workspaceId: z.string().min(1),
+  }),
+  output: z.object({
+    opened: z.boolean(),
+    htmlPath: z.string(),
+    message: z.string(),
+  }),
+});
+
+export const requestRefreshRpc = defineRpc({
+  name: "brief.request-refresh",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().optional(),
+    includeRepoBaseline: z.boolean().default(false),
+  }),
+  output: z.object({
+    sent: z.boolean(),
+    agentId: z.string().nullable(),
+    message: z.string(),
+  }),
+});
+
+export const readProofImageRpc = defineRpc({
+  name: "brief.read-proof-image",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    imagePath: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    dataUrl: z.string().nullable(),
+    mimeType: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const batchQuestionAnswerInputSchema = z.object({
+  questionId: z.string().min(1),
+  optionId: z.string().optional(),
+  note: z.string().optional(),
+});
+
+export const batchDecisionNoteInputSchema = z.object({
+  decisionId: z.string().min(1),
+  status: decisionStatusSchema,
+  message: z.string().min(1),
+});
+
+export const batchNodeNoteInputSchema = z.object({
+  nodeId: z.string().min(1),
+  message: z.string().min(1),
+});
+
+export const submitBatchRpc = defineRpc({
+  name: "brief.submit-batch",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    questionAnswers: z.array(batchQuestionAnswerInputSchema).default([]),
+    decisionNotes: z.array(batchDecisionNoteInputSchema).default([]),
+    nodeNotes: z.array(batchNodeNoteInputSchema).default([]),
+    generalNote: z.string().optional(),
+    sendToAgent: z.boolean().default(true),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    deliveryOk: z.boolean(),
+    sentCount: z.number().int().nonnegative(),
+    notifiedAgentIds: z.array(z.string()),
+    note: z.string(),
+  }),
+});
+
+export const startGrillRpc = defineRpc({
+  name: "brief.start-grill",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    goal: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    sent: z.boolean(),
+    agentId: z.string().nullable(),
+    message: z.string(),
+  }),
+});
+
+export const completeGrillRpc = defineRpc({
+  name: "brief.complete-grill",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    startBuilding: z.boolean().default(true),
+    cancel: z.boolean().default(false),
+    note: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    sent: z.boolean(),
+    agentId: z.string().nullable(),
+    message: z.string(),
+  }),
+});
+
+export const watchBriefSubscription = defineSubscription({
+  name: "brief.watch",
+  input: z.object({
+    workspaceId: z.string().optional(),
+  }),
+  event: z.object({
+    workspaceId: z.string(),
+    reason: z.enum(["updated", "file_change", "turn_end"]),
+    timestamp: z.string(),
+  }),
+});

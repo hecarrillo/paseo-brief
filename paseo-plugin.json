@@ -1,0 +1,9 @@
+{
+  "id": "paseo-brief",
+  "name": "Shared Brief",
+  "description": "Living architecture board, locked decisions, and contextual agent questions per worktree.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}

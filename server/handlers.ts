@@ -1,0 +1,1902 @@
+import { execFile } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { RpcInput, RpcOutput, SubscriptionInput } from "@getpaseo/plugin";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  answerQuestionRpc,
+  completeGrillRpc,
+  getBriefRpc,
+  getInboxRpc,
+  InboxAgentRef,
+  InboxAttentionWorkspace,
+  InboxProjectItem,
+  InboxQuestionItem,
+  listBriefSummariesRpc,
+  markSeenRpc,
+  openHtmlRpc,
+  ProjectDeliveryStatus,
+  readProofImageRpc,
+  requestRefreshRpc,
+  setProjectStageRpc,
+  startGrillRpc,
+  submitBatchRpc,
+  updateDecisionStatusRpc,
+  watchBriefSubscription,
+} from "../shared/contracts";
+import { isScreenshotProof, type BriefSummary } from "../shared/schema";
+import { renderBriefHtml } from "./html";
+import {
+  buildProofDataUrlMap,
+  computeGitBriefState,
+  getCachedSummary,
+  getCachedWorkspaceBrief,
+  getTrackedSubagentRunsForWorkspace,
+  loadWorkspaceBrief,
+  onBriefChange,
+  prependBriefUpdate,
+  readBranchBriefSafe,
+  readRepoBaseline,
+  readVerifiedProofImage,
+  resolveBriefPaths,
+  saveBranchBrief,
+  watchBriefDirectory,
+  withFileLock,
+} from "./store";
+
+const execFileAsync = promisify(execFile);
+
+type PaseoServerApi = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
+
+async function resolveWorkspaceDirectory(
+  paseo: PaseoServerApi,
+  workspaceId: string,
+): Promise<string> {
+  const refreshed = await paseo.workspaces.ref(workspaceId).refresh();
+  if (refreshed?.workspaceDirectory) {
+    return refreshed.workspaceDirectory;
+  }
+  const listed = await paseo.workspaces.list();
+  const match = listed.entries.find((entry) => entry.id === workspaceId);
+  if (match?.workspaceDirectory) {
+    return match.workspaceDirectory;
+  }
+  throw new Error(`Workspace "${workspaceId}" was not found or has no directory.`);
+}
+
+// Closed Paseo agents resume automatically on send(); only reject archived or missing agents.
+async function resolveSpecificAgentId(
+  paseo: PaseoServerApi,
+  workspaceId: string,
+  agentId?: string,
+): Promise<{ id: string | null; reason: string }> {
+  if (!agentId) {
+    return { id: null, reason: "No asking agent was recorded for this question." };
+  }
+  const { entries } = await paseo.agents.list();
+  const match = entries.find(
+    (entry) =>
+      entry.agent.id === agentId &&
+      entry.agent.workspaceId === workspaceId &&
+      !entry.agent.archivedAt,
+  );
+  if (!match) {
+    return { id: null, reason: "The asking agent was archived or removed from this workspace." };
+  }
+  return { id: match.agent.id, reason: "ok" };
+}
+
+async function pickWorkspaceBuilderAgent(
+  paseo: PaseoServerApi,
+  workspaceId: string,
+  preferredAgentId?: string,
+): Promise<{ id: string; title: string } | null> {
+  const { entries } = await paseo.agents.list();
+  const candidates = entries.filter(
+    (entry) =>
+      entry.agent.workspaceId === workspaceId &&
+      !entry.agent.archivedAt &&
+      !entry.agent.background &&
+      !(entry.agent.title?.startsWith("[Advisor]") ?? false) &&
+      entry.agent.labels?.["brief/readonly"] !== "true",
+  );
+
+  if (preferredAgentId) {
+    const exact = candidates.find((entry) => entry.agent.id === preferredAgentId);
+    if (exact) {
+      return { id: exact.agent.id, title: exact.agent.title?.trim() || exact.agent.provider };
+    }
+  }
+
+  // Prefer running > open > closed, then most recently active.
+  candidates.sort((a, b) => {
+    const runA = a.agent.status === "running" || a.agent.status === "initializing" ? 2 : a.agent.status !== "closed" ? 1 : 0;
+    const runB = b.agent.status === "running" || b.agent.status === "initializing" ? 2 : b.agent.status !== "closed" ? 1 : 0;
+    if (runA !== runB) return runB - runA;
+    return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+      a.agent.lastUserMessageAt ?? a.agent.updatedAt,
+    );
+  });
+  const top = candidates[0];
+  return top ? { id: top.agent.id, title: top.agent.title?.trim() || top.agent.provider } : null;
+}
+
+async function pickWorkspaceBuilderAgentId(
+  paseo: PaseoServerApi,
+  workspaceId: string,
+  preferredAgentId?: string,
+): Promise<string | null> {
+  const picked = await pickWorkspaceBuilderAgent(paseo, workspaceId, preferredAgentId);
+  return picked?.id ?? null;
+}
+
+async function loadWorkspaceBriefWithAgent(
+  paseo: PaseoServerApi,
+  workspaceId: string,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof getBriefRpc>> {
+  const [payload, primaryAgent] = await Promise.all([
+    loadWorkspaceBrief(workspaceId, cwd, signal),
+    pickWorkspaceBuilderAgent(paseo, workspaceId).catch(() => null),
+  ]);
+  return {
+    ...payload,
+    primaryAgentId: primaryAgent?.id ?? null,
+    primaryAgentTitle: primaryAgent?.title ?? null,
+  };
+}
+
+export async function handleGetBrief(
+  { workspaceId }: RpcInput<typeof getBriefRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof getBriefRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
+  return loadWorkspaceBriefWithAgent(paseo, workspaceId, cwd, signal);
+}
+
+export async function handleListSummaries(
+  _input: RpcInput<typeof listBriefSummariesRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof listBriefSummariesRpc>> {
+  const { entries } = await paseo.workspaces.list();
+  const summaries: Record<string, BriefSummary> = {};
+
+  await Promise.all(
+    entries.map(async (workspace) => {
+      if (!workspace.workspaceDirectory || workspace.archivingAt) return;
+      try {
+        const summary = await getCachedSummary(
+          workspace.id,
+          workspace.workspaceDirectory,
+          signal,
+        );
+        if (summary.hasBrief || summary.hasRepoBaseline || summary.parseError) {
+          summaries[workspace.id] = summary;
+        }
+      } catch {
+        // Ignore unreadable workspaces.
+      }
+    }),
+  );
+
+  return { summaries };
+}
+
+const SUBAGENT_TITLE_RE = /\b(subagent|worker|implementer|reviewer|swarm)\b/i;
+
+const PROJECT_STATUS_PRIORITY: Record<ProjectDeliveryStatus, number> = {
+  needs_input: 0,
+  blocked: 1,
+  ready_to_test: 2,
+  building: 3,
+  in_progress: 4,
+  done: 5,
+  no_brief: 6,
+};
+
+export async function handleGetInbox(
+  _input: RpcInput<typeof getInboxRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof getInboxRpc>> {
+  const [{ entries: workspaces }, { entries: agentEntries }] = await Promise.all([
+    paseo.workspaces.list(),
+    paseo.agents.list(),
+  ]);
+
+  // Index live non-archived agents by workspaceId and resolved cwd.
+  const agentsByWorkspaceId = new Map<string, typeof agentEntries>();
+  const agentsByCwd = new Map<string, typeof agentEntries>();
+  for (const entry of agentEntries) {
+    if (entry.agent.archivedAt) continue;
+    if (entry.agent.workspaceId) {
+      const list = agentsByWorkspaceId.get(entry.agent.workspaceId) ?? [];
+      list.push(entry);
+      agentsByWorkspaceId.set(entry.agent.workspaceId, list);
+    }
+    if (entry.agent.cwd) {
+      const resolvedCwd = path.resolve(entry.agent.cwd);
+      const list = agentsByCwd.get(resolvedCwd) ?? [];
+      list.push(entry);
+      agentsByCwd.set(resolvedCwd, list);
+    }
+  }
+
+  const projects: InboxProjectItem[] = [];
+  const openQuestions: InboxQuestionItem[] = [];
+  const failedDeliveries: InboxQuestionItem[] = [];
+  const attentionWorkspaces: InboxAttentionWorkspace[] = [];
+
+  await Promise.all(
+    workspaces.map(async (workspace) => {
+      if (
+        !workspace.workspaceDirectory ||
+        workspace.archivingAt ||
+        workspace.internal ||
+        workspace.background
+      ) {
+        return;
+      }
+      try {
+        const payload = await getCachedWorkspaceBrief(
+          workspace.id,
+          workspace.workspaceDirectory,
+          signal,
+        );
+        const branch = payload.branch;
+        const workspaceName = workspace.title ?? workspace.name;
+        const repoName = branch?.repoName ?? workspace.projectDisplayName;
+        const branchName = payload.git.branch ?? branch?.branch ?? workspace.name;
+
+        // Collect all live agents associated with this workspace.
+        const seenAgentIds = new Set<string>();
+        const wsAgents: typeof agentEntries = [];
+        for (const entry of [
+          ...(agentsByWorkspaceId.get(workspace.id) ?? []),
+          ...(agentsByCwd.get(path.resolve(workspace.workspaceDirectory)) ?? []),
+        ]) {
+          if (seenAgentIds.has(entry.agent.id)) continue;
+          seenAgentIds.add(entry.agent.id);
+          wsAgents.push(entry);
+        }
+
+        const trackedSubagents = getTrackedSubagentRunsForWorkspace(
+          workspace.id,
+          workspace.workspaceDirectory,
+        );
+
+        let runningAgentsCount = 0;
+        let runningSubagentsCount = 0;
+        let pendingPermissionsCount = 0;
+        let errorAgentsCount = 0;
+        const activeAgentTitles: string[] = [];
+        const trackedIds = new Set(trackedSubagents.map((r) => r.agentId));
+
+        for (const { agent } of wsAgents) {
+          pendingPermissionsCount += agent.pendingPermissions?.length ?? 0;
+          if (agent.status === "error") {
+            errorAgentsCount += 1;
+          }
+          const bgRunning = agent.backgroundWork?.runningCount ?? 0;
+          if (bgRunning > 0) {
+            runningSubagentsCount += bgRunning;
+          }
+          const isRunning = agent.status === "running" || agent.status === "initializing";
+          if (isRunning) {
+            runningAgentsCount += 1;
+            const title = agent.title?.trim() || agent.provider;
+            if (title && activeAgentTitles.length < 3) {
+              activeAgentTitles.push(title);
+            }
+            const looksLikeSubagent =
+              Boolean(agent.background) ||
+              trackedIds.has(agent.id) ||
+              Boolean(agent.labels?.parentAgentId) ||
+              Boolean(agent.labels?.["paseo/parentAgentId"]) ||
+              Boolean(agent.title && SUBAGENT_TITLE_RE.test(agent.title));
+            if (looksLikeSubagent && bgRunning === 0) {
+              runningSubagentsCount += 1;
+            }
+          }
+        }
+
+        // Include tracked Paseo subagent turns that might not appear in default agent list.
+        for (const run of trackedSubagents) {
+          if (!seenAgentIds.has(run.agentId)) {
+            runningSubagentsCount += 1;
+            runningAgentsCount += 1;
+            const title = run.title?.trim() || run.provider;
+            if (title && activeAgentTitles.length < 3) {
+              activeAgentTitles.push(title);
+            }
+          }
+        }
+
+        const isSubagentDriven = runningSubagentsCount > 0 || runningAgentsCount >= 2;
+        const isLiveRunning =
+          runningAgentsCount > 0 || runningSubagentsCount > 0 || workspace.status === "running";
+
+        // Pick direct Paseo agent links for this workspace (primary + up to 4 visible agents).
+        const visibleWorkspaceAgents = wsAgents
+          .filter((entry) => !entry.agent.background)
+          .slice()
+          .sort((a, b) => {
+            const rank = (entry: (typeof wsAgents)[number]) => {
+              const isRun = entry.agent.status === "running" || entry.agent.status === "initializing";
+              const isAdv =
+                Boolean(entry.agent.title?.startsWith("[Advisor]")) ||
+                entry.agent.labels?.["brief/readonly"] === "true";
+              const isOpen = entry.agent.status !== "closed";
+              const isBriefAuthor = Boolean(
+                branch?.updatedByAgentId && entry.agent.id === branch.updatedByAgentId,
+              );
+              return (isRun ? 8 : 0) + (isOpen ? 4 : 0) + (isBriefAuthor ? 2 : 0) + (isAdv ? 0 : 1);
+            };
+            const diff = rank(b) - rank(a);
+            if (diff !== 0) return diff;
+            return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+              a.agent.lastUserMessageAt ?? a.agent.updatedAt,
+            );
+          });
+
+        const wsAgentsById = new Map(wsAgents.map((entry) => [entry.agent.id, entry.agent]));
+        const inboxAgents: InboxAgentRef[] = visibleWorkspaceAgents.slice(0, 4).map(({ agent }) => ({
+          id: agent.id,
+          title: agent.title?.trim() || agent.provider,
+          provider: agent.provider,
+          status: agent.status,
+          isRunning: agent.status === "running" || agent.status === "initializing",
+        }));
+        const primaryAgent = inboxAgents[0] ?? null;
+
+        let screenshotProofCount = 0;
+        if (branch) {
+          for (const node of branch.architecture.nodes) {
+            screenshotProofCount += node.proof.filter(isScreenshotProof).length;
+          }
+          for (const dec of branch.decisions) {
+            screenshotProofCount += dec.proof.filter(isScreenshotProof).length;
+          }
+
+          const decById = new Map(branch.decisions.map((d) => [d.id, d]));
+          for (const q of branch.questions) {
+            const affectedDecisions = q.affectedDecisionIds
+              .map((id) => decById.get(id))
+              .filter((d): d is NonNullable<typeof d> => Boolean(d));
+            const askingAgent = q.askedByAgentId ? wsAgentsById.get(q.askedByAgentId) : undefined;
+            const resolvedAgentId = askingAgent?.id ?? primaryAgent?.id ?? null;
+            const resolvedAgentTitle =
+              askingAgent?.title?.trim() ??
+              q.askedByAgentTitle ??
+              primaryAgent?.title ??
+              null;
+
+            if (q.status === "open") {
+              openQuestions.push({
+                workspaceId: workspace.id,
+                workspaceName,
+                repoName,
+                branchName,
+                agentId: resolvedAgentId,
+                agentTitle: resolvedAgentTitle,
+                question: q,
+                affectedDecisions,
+              });
+            } else if (q.status === "answered" && q.deliveryStatus === "failed") {
+              failedDeliveries.push({
+                workspaceId: workspace.id,
+                workspaceName,
+                repoName,
+                branchName,
+                agentId: resolvedAgentId,
+                agentTitle: resolvedAgentTitle,
+                question: q,
+                affectedDecisions,
+              });
+            }
+          }
+        }
+
+        // Derive clear project delivery status so user always knows Building vs Ready to test vs Done.
+        const summary = payload.summary;
+        const allBuilt =
+          summary.hasBrief &&
+          summary.totalActiveDecisions > 0 &&
+          summary.builtDecisions === summary.totalActiveDecisions;
+        const grill = branch?.grillSession ?? null;
+        const grillActive = grill?.status === "active";
+        const grillReadyToLock = grill?.status === "ready_to_lock";
+        const openWaitingApprovals = branch
+          ? branch.questions.filter(
+              (q) => q.status === "open" && (q.kind === "approval" || q.kind === "action"),
+            ).length
+          : 0;
+
+        let status: ProjectDeliveryStatus;
+        let statusLabel: string;
+
+        if (
+          summary.openQuestions > 0 ||
+          summary.failedDeliveries > 0 ||
+          summary.needsCallDecisions > 0 ||
+          pendingPermissionsCount > 0 ||
+          grillReadyToLock ||
+          workspace.status === "needs_input"
+        ) {
+          status = "needs_input";
+          statusLabel =
+            pendingPermissionsCount > 0
+              ? "Needs permission"
+              : summary.openQuestions > 0
+                ? grillActive
+                  ? `Grill R${grill.round} · ${summary.openQuestions} Q`
+                  : openWaitingApprovals > 0
+                    ? `Waiting on you · ${summary.openQuestions}`
+                    : `${summary.openQuestions} open Q`
+                : grillReadyToLock
+                  ? "Grill ready to lock"
+                  : summary.failedDeliveries > 0
+                    ? "Reply failed"
+                    : "Needs call";
+        } else if (
+          Boolean(payload.parseError) ||
+          summary.driftedDecisions > 0 ||
+          errorAgentsCount > 0 ||
+          workspace.status === "failed"
+        ) {
+          status = "blocked";
+          statusLabel = payload.parseError
+            ? "Brief error"
+            : summary.driftedDecisions > 0
+              ? `${summary.driftedDecisions} drifted`
+              : "Agent error";
+        } else if (isLiveRunning) {
+          status = "building";
+          statusLabel = grillActive
+            ? `Grilling R${grill.round}`
+            : isSubagentDriven
+              ? runningSubagentsCount > 0
+                ? `Building · ${runningSubagentsCount} subagent${runningSubagentsCount === 1 ? "" : "s"}`
+                : `Building · ${runningAgentsCount} agents`
+              : "Building";
+        } else if (branch?.stage === "done") {
+          status = "done";
+          statusLabel = "Done";
+        } else if (branch?.stage === "ready_to_test" || allBuilt) {
+          status = "ready_to_test";
+          statusLabel = "Ready to test";
+        } else if (branch?.stage === "building") {
+          status = "building";
+          statusLabel = "Building";
+        } else if (summary.hasBrief) {
+          status = "in_progress";
+          statusLabel = grillActive
+            ? `Grill R${grill.round}`
+            : summary.builtDecisions > 0
+              ? "In progress"
+              : "Planned";
+        } else {
+          status = "no_brief";
+          statusLabel = "No brief";
+        }
+
+        const latestUpdate = branch?.updates?.[0] ?? null;
+        const latestAgentTitle =
+          wsAgents
+            .slice()
+            .sort((a, b) => b.agent.updatedAt.localeCompare(a.agent.updatedAt))[0]
+            ?.agent.title?.trim() ?? null;
+
+        const impactSummary =
+          branch?.impactSummary?.trim() ||
+          branch?.summary?.trim() ||
+          (isLiveRunning && activeAgentTitles[0]
+            ? `Active task: ${activeAgentTitles[0]}`
+            : latestAgentTitle
+              ? `Recent session: ${latestAgentTitle}`
+              : "No Shared Brief yet. Open workspace to sync.");
+
+        projects.push({
+          workspaceId: workspace.id,
+          workspaceName,
+          repoName,
+          branchName,
+          title: branch?.title ?? workspaceName,
+          impactSummary,
+          status,
+          statusLabel,
+          isBuilding: isLiveRunning || status === "building",
+          isSubagentDriven,
+          runningAgentsCount,
+          runningSubagentsCount,
+          activeAgentTitles,
+          primaryAgentId: primaryAgent?.id ?? null,
+          primaryAgentTitle: primaryAgent?.title ?? null,
+          agents: inboxAgents,
+          grillStatus: grill?.status ?? null,
+          grillRound: grill?.round ?? null,
+          pendingPermissionsCount,
+          screenshotProofCount,
+          explicitStage: branch?.stage ?? null,
+          latestUpdateSummary: latestUpdate?.summary ?? null,
+          latestUpdateAt: latestUpdate?.at ?? null,
+          activityAt: branch?.updatedAt ?? workspace.activityAt ?? null,
+          summary,
+        });
+
+        if (
+          summary.driftedDecisions > 0 ||
+          summary.needsCallDecisions > 0 ||
+          summary.isStale ||
+          Boolean(payload.parseError)
+        ) {
+          attentionWorkspaces.push({
+            workspaceId: workspace.id,
+            workspaceName,
+            repoName,
+            branchName,
+            summary,
+          });
+        }
+      } catch {
+        // Ignore unreadable workspaces.
+      }
+    }),
+  );
+
+  openQuestions.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
+  failedDeliveries.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
+  projects.sort((a, b) => {
+    const prioDiff = PROJECT_STATUS_PRIORITY[a.status] - PROJECT_STATUS_PRIORITY[b.status];
+    if (prioDiff !== 0) return prioDiff;
+    return (b.activityAt ?? "").localeCompare(a.activityAt ?? "");
+  });
+  attentionWorkspaces.sort((a, b) => {
+    const scoreA =
+      (a.summary.parseError ? 100 : 0) +
+      a.summary.driftedDecisions * 10 +
+      a.summary.needsCallDecisions * 5 +
+      (a.summary.isStale ? 1 : 0);
+    const scoreB =
+      (b.summary.parseError ? 100 : 0) +
+      b.summary.driftedDecisions * 10 +
+      b.summary.needsCallDecisions * 5 +
+      (b.summary.isStale ? 1 : 0);
+    return scoreB - scoreA;
+  });
+
+  return { projects, openQuestions, failedDeliveries, attentionWorkspaces };
+}
+
+export async function handleSetProjectStage(
+  input: RpcInput<typeof setProjectStageRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof setProjectStageRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+
+  await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace yet.");
+    }
+    const existing = readRes.brief;
+    const now = new Date().toISOString();
+    const label =
+      input.stage === "done"
+        ? "Done"
+        : input.stage === "ready_to_test"
+          ? "Ready to test"
+          : input.stage === "building"
+            ? "Building"
+            : "Planning";
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        stage: input.stage,
+        updates: prependBriefUpdate(existing.updates ?? [], {
+          at: now,
+          by: "User",
+          kind: "brief_synced",
+          summary: `Project marked ${label}.`,
+          targetDecisionIds: [],
+          targetNodeIds: [],
+        }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { advanceVerifiedCommit: false, signal },
+    );
+  });
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  return {
+    brief,
+    stage: input.stage,
+    note: `Project marked ${input.stage.replaceAll("_", " ")}.`,
+  };
+}
+
+export async function handleMarkSeen(
+  { workspaceId }: RpcInput<typeof markSeenRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof markSeenRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+  const seenAt = new Date().toISOString();
+
+  await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (!readRes.brief) return;
+    await saveBranchBrief(
+      cwd,
+      {
+        ...readRes.brief,
+        lastSeenByUserAt: seenAt,
+      },
+      { advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+    );
+  });
+
+  return { seenAt };
+}
+
+export async function handleAnswerQuestion(
+  input: RpcInput<typeof answerQuestionRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof answerQuestionRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+
+  // Step 1 (under lock): validate and persist the user's answer + updated decision text immediately.
+  const prepared = await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace.");
+    }
+
+    const existing = readRes.brief;
+    const qIdx = existing.questions.findIndex((q) => q.id === input.questionId);
+    if (qIdx < 0) {
+      throw new Error(`Question "${input.questionId}" was not found.`);
+    }
+
+    const question = existing.questions[qIdx];
+    const isRetry =
+      input.retryDelivery &&
+      question.status === "answered" &&
+      question.deliveryStatus === "failed";
+
+    if (question.status !== "open" && !isRetry) {
+      throw new Error(`Question "${input.questionId}" is already ${question.status}.`);
+    }
+
+    const now = new Date().toISOString();
+    let selectedOption = input.optionId
+      ? question.options.find((opt) => opt.id === input.optionId)
+      : undefined;
+    let note = input.note?.trim() || undefined;
+
+    if (isRetry && question.answer) {
+      selectedOption = question.answer.optionId
+        ? question.options.find((opt) => opt.id === question.answer?.optionId)
+        : undefined;
+      note = question.answer.note;
+    } else if (!selectedOption && !note) {
+      throw new Error("Select an option or enter a note before submitting.");
+    }
+
+    const answerSummary = [
+      selectedOption
+        ? `${selectedOption.id}: ${selectedOption.label} (${selectedOption.summary})`
+        : null,
+      note ? `Note: ${note}` : null,
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    // New plain-English decision text reflecting the user's choice immediately.
+    const nextDecisionText = selectedOption
+      ? note
+        ? `${selectedOption.summary} (${note})`
+        : selectedOption.summary
+      : note!;
+
+    const nextQuestions = [...existing.questions];
+    nextQuestions[qIdx] = {
+      ...question,
+      status: "answered",
+      answer: isRetry
+        ? question.answer
+        : {
+            optionId: selectedOption?.id,
+            optionLabel: selectedOption?.label,
+            note,
+            answeredAt: now,
+          },
+      deliveryStatus: input.sendToAgent ? "pending" : "saved_only",
+      deliveryError: undefined,
+    };
+
+    const isOperationalCard = question.kind === "approval" || question.kind === "action";
+
+    const nextDecisions = isRetry
+      ? existing.decisions
+      : existing.decisions.map((dec) => {
+          if (!question.affectedDecisionIds.includes(dec.id) || dec.status === "superseded") {
+            return dec;
+          }
+          if (isOperationalCard) {
+            return {
+              ...dec,
+              status: dec.status === "needs_call" ? (dec.statusBeforeCall ?? "agreed") : dec.status,
+              statusBeforeCall: undefined,
+              driftNote: dec.driftNote?.startsWith(`${question.id}:`) ? undefined : dec.driftNote,
+              history: [
+                ...dec.history,
+                {
+                  at: now,
+                  by: "User",
+                  action: "resolved_question" as const,
+                  previousStatus: dec.status,
+                  note: `${question.id} (${question.kind}): ${answerSummary}`,
+                },
+              ],
+              updatedAt: now,
+              updatedByAgentTitle: "User",
+            };
+          }
+          return {
+            ...dec,
+            decision: nextDecisionText,
+            status: "agreed" as const,
+            statusBeforeCall: undefined,
+            // Unlock one clean STE rewrite by the agent after receiving this answer.
+            pendingRewriteForQuestionId: question.id,
+            driftNote: undefined,
+            history: [
+              ...dec.history,
+              {
+                at: now,
+                by: "User",
+                action: "resolved_question" as const,
+                previousStatus: dec.status,
+                previousDecision: dec.decision,
+                note: `${question.id}: ${answerSummary}`,
+              },
+            ],
+            updatedAt: now,
+            updatedByAgentTitle: "User",
+          };
+        });
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        decisions: nextDecisions,
+        questions: nextQuestions,
+        updates: isRetry
+          ? existing.updates
+          : prependBriefUpdate(existing.updates ?? [], {
+              at: now,
+              by: "User",
+              kind: "question_answered",
+              summary: `Answered ${question.id}: ${selectedOption ? selectedOption.label : (note ?? "updated")}`,
+              targetDecisionIds: question.affectedDecisionIds,
+              targetNodeIds: question.affectedNodeIds,
+            }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { advanceVerifiedCommit: false, signal },
+    );
+
+    const activeGrillRound =
+      existing.grillSession?.status === "active" ? existing.grillSession.round : null;
+    const remainingOpenQuestions = nextQuestions.filter((q) => q.status === "open").length;
+    return { question, answerSummary, activeGrillRound, remainingOpenQuestions };
+  });
+
+  // Step 2 (OUTSIDE the file lock): deliver reply to the asking agent via Paseo.
+  let deliveryStatus: "delivered" | "failed" | "saved_only" = "saved_only";
+  let deliveryError: string | undefined;
+  let deliveredToAgentId: string | null = null;
+  let deliveryNote = "Decision saved to Shared Brief.";
+  let deliveryOk = true;
+
+  if (input.sendToAgent) {
+    const preferredId = input.targetAgentId ?? prepared.question.askedByAgentId;
+    const target = await resolveSpecificAgentId(paseo, input.workspaceId, preferredId);
+
+    if (!target.id) {
+      deliveryStatus = "failed";
+      deliveryError = target.reason;
+      deliveryOk = false;
+      deliveryNote = `Decision saved, reply not delivered: ${target.reason}`;
+    } else {
+      const isOperationalCard =
+        prepared.question.kind === "approval" || prepared.question.kind === "action";
+      const promptLines = [
+        `Shared Brief ${isOperationalCard ? prepared.question.kind : "decision"} on ${prepared.question.id} ("${prepared.question.title}"):`,
+        `Choice: ${prepared.answerSummary}`,
+        !isOperationalCard && prepared.question.affectedDecisionIds.length > 0
+          ? `Affected decisions (${prepared.question.affectedDecisionIds.join(", ")}) were updated to this choice and unlocked for one clean STE refinement if needed.`
+          : null,
+        prepared.activeGrillRound !== null
+          ? prepared.remainingOpenQuestions > 0
+            ? `Grill-me Round ${prepared.activeGrillRound} is active (${prepared.remainingOpenQuestions} open question(s) remain). Update the diagram and settled decisions via brief_update_branch if needed.`
+            : `Grill-me Round ${prepared.activeGrillRound} is now answered. Update the diagram and lock settled decisions as "agreed" via brief_update_branch, then post the next frontier round with brief_ask_question (increment grillSession.round) OR set grillSession.status: "ready_to_lock" if the frontier is empty. Keep your chat reply to one line.`
+          : "Proceed with this decision and keep the Shared Brief updated.",
+      ].filter(Boolean);
+
+      try {
+        await paseo.agents.ref(target.id).send(promptLines.join("\n"));
+        deliveryStatus = "delivered";
+        deliveredToAgentId = target.id;
+        deliveryNote = "Decision locked and sent to the asking agent.";
+        deliveryOk = true;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        deliveryStatus = "failed";
+        deliveryError = message;
+        deliveryNote = `Decision saved, delivery failed: ${message}`;
+        deliveryOk = false;
+      }
+    }
+
+    // Step 3 (brief lock): record delivery outcome.
+    await withFileLock(paths.branchJsonPath, async () => {
+      const latest = await readBranchBriefSafe(paths);
+      if (!latest.brief) return;
+      const idx = latest.brief.questions.findIndex((q) => q.id === input.questionId);
+      if (idx < 0) return;
+      const updatedQuestions = [...latest.brief.questions];
+      updatedQuestions[idx] = {
+        ...updatedQuestions[idx],
+        deliveryStatus,
+        deliveryError,
+        deliveredToAgentId: deliveredToAgentId ?? undefined,
+      };
+      await saveBranchBrief(
+        cwd,
+        {
+          ...latest.brief,
+          questions: updatedQuestions,
+        },
+        { advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+      );
+    });
+  }
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  return {
+    brief,
+    deliveryOk,
+    deliveredToAgentId,
+    deliveryNote,
+  };
+}
+
+export async function handleUpdateDecisionStatus(
+  input: RpcInput<typeof updateDecisionStatusRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof updateDecisionStatusRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+
+  const savedDecision = await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace.");
+    }
+
+    const existing = readRes.brief;
+    const now = new Date().toISOString();
+    const idx = existing.decisions.findIndex((d) => d.id === input.decisionId);
+    if (idx < 0) {
+      throw new Error(`Decision "${input.decisionId}" was not found.`);
+    }
+
+    const prev = existing.decisions[idx];
+    const customMessage = input.message?.trim() || undefined;
+    const nextDriftNote =
+      input.status === "agreed" || input.status === "built"
+        ? undefined
+        : (customMessage ?? input.driftNote ?? prev.driftNote);
+
+    const nextDecisions = [...existing.decisions];
+    nextDecisions[idx] = {
+      ...prev,
+      status: input.status,
+      driftNote: nextDriftNote,
+      // When the user sends a custom change note, allow the agent one clean rewrite of this decision.
+      pendingRewriteForQuestionId: customMessage ? `user-note-${Date.now()}` : prev.pendingRewriteForQuestionId,
+      history: [
+        ...prev.history,
+        {
+          at: now,
+          by: "User",
+          action: "status_changed",
+          previousStatus: prev.status,
+          note: customMessage
+            ? `${input.status}: ${customMessage}`
+            : `User set status to ${input.status}`,
+        },
+      ],
+      updatedAt: now,
+      updatedByAgentTitle: "User",
+    };
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        decisions: nextDecisions,
+        updates: prependBriefUpdate(existing.updates ?? [], {
+          at: now,
+          by: "User",
+          kind: "user_note",
+          summary: customMessage
+            ? `Note on ${prev.id}: ${customMessage}`
+            : `Set ${prev.id} to ${input.status}.`,
+          targetDecisionIds: [prev.id],
+          targetNodeIds: prev.affectsNodes,
+        }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { advanceVerifiedCommit: false, signal },
+    );
+
+    return { prev, customMessage };
+  });
+
+  // Notify outside the file lock.
+  let notifiedAgentId: string | null = null;
+  let note = `Saved "${savedDecision.prev.id}" as ${input.status} (local only, no agent notified).`;
+
+  if (input.notifyAgent) {
+    const targetId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId);
+    if (targetId) {
+      const promptLines = [
+        `Shared Brief note on ${savedDecision.prev.id} ("${savedDecision.prev.title}") [status: ${input.status}]:`,
+        savedDecision.customMessage
+          ? `User message: ${savedDecision.customMessage}`
+          : `User set status to "${input.status}".`,
+        `Current decision: ${savedDecision.prev.decision}`,
+        "Address this and update the Shared Brief if the decision or architecture changes.",
+      ];
+      try {
+        await paseo.agents.ref(targetId).send(promptLines.join("\n"));
+        notifiedAgentId = targetId;
+        note = savedDecision.customMessage
+          ? `Sent note on ${savedDecision.prev.id} to the workspace agent.`
+          : `Saved "${savedDecision.prev.id}" as ${input.status} and notified the active agent.`;
+      } catch (error) {
+        note = `Saved locally, but agent notify failed: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    } else {
+      note = `Saved "${savedDecision.prev.id}" locally. No workspace agent found to notify.`;
+    }
+  }
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  return { brief, notifiedAgentId, note };
+}
+
+export async function handleOpenHtml(
+  { workspaceId }: RpcInput<typeof openHtmlRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof openHtmlRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+  const [branchRes, repo] = await Promise.all([
+    readBranchBriefSafe(paths),
+    readRepoBaseline(paths),
+  ]);
+  const branch = branchRes.brief;
+  const git = await computeGitBriefState(paths, branch, signal);
+  const proofDataUrls = await buildProofDataUrlMap(paths.briefRoot, branch, repo);
+
+  const html = renderBriefHtml({ branch, repo, git, proofDataUrls });
+  await mkdir(path.dirname(paths.htmlPath), { recursive: true });
+  await writeFile(paths.htmlPath, html, "utf8");
+
+  const opener =
+    process.platform === "darwin"
+      ? "open"
+      : process.platform === "win32"
+        ? "cmd"
+        : "xdg-open";
+  const openerArgs =
+    process.platform === "win32" ? ["/c", "start", "", paths.htmlPath] : [paths.htmlPath];
+
+  try {
+    await execFileAsync(opener, openerArgs, { timeout: 5000, signal });
+    return {
+      opened: true,
+      htmlPath: paths.htmlPath,
+      message: `Opened ${paths.htmlPath} on host`,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      opened: false,
+      htmlPath: paths.htmlPath,
+      message: `Saved HTML at ${paths.htmlPath}, but host open failed: ${message}`,
+    };
+  }
+}
+
+export async function handleSubmitBatch(
+  input: RpcInput<typeof submitBatchRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof submitBatchRpc>> {
+  const questionAnswers = input.questionAnswers ?? [];
+  const decisionNotes = input.decisionNotes ?? [];
+  const nodeNotes = input.nodeNotes ?? [];
+  const generalNote = input.generalNote?.trim() || undefined;
+  const totalItems =
+    questionAnswers.length + decisionNotes.length + nodeNotes.length + (generalNote ? 1 : 0);
+
+  if (totalItems === 0) {
+    throw new Error("Add at least one item before sending.");
+  }
+
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+
+  interface PreparedQuestion {
+    questionId: string;
+    title: string;
+    askedByAgentId?: string;
+    answerSummary: string;
+    affectedDecisionIds: string[];
+  }
+  interface PreparedDecision {
+    decisionId: string;
+    title: string;
+    status: string;
+    message: string;
+    currentDecision: string;
+  }
+  interface PreparedNode {
+    nodeId: string;
+    label: string;
+    role: string;
+    message: string;
+  }
+
+  // Step 1 (under lock): persist all queued answers, decision notes, and update event atomically.
+  const prepared = await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace.");
+    }
+
+    const existing = readRes.brief;
+    const now = new Date().toISOString();
+    const nextQuestions = [...existing.questions];
+    const nextDecisions = [...existing.decisions];
+    const nodesById = new Map(existing.architecture.nodes.map((n) => [n.id, n]));
+
+    const preparedQuestions: PreparedQuestion[] = [];
+    const preparedDecisions: PreparedDecision[] = [];
+    const preparedNodes: PreparedNode[] = [];
+    const touchedDecisionIds = new Set<string>();
+    const touchedNodeIds = new Set<string>();
+
+    // Apply queued question answers.
+    for (const qa of questionAnswers) {
+      const qIdx = nextQuestions.findIndex((q) => q.id === qa.questionId);
+      if (qIdx < 0) {
+        throw new Error(`Question "${qa.questionId}" was not found.`);
+      }
+      const question = nextQuestions[qIdx];
+      if (question.status !== "open") {
+        throw new Error(`Question "${qa.questionId}" is already ${question.status}.`);
+      }
+
+      const selectedOption = qa.optionId
+        ? question.options.find((opt) => opt.id === qa.optionId)
+        : undefined;
+      const note = qa.note?.trim() || undefined;
+      if (!selectedOption && !note) {
+        throw new Error(`Question "${qa.questionId}" needs a selected option or note.`);
+      }
+
+      const answerSummary = [
+        selectedOption
+          ? `${selectedOption.id}: ${selectedOption.label} (${selectedOption.summary})`
+          : null,
+        note ? `Note: ${note}` : null,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+
+      const nextDecisionText = selectedOption
+        ? note
+          ? `${selectedOption.summary} (${note})`
+          : selectedOption.summary
+        : note!;
+
+      nextQuestions[qIdx] = {
+        ...question,
+        status: "answered",
+        answer: {
+          optionId: selectedOption?.id,
+          optionLabel: selectedOption?.label,
+          note,
+          answeredAt: now,
+        },
+        deliveryStatus: input.sendToAgent ? "pending" : "saved_only",
+        deliveryError: undefined,
+      };
+
+      const isOperationalCard = question.kind === "approval" || question.kind === "action";
+
+      for (const decId of question.affectedDecisionIds) {
+        const dIdx = nextDecisions.findIndex((d) => d.id === decId);
+        if (dIdx < 0 || nextDecisions[dIdx].status === "superseded") continue;
+        const prev = nextDecisions[dIdx];
+        if (isOperationalCard) {
+          nextDecisions[dIdx] = {
+            ...prev,
+            status: prev.status === "needs_call" ? (prev.statusBeforeCall ?? "agreed") : prev.status,
+            statusBeforeCall: undefined,
+            driftNote: prev.driftNote?.startsWith(`${question.id}:`) ? undefined : prev.driftNote,
+            history: [
+              ...prev.history,
+              {
+                at: now,
+                by: "User",
+                action: "resolved_question",
+                previousStatus: prev.status,
+                note: `${question.id} (${question.kind}): ${answerSummary}`,
+              },
+            ],
+            updatedAt: now,
+            updatedByAgentTitle: "User",
+          };
+        } else {
+          nextDecisions[dIdx] = {
+            ...prev,
+            decision: nextDecisionText,
+            status: "agreed",
+            statusBeforeCall: undefined,
+            pendingRewriteForQuestionId: question.id,
+            driftNote: undefined,
+            history: [
+              ...prev.history,
+              {
+                at: now,
+                by: "User",
+                action: "resolved_question",
+                previousStatus: prev.status,
+                previousDecision: prev.decision,
+                note: `${question.id}: ${answerSummary}`,
+              },
+            ],
+            updatedAt: now,
+            updatedByAgentTitle: "User",
+          };
+        }
+        touchedDecisionIds.add(decId);
+      }
+
+      for (const nodeId of question.affectedNodeIds) {
+        touchedNodeIds.add(nodeId);
+      }
+
+      preparedQuestions.push({
+        questionId: question.id,
+        title: question.title,
+        askedByAgentId: question.askedByAgentId,
+        answerSummary,
+        affectedDecisionIds: question.affectedDecisionIds,
+      });
+    }
+
+    // Apply queued decision notes.
+    for (const dn of decisionNotes) {
+      const dIdx = nextDecisions.findIndex((d) => d.id === dn.decisionId);
+      if (dIdx < 0) {
+        throw new Error(`Decision "${dn.decisionId}" was not found.`);
+      }
+      const prev = nextDecisions[dIdx];
+      const msg = dn.message.trim();
+      const nextDriftNote =
+        dn.status === "agreed" || dn.status === "built" ? undefined : msg;
+
+      nextDecisions[dIdx] = {
+        ...prev,
+        status: dn.status,
+        driftNote: nextDriftNote,
+        pendingRewriteForQuestionId: `user-batch-${Date.now()}`,
+        history: [
+          ...prev.history,
+          {
+            at: now,
+            by: "User",
+            action: "status_changed",
+            previousStatus: prev.status,
+            note: `${dn.status}: ${msg}`,
+          },
+        ],
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      };
+      touchedDecisionIds.add(prev.id);
+      for (const nodeId of prev.affectsNodes) touchedNodeIds.add(nodeId);
+
+      preparedDecisions.push({
+        decisionId: prev.id,
+        title: prev.title,
+        status: dn.status,
+        message: msg,
+        currentDecision: prev.decision,
+      });
+    }
+
+    // Validate queued architecture node notes.
+    for (const nn of nodeNotes) {
+      const node = nodesById.get(nn.nodeId);
+      const msg = nn.message.trim();
+      touchedNodeIds.add(nn.nodeId);
+      preparedNodes.push({
+        nodeId: nn.nodeId,
+        label: node?.label ?? nn.nodeId,
+        role: node?.role ?? "",
+        message: msg,
+      });
+    }
+
+    const summaryBits: string[] = [];
+    if (preparedQuestions.length > 0) {
+      summaryBits.push(
+        `answered ${preparedQuestions.map((q) => q.questionId).join(", ")}`,
+      );
+    }
+    if (preparedDecisions.length > 0) {
+      summaryBits.push(
+        `noted ${preparedDecisions.map((d) => d.decisionId).join(", ")}`,
+      );
+    }
+    if (preparedNodes.length > 0) {
+      summaryBits.push(
+        `noted ${preparedNodes.map((n) => n.label).join(", ")}`,
+      );
+    }
+    if (generalNote) {
+      summaryBits.push("added general note");
+    }
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        decisions: nextDecisions,
+        questions: nextQuestions,
+        updates: prependBriefUpdate(existing.updates ?? [], {
+          at: now,
+          by: "User",
+          kind: preparedQuestions.length > 0 ? "question_answered" : "user_note",
+          summary: `Sent batch (${totalItems}): ${summaryBits.join("; ")}.`,
+          targetDecisionIds: Array.from(touchedDecisionIds),
+          targetNodeIds: Array.from(touchedNodeIds),
+        }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { advanceVerifiedCommit: false, signal },
+    );
+
+    const activeGrillRound =
+      existing.grillSession?.status === "active" || existing.grillSession?.status === "ready_to_lock"
+        ? existing.grillSession.round
+        : null;
+    const remainingOpenQuestions = nextQuestions.filter((q) => q.status === "open").length;
+    return {
+      preparedQuestions,
+      preparedDecisions,
+      preparedNodes,
+      activeGrillRound,
+      remainingOpenQuestions,
+    };
+  });
+
+  // Step 2 (OUTSIDE the file lock): deliver ONE bundled prompt per target agent.
+  const notifiedAgentIds: string[] = [];
+  const questionOutcomes = new Map<
+    string,
+    { status: "delivered" | "failed" | "saved_only"; error?: string; agentId?: string }
+  >();
+  let deliveryOk = true;
+  const errors: string[] = [];
+
+  if (input.sendToAgent) {
+    const defaultAgentId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId);
+
+    // Group questions by their asking agent (fall back to default workspace agent only if unrecorded).
+    const buckets = new Map<
+      string,
+      {
+        questions: PreparedQuestion[];
+        decisions: PreparedDecision[];
+        nodes: PreparedNode[];
+        generalNote?: string;
+      }
+    >();
+
+    const getBucket = (agentId: string) => {
+      let bucket = buckets.get(agentId);
+      if (!bucket) {
+        bucket = { questions: [], decisions: [], nodes: [] };
+        buckets.set(agentId, bucket);
+      }
+      return bucket;
+    };
+
+    for (const q of prepared.preparedQuestions) {
+      if (q.askedByAgentId) {
+        const resolved = await resolveSpecificAgentId(paseo, input.workspaceId, q.askedByAgentId);
+        if (resolved.id) {
+          getBucket(resolved.id).questions.push(q);
+        } else {
+          deliveryOk = false;
+          errors.push(`${q.questionId}: ${resolved.reason}`);
+          questionOutcomes.set(q.questionId, { status: "failed", error: resolved.reason });
+        }
+      } else if (defaultAgentId) {
+        getBucket(defaultAgentId).questions.push(q);
+      } else {
+        deliveryOk = false;
+        const reason = "No workspace agent found to receive reply.";
+        errors.push(`${q.questionId}: ${reason}`);
+        questionOutcomes.set(q.questionId, { status: "failed", error: reason });
+      }
+    }
+
+    const hasNotes =
+      prepared.preparedDecisions.length > 0 ||
+      prepared.preparedNodes.length > 0 ||
+      Boolean(generalNote);
+
+    if (hasNotes) {
+      // If all queued questions targeted a single agent, bundle notes into that exact same message!
+      const primaryTargetId =
+        buckets.size === 1 ? Array.from(buckets.keys())[0] : defaultAgentId;
+      if (primaryTargetId) {
+        const bucket = getBucket(primaryTargetId);
+        bucket.decisions.push(...prepared.preparedDecisions);
+        bucket.nodes.push(...prepared.preparedNodes);
+        bucket.generalNote = generalNote;
+      } else {
+        deliveryOk = false;
+        errors.push("No workspace agent found to receive notes.");
+      }
+    }
+
+    for (const [agentId, bucket] of buckets.entries()) {
+      const lines: string[] = [
+        `Shared Brief batch feedback (${
+          bucket.questions.length +
+          bucket.decisions.length +
+          bucket.nodes.length +
+          (bucket.generalNote ? 1 : 0)
+        } item(s)):`,
+        "",
+      ];
+
+      let num = 1;
+      for (const q of bucket.questions) {
+        lines.push(`${num}. Question ${q.questionId} ("${q.title}"):`);
+        lines.push(`   Choice: ${q.answerSummary}`);
+        if (q.affectedDecisionIds.length > 0) {
+          lines.push(
+            `   Affected decisions (${q.affectedDecisionIds.join(", ")}) were updated and unlocked for one clean STE refinement if needed.`,
+          );
+        }
+        num += 1;
+      }
+
+      for (const d of bucket.decisions) {
+        lines.push(`${num}. Decision ${d.decisionId} ("${d.title}") [status: ${d.status}]:`);
+        lines.push(`   User note: ${d.message}`);
+        lines.push(`   Current decision: ${d.currentDecision}`);
+        num += 1;
+      }
+
+      for (const n of bucket.nodes) {
+        lines.push(`${num}. Architecture part "${n.label}" (${n.nodeId}):`);
+        lines.push(`   User note: ${n.message}`);
+        num += 1;
+      }
+
+      if (bucket.generalNote) {
+        lines.push(`${num}. General note: ${bucket.generalNote}`);
+      }
+
+      lines.push(
+        "",
+        prepared.activeGrillRound !== null
+          ? `Grill-me session (Round ${prepared.activeGrillRound}) is active${
+              prepared.remainingOpenQuestions > 0
+                ? ` (${prepared.remainingOpenQuestions} open question(s) still remain)`
+                : ""
+            }. Update the Shared Brief diagram and lock settled decisions as "agreed" via brief_update_branch, then recompute the design tree frontier: post all next-round frontier questions with brief_ask_question (anchored to diagram affectedNodeIds) and increment grillSession.round, OR if the frontier is empty set grillSession.status: "ready_to_lock" and wait for confirmation. Keep your chat reply to one line.`
+          : "Address all items above together, then update the Shared Brief (and attach screenshot proofs in `.brief/proofs/` for visual checks).",
+      );
+
+      try {
+        await paseo.agents.ref(agentId).send(lines.join("\n"));
+        notifiedAgentIds.push(agentId);
+        for (const q of bucket.questions) {
+          questionOutcomes.set(q.questionId, { status: "delivered", agentId });
+        }
+      } catch (error) {
+        deliveryOk = false;
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push(message);
+        for (const q of bucket.questions) {
+          questionOutcomes.set(q.questionId, { status: "failed", error: message });
+        }
+      }
+    }
+
+    // Step 3 (brief lock): record per-question delivery status.
+    if (questionOutcomes.size > 0) {
+      await withFileLock(paths.branchJsonPath, async () => {
+        const latest = await readBranchBriefSafe(paths);
+        if (!latest.brief) return;
+        const updatedQuestions = latest.brief.questions.map((q) => {
+          const outcome = questionOutcomes.get(q.id);
+          if (!outcome) return q;
+          return {
+            ...q,
+            deliveryStatus: outcome.status,
+            deliveryError: outcome.error,
+            deliveredToAgentId: outcome.agentId,
+          };
+        });
+        await saveBranchBrief(
+          cwd,
+          { ...latest.brief, questions: updatedQuestions },
+          { advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+        );
+      });
+    }
+  }
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const note = !input.sendToAgent
+    ? `Saved ${totalItems} item(s) to Shared Brief.`
+    : deliveryOk
+      ? `Sent ${totalItems} item(s) in one message to the agent.`
+      : `Saved ${totalItems} item(s), with delivery issues: ${errors.join(" | ")}`;
+
+  return {
+    brief,
+    deliveryOk,
+    sentCount: totalItems,
+    notifiedAgentIds,
+    note,
+  };
+}
+
+export async function handleReadProofImage(
+  input: RpcInput<typeof readProofImageRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof readProofImageRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+  const [branchRes, repo] = await Promise.all([
+    readBranchBriefSafe(paths),
+    readRepoBaseline(paths),
+  ]);
+  return readVerifiedProofImage(paths.briefRoot, input.imagePath, branchRes.brief, repo);
+}
+
+export async function handleRequestRefresh(
+  input: RpcInput<typeof requestRefreshRpc>,
+  paseo: PaseoServerApi,
+): Promise<RpcOutput<typeof requestRefreshRpc>> {
+  const targetId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId, input.agentId);
+  if (!targetId) {
+    return {
+      sent: false,
+      agentId: null,
+      message: "No active non-advisor agent in this workspace. Open an agent first.",
+    };
+  }
+
+  const prompt = input.includeRepoBaseline
+    ? "Inspect this repository and update the repo baseline using `brief_update_repo_baseline` (ASD-STE100 English, max 15 nodes), then sync this branch's Shared Brief using `brief_update_branch` with verifyHead: true. Keep your chat reply to one line."
+    : "Check git diff, recent commits, and every locked decision. Update the Shared Brief using `brief_update_branch` with verifyHead: true (only mark a decision `built` with real existing file paths; flag drift honestly). Keep your chat reply to one line.";
+
+  await paseo.agents.ref(targetId).send(prompt);
+  return {
+    sent: true,
+    agentId: targetId,
+    message: "Asked the workspace agent to verify and sync the Shared Brief.",
+  };
+}
+
+export async function handleStartGrill(
+  input: RpcInput<typeof startGrillRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof startGrillRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+  const target = await pickWorkspaceBuilderAgent(paseo, input.workspaceId, input.agentId);
+  const goal = input.goal?.trim() || undefined;
+  const now = new Date().toISOString();
+
+  await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+
+    const existing = readRes.brief;
+    const nextBrief = existing
+      ? {
+          ...existing,
+          stage: "planning" as const,
+          grillSession: {
+            status: "active" as const,
+            round: 1,
+            goal: goal ?? existing.grillSession?.goal,
+            frontierSummary: "Agent is mapping the diagram and Round 1 frontier questions.",
+            startedAt: now,
+            startedByAgentId: target?.id,
+            startedByAgentTitle: target?.title,
+          },
+          updates: prependBriefUpdate(existing.updates ?? [], {
+            at: now,
+            by: "User",
+            kind: "grill_started",
+            summary: goal ? `Started grill-me session: ${goal}` : "Started grill-me session.",
+            targetDecisionIds: [],
+            targetNodeIds: [],
+          }),
+          lastSeenByUserAt: now,
+          updatedAt: now,
+          updatedByAgentTitle: "User",
+        }
+      : {
+          version: 1 as const,
+          repoName: paths.repoName,
+          branch: paths.branchName,
+          title: paths.branchName,
+          summary: "Grill-me design session in progress.",
+          stage: "planning" as const,
+          grillSession: {
+            status: "active" as const,
+            round: 1,
+            goal,
+            frontierSummary: "Agent is mapping the diagram and Round 1 frontier questions.",
+            startedAt: now,
+            startedByAgentId: target?.id,
+            startedByAgentTitle: target?.title,
+          },
+          nonGoals: [],
+          architecture: { nodes: [], edges: [] },
+          decisions: [],
+          questions: [],
+          updates: prependBriefUpdate([], {
+            at: now,
+            by: "User",
+            kind: "grill_started",
+            summary: goal ? `Started grill-me session: ${goal}` : "Started grill-me session.",
+            targetDecisionIds: [],
+            targetNodeIds: [],
+          }),
+          lastSeenByUserAt: now,
+          updatedAt: now,
+          updatedByAgentTitle: "User",
+        };
+
+    await saveBranchBrief(cwd, nextBrief, { advanceVerifiedCommit: false, signal });
+  });
+
+  let sent = false;
+  let message = "Grill-me session started in Shared Brief.";
+
+  if (!target) {
+    message = "Grill-me started in Brief, but no active agent was found in this workspace. Open an agent first.";
+  } else {
+    const promptLines = [
+      `Start a grill-me design interview through the Shared Brief${goal ? ` focused on: "${goal}"` : " for this branch"}.`,
+      "",
+      "Follow this brief-native grill-me loop so I can stay on the diagram view:",
+      "1. Look up codebase facts yourself first (never ask me facts you can verify). Call `brief_update_branch` first to map/update the architecture diagram (`nodes`, `edges`), `stage: \"planning\"`, and `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`.",
+      "2. Work the design tree in rounds. Post EVERY frontier question for Round 1 using `brief_ask_question` (with concrete options, one `recommended: true` choice, and anchored to valid `affectedNodeIds` and `affectedDecisionIds`). Keep your chat reply to one short line pointing me to the Brief tab.",
+      "3. After I answer a round from the Brief, immediately update the diagram and lock settled decisions as `agreed` via `brief_update_branch`, increment `grillSession.round`, and post the next frontier round.",
+      "4. When the frontier is empty (every design branch resolved, nothing silently assumed), update `brief_update_branch` with `grillSession: { status: \"ready_to_lock\", frontierSummary: \"All design branches resolved. Review diagram and confirm to lock.\" }` and wait for me to confirm before implementing.",
+    ];
+
+    try {
+      await paseo.agents.ref(target.id).send(promptLines.join("\n"));
+      sent = true;
+      message = `Started grill-me with ${target.title}. Round 1 questions will appear under the diagram.`;
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      message = `Grill-me state saved, but failed to notify agent: ${errMsg}`;
+    }
+  }
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  return {
+    brief,
+    sent,
+    agentId: target?.id ?? null,
+    message,
+  };
+}
+
+export async function handleCompleteGrill(
+  input: RpcInput<typeof completeGrillRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof completeGrillRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+  const note = input.note?.trim() || undefined;
+  const now = new Date().toISOString();
+
+  const state = await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace.");
+    }
+    const existing = readRes.brief;
+    const prevGrill = existing.grillSession;
+    const round = prevGrill?.round ?? 1;
+    const nextStage = input.cancel
+      ? existing.stage
+      : input.startBuilding
+        ? ("building" as const)
+        : ("planning" as const);
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        stage: nextStage,
+        grillSession: prevGrill
+          ? {
+              ...prevGrill,
+              status: "completed",
+              completedAt: now,
+              frontierSummary: input.cancel
+                ? "Grill-me session closed."
+                : "Shared understanding confirmed.",
+            }
+          : undefined,
+        updates: prependBriefUpdate(existing.updates ?? [], {
+          at: now,
+          by: "User",
+          kind: "grill_completed",
+          summary: input.cancel
+            ? `Ended grill-me session (Round ${round}).`
+            : input.startBuilding
+              ? `Confirmed grill-me (Round ${round}) and started building.`
+              : `Confirmed grill-me (Round ${round}) and locked plan.`,
+          targetDecisionIds: [],
+          targetNodeIds: [],
+        }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { advanceVerifiedCommit: false, signal },
+    );
+
+    return {
+      round,
+      preferredAgentId: input.agentId ?? prevGrill?.startedByAgentId,
+    };
+  });
+
+  let sent = false;
+  let notifiedAgentId: string | null = null;
+  let message = input.cancel
+    ? "Ended grill-me session."
+    : "Shared understanding confirmed and locked.";
+
+  if (!input.cancel || note) {
+    const target = await pickWorkspaceBuilderAgent(
+      paseo,
+      input.workspaceId,
+      state.preferredAgentId,
+    );
+    if (!target) {
+      message = input.cancel
+        ? "Ended grill-me session."
+        : "Grill-me locked in Brief, but no workspace agent was found to notify.";
+    } else {
+      const promptLines = input.cancel
+        ? [
+            `Grill-me session on the Shared Brief was ended by the user.${note ? ` Note: ${note}` : ""}`,
+          ]
+        : [
+            `Shared understanding confirmed on the Shared Brief (grill-me session complete after Round ${state.round}).`,
+            note ? `Final note: ${note}` : null,
+            input.startBuilding
+              ? "Make sure every settled decision is locked as `agreed` and the diagram + `impactSummary` are accurate via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then start implementation. Keep the Shared Brief updated with proofs as you build."
+              : "Make sure every settled decision is locked as `agreed` and the diagram + `impactSummary` are accurate via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"planning\"`), then pause before writing code until I say go.",
+          ].filter(Boolean);
+
+      try {
+        await paseo.agents.ref(target.id).send(promptLines.join("\n"));
+        sent = true;
+        notifiedAgentId = target.id;
+        message = input.startBuilding
+          ? `Grill-me locked! Told ${target.title} to start building.`
+          : `Grill-me locked! Told ${target.title} to finalize the plan and wait.`;
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        message = `Grill-me locked, but failed to notify agent: ${errMsg}`;
+      }
+    }
+  }
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  return {
+    brief,
+    sent,
+    agentId: notifiedAgentId,
+    message,
+  };
+}
+
+export async function handleWatchBrief(
+  input: SubscriptionInput<typeof watchBriefSubscription>,
+  context: {
+    paseo: PaseoServerApi;
+    signal: AbortSignal;
+    push: (event: {
+      workspaceId: string;
+      reason: "updated" | "file_change" | "turn_end";
+      timestamp: string;
+    }) => Promise<void>;
+  },
+): Promise<void> {
+  // Support multiple workspaces pointing to the same checkout cleanly.
+  const watchedRoots = new Map<string, Set<string>>();
+  const watchedRepoRoots = new Map<string, Set<string>>();
+  const cleanups: Array<() => void> = [];
+  let lookupFailed = false;
+
+  const addRoot = (root: string, workspaceId: string) => {
+    const set = watchedRoots.get(root) ?? new Set<string>();
+    set.add(workspaceId);
+    watchedRoots.set(root, set);
+  };
+
+  const addRepoRoot = (root: string, workspaceId: string) => {
+    const set = watchedRepoRoots.get(root) ?? new Set<string>();
+    set.add(workspaceId);
+    watchedRepoRoots.set(root, set);
+  };
+
+  if (input.workspaceId) {
+    try {
+      const cwd = await resolveWorkspaceDirectory(context.paseo, input.workspaceId);
+      const paths = await resolveBriefPaths(cwd, context.signal);
+      addRoot(paths.briefRoot, input.workspaceId);
+      if (paths.repoRoot) {
+        addRepoRoot(paths.repoRoot, input.workspaceId);
+      }
+      cleanups.push(watchBriefDirectory(paths.briefRoot));
+    } catch {
+      lookupFailed = true;
+    }
+  } else {
+    try {
+      const { entries } = await context.paseo.workspaces.list();
+      const watchedSet = new Set<string>();
+      for (const workspace of entries) {
+        if (!workspace.workspaceDirectory || workspace.archivingAt) continue;
+        try {
+          const paths = await resolveBriefPaths(workspace.workspaceDirectory, context.signal);
+          addRoot(paths.briefRoot, workspace.id);
+          if (paths.repoRoot) {
+            addRepoRoot(paths.repoRoot, workspace.id);
+          }
+          if (!watchedSet.has(paths.briefRoot)) {
+            watchedSet.add(paths.briefRoot);
+            cleanups.push(watchBriefDirectory(paths.briefRoot));
+          }
+        } catch {
+          // Skip invalid workspace.
+        }
+      }
+    } catch {
+      lookupFailed = true;
+    }
+  }
+
+  if (lookupFailed && input.workspaceId) {
+    return;
+  }
+
+  const unsub = onBriefChange((event) => {
+    const resolved = path.resolve(event.cwd);
+    const notified = new Set<string>();
+
+    const directIds = watchedRoots.get(resolved);
+    if (directIds) {
+      for (const workspaceId of directIds) {
+        notified.add(workspaceId);
+        void context.push({
+          workspaceId,
+          reason: event.reason,
+          timestamp: event.timestamp,
+        });
+      }
+    }
+
+    if (event.repoRoot) {
+      const siblings = watchedRepoRoots.get(path.resolve(event.repoRoot));
+      if (siblings) {
+        for (const workspaceId of siblings) {
+          if (notified.has(workspaceId)) continue;
+          void context.push({
+            workspaceId,
+            reason: event.reason,
+            timestamp: event.timestamp,
+          });
+        }
+      }
+    }
+  });
+
+  await new Promise<void>((resolve) => {
+    if (context.signal.aborted) {
+      resolve();
+      return;
+    }
+    context.signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+
+  unsub();
+  for (const cleanup of cleanups) {
+    cleanup();
+  }
+}

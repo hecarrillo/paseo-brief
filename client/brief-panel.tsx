@@ -1,0 +1,1517 @@
+import {
+  type PluginWorkspacePanelProps,
+  useRpc,
+  useSubscription,
+  useTabState,
+  useWorkspace,
+} from "@getpaseo/plugin/client";
+import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { z } from "zod";
+import {
+  answerQuestionRpc,
+  completeGrillRpc,
+  getBriefRpc,
+  markSeenRpc,
+  openHtmlRpc,
+  requestRefreshRpc,
+  setProjectStageRpc,
+  startGrillRpc,
+  submitBatchRpc,
+  updateDecisionStatusRpc,
+  watchBriefSubscription,
+} from "../shared/contracts";
+import type { ArchitectureNode, Decision, DecisionStatus, ProjectStage } from "../shared/schema";
+import {
+  BatchSendBar,
+  type QueuedDecisionNote,
+  type QueuedNodeNote,
+  type QueuedQuestionAnswer,
+} from "./batch-bar";
+import {
+  DecisionRow,
+  DiagramSection,
+  formatShortTime,
+  GrillSessionBanner,
+  LatestUpdatesSection,
+  Pill,
+  QuestionCard,
+} from "./components";
+import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
+
+const tabStateSchema = z.object({
+  view: z.enum(["branch", "repo"]).default("branch"),
+});
+
+type DecisionFilter = "all" | "needs_call" | "drifted" | "agreed" | "built";
+
+export function BriefPanel({
+  theme,
+  layout,
+  navigation,
+  workspaceId,
+  tab,
+}: PluginWorkspacePanelProps) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const workspace = useWorkspace(workspaceId, (w) => ({
+    name: w.name,
+    title: w.title,
+    projectDisplayName: w.projectDisplayName,
+  }));
+
+  const [tabState, setTabState] = useTabState(tab, tabStateSchema, { view: "branch" });
+  const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
+  const [expandedNodeId, setExpandedNodeId] = useState<string | null>(null);
+  const [filterNodeId, setFilterNodeId] = useState<string | null>(null);
+  const [expandedDecisionId, setExpandedDecisionId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<ProofLightboxImage | null>(null);
+  const [queuedQuestions, setQueuedQuestions] = useState<Record<string, QueuedQuestionAnswer>>({});
+  const [queuedDecisions, setQueuedDecisions] = useState<Record<string, QueuedDecisionNote>>({});
+  const [queuedNodes, setQueuedNodes] = useState<Record<string, QueuedNodeNote>>({});
+  const [batchGeneralNote, setBatchGeneralNote] = useState("");
+  const [showNonGoals, setShowNonGoals] = useState(false);
+  const [showResolved, setShowResolved] = useState(false);
+  const [showInvariants, setShowInvariants] = useState(false);
+  const [showGlossary, setShowGlossary] = useState(false);
+  const [syncPendingSince, setSyncPendingSince] = useState<string | null>(null);
+  const [grillDrawerOpen, setGrillDrawerOpen] = useState(false);
+  const [grillGoalDraft, setGrillGoalDraft] = useState("");
+
+  // Capture the prior seen timestamp for this visit so newly changed decisions stand out.
+  const priorSeenRef = useRef<string | null>(null);
+  const markedSeenForRef = useRef<string | null>(null);
+
+  const getBrief = useRpc(getBriefRpc);
+  const markSeen = useRpc(markSeenRpc);
+  const answerQuestion = useRpc(answerQuestionRpc);
+  const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
+  const setProjectStage = useRpc(setProjectStageRpc);
+  const startGrill = useRpc(startGrillRpc);
+  const completeGrill = useRpc(completeGrillRpc);
+  const submitBatch = useRpc(submitBatchRpc);
+  const openHtml = useRpc(openHtmlRpc);
+  const requestRefresh = useRpc(requestRefreshRpc);
+
+  const briefQuery = useQuery({
+    queryKey: ["paseo-brief", "workspace", workspaceId],
+    queryFn: () => getBrief({ workspaceId }),
+  });
+
+  useSubscription(watchBriefSubscription, { workspaceId }, () => {
+    void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "workspace", workspaceId] });
+    void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+    void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+  });
+
+  const data = briefQuery.data;
+  const branch = data?.branch ?? null;
+  const repo = data?.repo ?? null;
+
+  useEffect(() => {
+    if (!syncPendingSince) return;
+    const timer = setTimeout(() => {
+      setSyncPendingSince(null);
+    }, 30_000);
+    return () => clearTimeout(timer);
+  }, [syncPendingSince]);
+
+  useEffect(() => {
+    if (!branch) return;
+    if (priorSeenRef.current === null && branch.lastSeenByUserAt) {
+      priorSeenRef.current = branch.lastSeenByUserAt;
+    }
+    if (
+      syncPendingSince &&
+      branch.updatedAt > syncPendingSince &&
+      branch.updatedByAgentTitle !== "User"
+    ) {
+      setSyncPendingSince(null);
+      toast.show("Shared Brief synced.", { variant: "success" });
+    }
+    const marker = `${workspaceId}:${branch.updatedAt}`;
+    if (markedSeenForRef.current !== marker) {
+      markedSeenForRef.current = marker;
+      void markSeen({ workspaceId }).catch(() => {});
+    }
+  }, [branch, markSeen, syncPendingSince, toast, workspaceId]);
+
+  const answerMutation = useMutation({
+    mutationFn: (payload: {
+      questionId: string;
+      optionId?: string;
+      note?: string;
+      sendToAgent: boolean;
+      retryDelivery?: boolean;
+    }) => answerQuestion({ workspaceId, ...payload }),
+    onSuccess(result) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      toast.show(result.deliveryNote, {
+        variant: result.deliveryOk ? "success" : "warning",
+      });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const decisionStatusMutation = useMutation({
+    mutationFn: ({
+      decisionId,
+      status,
+      message,
+      notifyAgent,
+    }: {
+      decisionId: string;
+      status: DecisionStatus;
+      message?: string;
+      notifyAgent: boolean;
+    }) => updateDecisionStatus({ workspaceId, decisionId, status, message, notifyAgent }),
+    onSuccess(result) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      toast.show(result.note, { variant: result.notifiedAgentId ? "success" : "info" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const stageMutation = useMutation({
+    mutationFn: (stage: ProjectStage) => setProjectStage({ workspaceId, stage }),
+    onSuccess(result) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      toast.show(result.note, { variant: "success" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const openHtmlMutation = useMutation({
+    mutationFn: () => openHtml({ workspaceId }),
+    onSuccess(result) {
+      toast.show(result.message, { variant: result.opened ? "info" : "warning" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const refreshMutation = useMutation({
+    mutationFn: (includeRepoBaseline: boolean) =>
+      requestRefresh({ workspaceId, includeRepoBaseline }),
+    onSuccess(result) {
+      if (result.sent) {
+        setSyncPendingSince(branch?.updatedAt ?? new Date().toISOString());
+      }
+      toast.show(result.message, { variant: result.sent ? "info" : "warning" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const startGrillMutation = useMutation({
+    mutationFn: (goal?: string) => startGrill({ workspaceId, goal }),
+    onSuccess(result) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      setGrillDrawerOpen(false);
+      setGrillGoalDraft("");
+      setTabState({ view: "branch" });
+      toast.show(result.message, { variant: result.sent ? "success" : "warning" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const completeGrillMutation = useMutation({
+    mutationFn: (options: { startBuilding: boolean; cancel?: boolean; note?: string }) =>
+      completeGrill({
+        workspaceId,
+        startBuilding: options.startBuilding,
+        cancel: Boolean(options.cancel),
+        note: options.note,
+      }),
+    onSuccess(result) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      toast.show(result.message, { variant: result.sent ? "success" : "info" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const batchMutation = useMutation({
+    mutationFn: (payload: {
+      questionAnswers: Array<{ questionId: string; optionId?: string; note?: string }>;
+      decisionNotes: Array<{ decisionId: string; status: DecisionStatus; message: string }>;
+      nodeNotes: Array<{ nodeId: string; message: string }>;
+      generalNote?: string;
+      sendToAgent: boolean;
+      clearBatchOnSuccess?: boolean;
+    }) =>
+      submitBatch({
+        workspaceId,
+        questionAnswers: payload.questionAnswers,
+        decisionNotes: payload.decisionNotes,
+        nodeNotes: payload.nodeNotes,
+        generalNote: payload.generalNote,
+        sendToAgent: payload.sendToAgent,
+      }),
+    onSuccess(result, variables) {
+      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+      if (variables.clearBatchOnSuccess) {
+        setQueuedQuestions({});
+        setQueuedDecisions({});
+        setQueuedNodes({});
+        setBatchGeneralNote("");
+      }
+      toast.show(result.note, { variant: result.deliveryOk ? "success" : "warning" });
+    },
+    onError(error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  // Drop queued question answers if a question is no longer open.
+  const openQuestionIdsKey = branch
+    ? branch.questions
+        .filter((q) => q.status === "open")
+        .map((q) => q.id)
+        .join(",")
+    : "";
+  useEffect(() => {
+    const openSet = new Set(openQuestionIdsKey ? openQuestionIdsKey.split(",") : []);
+    setQueuedQuestions((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.every(([id]) => openSet.has(id))) return prev;
+      return Object.fromEntries(entries.filter(([id]) => openSet.has(id)));
+    });
+  }, [openQuestionIdsKey]);
+
+  const queuedQuestionList = useMemo(() => Object.values(queuedQuestions), [queuedQuestions]);
+  const queuedDecisionList = useMemo(() => Object.values(queuedDecisions), [queuedDecisions]);
+  const queuedNodeList = useMemo(() => Object.values(queuedNodes), [queuedNodes]);
+  const queuedNodeMap = useMemo(
+    () => new Map(queuedNodeList.map((n) => [n.nodeId, n])),
+    [queuedNodeList],
+  );
+
+  const { decisionsById, decisionsByNode, branchNodesById, questionNodeIds } = useMemo(() => {
+    const decById = new Map<string, Decision>();
+    const decByNode = new Map<string, string[]>();
+    const nodesById = new Map<string, ArchitectureNode>();
+    const qNodes = new Set<string>();
+
+    if (branch) {
+      for (const node of branch.architecture.nodes) {
+        nodesById.set(node.id, node);
+      }
+      for (const dec of branch.decisions) {
+        decById.set(dec.id, dec);
+        if (dec.status === "superseded") continue;
+        for (const nodeId of dec.affectsNodes) {
+          const list = decByNode.get(nodeId) ?? [];
+          list.push(dec.id);
+          decByNode.set(nodeId, list);
+        }
+      }
+      for (const q of branch.questions) {
+        if (q.status === "open") {
+          for (const nodeId of q.affectedNodeIds) {
+            qNodes.add(nodeId);
+          }
+        }
+      }
+    }
+
+    return {
+      decisionsById: decById,
+      decisionsByNode: decByNode,
+      branchNodesById: nodesById,
+      questionNodeIds: qNodes,
+    };
+  }, [branch]);
+
+  const activeQuestions = useMemo(
+    () =>
+      branch
+        ? branch.questions.filter(
+            (q) => q.status === "open" || (q.status === "answered" && q.deliveryStatus === "failed"),
+          )
+        : [],
+    [branch],
+  );
+  const pastQuestions = useMemo(
+    () =>
+      branch
+        ? branch.questions.filter(
+            (q) => q.status !== "open" && q.deliveryStatus !== "failed",
+          )
+        : [],
+    [branch],
+  );
+
+  const filteredDecisions = useMemo(() => {
+    if (!branch) return [];
+    return branch.decisions.filter((dec) => {
+      const statusOk = decisionFilter === "all" || dec.status === decisionFilter;
+      const nodeOk = !filterNodeId || dec.affectsNodes.includes(filterNodeId);
+      return statusOk && nodeOk;
+    });
+  }, [branch, decisionFilter, filterNodeId]);
+
+  if (briefQuery.isPending) {
+    return <Loading />;
+  }
+
+  if (briefQuery.isError) {
+    return (
+      <View
+        style={{
+          flex: 1,
+          padding: layout.compact ? 14 : 20,
+          backgroundColor: theme.colors.surface0,
+          gap: 10,
+        }}
+      >
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 14, fontWeight: "700" }}>
+          Could not load Shared Brief
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {briefQuery.error instanceof Error
+            ? briefQuery.error.message
+            : String(briefQuery.error)}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => void briefQuery.refetch()}
+          style={{
+            alignSelf: "flex-start",
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+            borderWidth: 1,
+            paddingHorizontal: 11,
+            paddingVertical: 7,
+            borderRadius: 8,
+          }}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+            Retry
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const padding = layout.compact ? 12 : 18;
+  const summary = data?.summary;
+  const git = data?.git;
+  const isWaitingForSync = Boolean(syncPendingSince) || refreshMutation.isPending;
+  const grillSession = branch?.grillSession ?? null;
+  const isGrillOpen =
+    grillSession?.status === "active" || grillSession?.status === "ready_to_lock";
+
+  const openQuestionsOnly = activeQuestions.filter((q) => q.status === "open");
+  const unqueuedRecommended = openQuestionsOnly.filter(
+    (q) => !queuedQuestions[q.id] && q.options.length > 0,
+  );
+  const settledDecisionsCount = branch
+    ? branch.decisions.filter((d) => d.status === "agreed" || d.status === "built").length
+    : 0;
+
+  const handleQueueAllRecommended = () => {
+    if (unqueuedRecommended.length === 0) return;
+    setQueuedQuestions((prev) => {
+      const next = { ...prev };
+      for (const q of unqueuedRecommended) {
+        const opt = q.options.find((o) => o.recommended) ?? q.options[0];
+        if (!opt) continue;
+        next[q.id] = {
+          questionId: q.id,
+          questionTitle: q.title,
+          optionId: opt.id,
+          optionLabel: `${opt.id}. ${opt.label}`,
+        };
+      }
+      return next;
+    });
+    toast.show(
+      `Queued recommended choice for ${unqueuedRecommended.length} question(s). Review or send round below.`,
+      { variant: "info" },
+    );
+  };
+
+  const renderQuestionsBlock = () =>
+    activeQuestions.length > 0 ? (
+      <View style={{ gap: 8 }}>
+        {isGrillOpen ? (
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              Round {grillSession?.round ?? 1} questions ({activeQuestions.length})
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              Tap a diagram part chip to inspect above
+            </Text>
+          </View>
+        ) : (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text style={{ color: theme.colors.statusWarning, fontSize: 14, fontWeight: "700" }}>
+              Waiting on you ({activeQuestions.length})
+            </Text>
+          </View>
+        )}
+        {activeQuestions.map((question, idx) => (
+          <QuestionCard
+            key={question.id}
+            question={question}
+            decisionsById={decisionsById}
+            nodesById={branchNodesById}
+            theme={theme}
+            compact={layout.compact}
+            defaultExpanded={idx === 0 || isGrillOpen || question.deliveryStatus === "failed"}
+            submitting={answerMutation.isPending || batchMutation.isPending}
+            queuedAnswer={queuedQuestions[question.id]}
+            onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
+            onQueueAnswer={(item) => {
+              setQueuedQuestions((prev) => ({ ...prev, [item.questionId]: item }));
+              toast.show(`Added ${item.questionId} to batch.`, { variant: "info" });
+            }}
+            onRemoveQueuedAnswer={(questionId) =>
+              setQueuedQuestions((prev) => {
+                const next = { ...prev };
+                delete next[questionId];
+                return next;
+              })
+            }
+            onSubmitAnswer={(payload) => answerMutation.mutate(payload)}
+          />
+        ))}
+      </View>
+    ) : null;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+      contentContainerStyle={{ padding, gap: 14, paddingBottom: 40 }}
+    >
+      {/* Top toolbar */}
+      <View
+        style={{
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", gap: 6 }}>
+          {(["branch", "repo"] as const).map((mode) => {
+            const active = tabState.view === mode;
+            return (
+              <Pressable
+                key={mode}
+                accessibilityRole="button"
+                onPress={() => {
+                  setTabState({ view: mode });
+                  setExpandedNodeId(null);
+                  setFilterNodeId(null);
+                }}
+                style={{
+                  paddingHorizontal: 11,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                  backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                }}
+              >
+                <Text
+                  style={{
+                    color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                    fontSize: 12,
+                    fontWeight: "700",
+                  }}
+                >
+                  {mode === "branch" ? "Branch" : "Repo"}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {(git?.commitsSinceUpdate ?? 0) > 0 && (
+            <Pill label={`${git?.commitsSinceUpdate} commits behind`} color={theme.colors.statusWarning} />
+          )}
+          {(git?.dirtyFilesCount ?? 0) > 0 && (
+            <Pill label={`${git?.dirtyFilesCount} uncommitted`} color={theme.colors.statusWarning} />
+          )}
+          {data?.primaryAgentId && navigation?.openAgent && (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() =>
+                navigation.openAgent({ agentId: data.primaryAgentId!, focusHost: true })
+              }
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.accent,
+                borderWidth: 1,
+              }}
+            >
+              <Icon name="MessageSquare" size={12} color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                Open agent
+              </Text>
+            </Pressable>
+          )}
+          {tabState.view === "branch" && !isGrillOpen && (
+            <Pressable
+              disabled={startGrillMutation.isPending}
+              accessibilityRole="button"
+              onPress={() => setGrillDrawerOpen((prev) => !prev)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 8,
+                backgroundColor: grillDrawerOpen ? theme.colors.accent : theme.colors.surface2,
+                borderColor: grillDrawerOpen ? theme.colors.accent : theme.colors.border,
+                borderWidth: 1,
+              }}
+            >
+              <Icon
+                name="Flame"
+                size={12}
+                color={grillDrawerOpen ? theme.colors.accentForeground : theme.colors.foreground}
+              />
+              <Text
+                style={{
+                  color: grillDrawerOpen ? theme.colors.accentForeground : theme.colors.foreground,
+                  fontSize: 12,
+                  fontWeight: "600",
+                }}
+              >
+                Grill me
+              </Text>
+            </Pressable>
+          )}
+          <Pressable
+            disabled={isWaitingForSync}
+            accessibilityRole="button"
+            onPress={() => refreshMutation.mutate(tabState.view === "repo")}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderColor: summary?.isStale ? theme.colors.statusWarning : theme.colors.border,
+              borderWidth: 1,
+            }}
+          >
+            <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              {isWaitingForSync ? "Waiting..." : "Sync"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            disabled={openHtmlMutation.isPending}
+            accessibilityRole="button"
+            onPress={() => openHtmlMutation.mutate()}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+              borderWidth: 1,
+            }}
+          >
+            <Icon name="ExternalLink" size={12} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              Host HTML
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Start Grill-me inline composer */}
+      {grillDrawerOpen && tabState.view === "branch" && !isGrillOpen && (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.accent,
+            borderWidth: 1,
+            borderRadius: 12,
+            padding: layout.compact ? 12 : 14,
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="Flame" size={14} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+              Start grill-me session in Shared Brief
+            </Text>
+          </View>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+            The agent maps the architecture diagram first and posts each round of design questions
+            under the diagram so you can batch answers and lock decisions here.
+          </Text>
+          <TextInput
+            value={grillGoalDraft}
+            onChangeText={setGrillGoalDraft}
+            placeholder="What do you want to design or stress-test? (optional — defaults to this branch)"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={{
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+              borderWidth: 1,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              color: theme.colors.foreground,
+              fontSize: 12,
+            }}
+          />
+          <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+            <Pressable
+              disabled={startGrillMutation.isPending}
+              accessibilityRole="button"
+              onPress={() => startGrillMutation.mutate(grillGoalDraft.trim() || undefined)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                borderRadius: 8,
+                backgroundColor: theme.colors.accent,
+                opacity: startGrillMutation.isPending ? 0.55 : 1,
+              }}
+            >
+              <Icon name="Flame" size={12} color={theme.colors.accentForeground} />
+              <Text
+                style={{
+                  color: theme.colors.accentForeground,
+                  fontSize: 12,
+                  fontWeight: "700",
+                }}
+              >
+                {startGrillMutation.isPending ? "Starting..." : "Start grill-me"}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setGrillDrawerOpen(false)}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                Cancel
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* Corrupt JSON or branch mismatch banners */}
+      {data?.parseError && (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.statusDanger,
+            borderWidth: 1,
+            borderRadius: 10,
+            padding: 12,
+            gap: 4,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700" }}>
+            Corrupt branch.json (writes blocked)
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            {data.parseError}
+          </Text>
+        </View>
+      )}
+
+      {git?.branchMismatch && branch && (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.statusWarning,
+            borderWidth: 1,
+            borderRadius: 10,
+            padding: 12,
+            gap: 4,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusWarning, fontSize: 13, fontWeight: "700" }}>
+            Branch mismatch
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            This brief belongs to {branch.branch}, but HEAD is on {git.branch}. Ask the agent to
+            archive it before writing for {git.branch}.
+          </Text>
+        </View>
+      )}
+
+      {tabState.view === "branch" ? (
+        branch ? (
+          <>
+            {/* Compact header + provenance */}
+            <View style={{ gap: 4 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <Text
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: 18,
+                    fontWeight: "700",
+                    flexShrink: 1,
+                  }}
+                >
+                  {branch.title}
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                  {(summary?.openQuestions ?? 0) > 0 && (
+                    <Pill label={`${summary?.openQuestions} open`} color={theme.colors.statusWarning} />
+                  )}
+                  {(summary?.needsCallDecisions ?? 0) > 0 && (
+                    <Pill label={`${summary?.needsCallDecisions} call`} color={theme.colors.statusWarning} />
+                  )}
+                  {(summary?.driftedDecisions ?? 0) > 0 && (
+                    <Pill label={`${summary?.driftedDecisions} drift`} color={theme.colors.statusDanger} />
+                  )}
+                  <Pill
+                    label={`${summary?.builtDecisions ?? 0}/${summary?.totalActiveDecisions ?? 0} built`}
+                    color={
+                      (summary?.totalActiveDecisions ?? 0) > 0 &&
+                      summary?.builtDecisions === summary?.totalActiveDecisions
+                        ? theme.colors.statusSuccess
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                  {branch.stage === "done" ? (
+                    <Pressable
+                      disabled={stageMutation.isPending}
+                      accessibilityRole="button"
+                      onPress={() => stageMutation.mutate("ready_to_test")}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: theme.colors.statusSuccess,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                    >
+                      <Icon name="Check" size={10} color={theme.colors.statusSuccess} />
+                      <Text style={{ color: theme.colors.statusSuccess, fontSize: 11, fontWeight: "700" }}>
+                        Done
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      disabled={stageMutation.isPending}
+                      accessibilityRole="button"
+                      onPress={() => stageMutation.mutate("done")}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor:
+                          branch.stage === "ready_to_test" ||
+                          ((summary?.totalActiveDecisions ?? 0) > 0 &&
+                            summary?.builtDecisions === summary?.totalActiveDecisions)
+                            ? theme.colors.statusSuccess
+                            : theme.colors.border,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            branch.stage === "ready_to_test" ||
+                            ((summary?.totalActiveDecisions ?? 0) > 0 &&
+                              summary?.builtDecisions === summary?.totalActiveDecisions)
+                              ? theme.colors.statusSuccess
+                              : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: "700",
+                        }}
+                      >
+                        {branch.stage === "ready_to_test" ||
+                        ((summary?.totalActiveDecisions ?? 0) > 0 &&
+                          summary?.builtDecisions === summary?.totalActiveDecisions)
+                          ? "Ready to test · Mark done"
+                          : "Mark done"}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 18 }}>
+                {branch.impactSummary ?? branch.summary}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                Updated {formatShortTime(branch.updatedAt)}
+                {branch.updatedByAgentTitle ? ` by ${branch.updatedByAgentTitle}` : ""}
+                {branch.lastVerifiedCommit ? ` · verified ${branch.lastVerifiedCommit.slice(0, 7)}` : ""}
+              </Text>
+            </View>
+
+            {/* Active Grill-me Focus Banner */}
+            {isGrillOpen && grillSession && (
+              <GrillSessionBanner
+                grill={grillSession}
+                openQuestionsCount={openQuestionsOnly.length}
+                unqueuedRecommendedCount={unqueuedRecommended.length}
+                settledDecisionsCount={settledDecisionsCount}
+                nodesCount={branch.architecture.nodes.length}
+                completing={completeGrillMutation.isPending}
+                onQueueAllRecommended={handleQueueAllRecommended}
+                onComplete={(opts) => completeGrillMutation.mutate(opts)}
+                theme={theme}
+                compact={layout.compact}
+              />
+            )}
+
+            {/* Open Questions ABOVE diagram in normal mode; BELOW diagram during Grill-me for diagram focus */}
+            {!isGrillOpen && renderQuestionsBlock()}
+
+            {/* Latest Updates Feed (above diagram in normal mode) */}
+            {!isGrillOpen && (
+              <LatestUpdatesSection
+                updates={branch.updates}
+                decisions={branch.decisions}
+                nodesById={branchNodesById}
+                priorSeenAt={priorSeenRef.current}
+                theme={theme}
+                onJumpDecision={(decisionId) => {
+                  setDecisionFilter("all");
+                  setFilterNodeId(null);
+                  setExpandedDecisionId(decisionId);
+                }}
+                onJumpNode={(nodeId) => setExpandedNodeId(nodeId)}
+              />
+            )}
+
+            {/* DIAGRAM FIRST + EXPANDABLE ARCHITECTURE PARTS */}
+            <DiagramSection
+              workspaceId={workspaceId}
+              architecture={branch.architecture}
+              decisionsById={decisionsById}
+              decisionsByNode={decisionsByNode}
+              questionNodeIds={questionNodeIds}
+              expandedNodeId={expandedNodeId}
+              filterNodeId={filterNodeId}
+              queuedNodeNotes={queuedNodeMap}
+              onToggleExpandNode={setExpandedNodeId}
+              onFilterByNode={setFilterNodeId}
+              onJumpDecision={(decisionId) => {
+                setDecisionFilter("all");
+                setExpandedDecisionId(decisionId);
+              }}
+              onQueueNodeNote={(item) => {
+                setQueuedNodes((prev) => ({ ...prev, [item.nodeId]: item }));
+                toast.show(`Added ${item.nodeLabel} note to batch.`, { variant: "info" });
+              }}
+              onRemoveNodeNote={(nodeId) =>
+                setQueuedNodes((prev) => {
+                  const next = { ...prev };
+                  delete next[nodeId];
+                  return next;
+                })
+              }
+              onSendNodeNoteNow={(item) =>
+                batchMutation.mutate({
+                  questionAnswers: [],
+                  decisionNotes: [],
+                  nodeNotes: [{ nodeId: item.nodeId, message: item.message }],
+                  sendToAgent: true,
+                })
+              }
+              onPreviewImage={setLightboxImage}
+              theme={theme}
+              compact={layout.compact}
+            />
+
+            {/* During Grill-me, render current round questions directly beneath the diagram */}
+            {isGrillOpen && renderQuestionsBlock()}
+
+            {/* Locked Decisions */}
+            <View style={{ gap: 8 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
+                    Decisions ({filteredDecisions.length})
+                  </Text>
+                  {filterNodeId && (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setFilterNodeId(null)}
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 6,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                        {branchNodesById.get(filterNodeId)?.label ?? filterNodeId} ×
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+
+                <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
+                  {(
+                    [
+                      ["all", "All"],
+                      ["needs_call", "Call"],
+                      ["drifted", "Drift"],
+                      ["agreed", "Agreed"],
+                      ["built", "Built"],
+                    ] as const
+                  ).map(([key, label]) => {
+                    const active = decisionFilter === key;
+                    return (
+                      <Pressable
+                        key={key}
+                        accessibilityRole="button"
+                        onPress={() => setDecisionFilter(key)}
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 999,
+                          backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+                          borderWidth: 1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: active
+                              ? theme.colors.accentForeground
+                              : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+
+              {filteredDecisions.length > 0 ? (
+                <View style={{ gap: 6 }}>
+                  {filteredDecisions.map((decision) => (
+                    <DecisionRow
+                      key={decision.id}
+                      workspaceId={workspaceId}
+                      decision={decision}
+                      nodesById={branchNodesById}
+                      theme={theme}
+                      compact={layout.compact}
+                      expanded={expandedDecisionId === decision.id}
+                      isNewSinceSeen={Boolean(
+                        priorSeenRef.current && decision.updatedAt > priorSeenRef.current,
+                      )}
+                      queuedNote={queuedDecisions[decision.id]}
+                      onToggle={() =>
+                        setExpandedDecisionId((prev) =>
+                          prev === decision.id ? null : decision.id,
+                        )
+                      }
+                      updating={decisionStatusMutation.isPending || batchMutation.isPending}
+                      onSendNote={(payload) => decisionStatusMutation.mutate(payload)}
+                      onQueueNote={(item) => {
+                        setQueuedDecisions((prev) => ({ ...prev, [item.decisionId]: item }));
+                        toast.show(`Added ${item.decisionId} note to batch.`, { variant: "info" });
+                      }}
+                      onRemoveQueuedNote={(decisionId) =>
+                        setQueuedDecisions((prev) => {
+                          const next = { ...prev };
+                          delete next[decisionId];
+                          return next;
+                        })
+                      }
+                      onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
+                      onPreviewImage={setLightboxImage}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  No decisions match this filter.
+                </Text>
+              )}
+            </View>
+
+            {/* Latest Updates Feed (below decisions during Grill-me to keep diagram + round questions at top) */}
+            {isGrillOpen && (
+              <LatestUpdatesSection
+                updates={branch.updates}
+                decisions={branch.decisions}
+                nodesById={branchNodesById}
+                priorSeenAt={priorSeenRef.current}
+                theme={theme}
+                onJumpDecision={(decisionId) => {
+                  setDecisionFilter("all");
+                  setFilterNodeId(null);
+                  setExpandedDecisionId(decisionId);
+                }}
+                onJumpNode={(nodeId) => setExpandedNodeId(nodeId)}
+              />
+            )}
+
+            {/* Collapsed drawers */}
+            {branch.nonGoals.length > 0 && (
+              <View style={{ gap: 6 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setShowNonGoals((prev) => !prev)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+                >
+                  <Icon
+                    name={showNonGoals ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    Out of scope ({branch.nonGoals.length})
+                  </Text>
+                </Pressable>
+                {showNonGoals && (
+                  <View
+                    style={{
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                      borderWidth: 1,
+                      borderRadius: 10,
+                      padding: 10,
+                      gap: 4,
+                    }}
+                  >
+                    {branch.nonGoals.map((item, idx) => (
+                      <Text
+                        key={`${item}-${idx}`}
+                        style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                      >
+                        • {item}
+                      </Text>
+                    ))}
+                  </View>
+                )}
+              </View>
+            )}
+
+            {pastQuestions.length > 0 && (
+              <View style={{ gap: 6 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setShowResolved((prev) => !prev)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+                >
+                  <Icon
+                    name={showResolved ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    Past questions ({pastQuestions.length})
+                  </Text>
+                </Pressable>
+                {showResolved &&
+                  pastQuestions.map((question) => (
+                    <QuestionCard
+                      key={question.id}
+                      question={question}
+                      decisionsById={decisionsById}
+                      nodesById={branchNodesById}
+                      theme={theme}
+                      compact={layout.compact}
+                      defaultExpanded={false}
+                      submitting={false}
+                      onSubmitAnswer={() => {}}
+                    />
+                  ))}
+              </View>
+            )}
+          </>
+        ) : (
+          <View
+            style={{
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+              borderWidth: 1,
+              borderRadius: 12,
+              padding: 18,
+              gap: 10,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "700" }}>
+              No brief for {workspace?.title ?? workspace?.name ?? "this worktree"}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              {git?.isGitRepo
+                ? "Finish a grill-me session or ask the agent to map this branch."
+                : "This folder is not a git repository. Open a repo or worktree to track a branch brief."}
+            </Text>
+            {git?.isGitRepo && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <Pressable
+                  disabled={startGrillMutation.isPending}
+                  accessibilityRole="button"
+                  onPress={() => setGrillDrawerOpen(true)}
+                  style={{
+                    backgroundColor: theme.colors.accent,
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <Icon name="Flame" size={13} color={theme.colors.accentForeground} />
+                  <Text
+                    style={{
+                      color: theme.colors.accentForeground,
+                      fontSize: 12,
+                      fontWeight: "700",
+                    }}
+                  >
+                    Start grill-me
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={isWaitingForSync}
+                  accessibilityRole="button"
+                  onPress={() => refreshMutation.mutate(false)}
+                  style={{
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                    borderWidth: 1,
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <Icon name="Compass" size={13} color={theme.colors.foreground} />
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: 12,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {isWaitingForSync ? "Asking agent..." : "Build brief with agent"}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        )
+      ) : repo ? (
+        <View style={{ gap: 14 }}>
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 18, fontWeight: "700" }}>
+              {repo.repoName}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 18 }}>
+              {repo.summary}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              Updated {formatShortTime(repo.updatedAt)}
+              {repo.updatedByAgentTitle ? ` by ${repo.updatedByAgentTitle}` : ""}
+            </Text>
+          </View>
+
+          <DiagramSection
+            workspaceId={workspaceId}
+            architecture={repo.architecture}
+            decisionsByNode={new Map()}
+            questionNodeIds={new Set()}
+            expandedNodeId={expandedNodeId}
+            onToggleExpandNode={setExpandedNodeId}
+            onPreviewImage={setLightboxImage}
+            theme={theme}
+            compact={layout.compact}
+          />
+
+          {repo.invariants.length > 0 && (
+            <View style={{ gap: 6 }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowInvariants((prev) => !prev)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+              >
+                <Icon
+                  name={showInvariants ? "ChevronDown" : "ChevronRight"}
+                  size={13}
+                  color={theme.colors.foregroundMuted}
+                />
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                  Repo rules ({repo.invariants.length})
+                </Text>
+              </Pressable>
+              {showInvariants &&
+                repo.invariants.map((inv) => (
+                  <View
+                    key={inv.id}
+                    style={{
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                      borderWidth: 1,
+                      borderRadius: 8,
+                      padding: 10,
+                      gap: 3,
+                    }}
+                  >
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}
+                    >
+                      {inv.id}: {inv.title}
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {inv.detail}
+                    </Text>
+                  </View>
+                ))}
+            </View>
+          )}
+
+          {repo.glossary.length > 0 && (
+            <View style={{ gap: 6 }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowGlossary((prev) => !prev)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+              >
+                <Icon
+                  name={showGlossary ? "ChevronDown" : "ChevronRight"}
+                  size={13}
+                  color={theme.colors.foregroundMuted}
+                />
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                  Terms ({repo.glossary.length})
+                </Text>
+              </Pressable>
+              {showGlossary &&
+                repo.glossary.map((entry) => (
+                  <View
+                    key={entry.term}
+                    style={{
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                      borderWidth: 1,
+                      borderRadius: 8,
+                      padding: 10,
+                      gap: 2,
+                    }}
+                  >
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}
+                    >
+                      {entry.term}
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {entry.meaning}
+                    </Text>
+                  </View>
+                ))}
+            </View>
+          )}
+        </View>
+      ) : (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+            borderWidth: 1,
+            borderRadius: 12,
+            padding: 18,
+            gap: 10,
+          }}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "700" }}>
+            No repo baseline for {workspace?.projectDisplayName ?? "this repo"}
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+            Build the repo diagram once. Every worktree inherits it.
+          </Text>
+          <Pressable
+            disabled={isWaitingForSync}
+            accessibilityRole="button"
+            onPress={() => refreshMutation.mutate(true)}
+            style={{
+              alignSelf: "flex-start",
+              backgroundColor: theme.colors.accent,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 8,
+            }}
+          >
+            <Text
+              style={{
+                color: theme.colors.accentForeground,
+                fontSize: 12,
+                fontWeight: "700",
+              }}
+            >
+              {isWaitingForSync ? "Asking agent..." : "Build repo map with agent"}
+            </Text>
+          </Pressable>
+        </View>
+      )}
+    </ScrollView>
+    {tabState.view === "branch" && branch && (
+      <BatchSendBar
+        questionAnswers={queuedQuestionList}
+        decisionNotes={queuedDecisionList}
+        nodeNotes={queuedNodeList}
+        generalNote={batchGeneralNote}
+        onChangeGeneralNote={setBatchGeneralNote}
+        onRemoveQuestion={(questionId) =>
+          setQueuedQuestions((prev) => {
+            const next = { ...prev };
+            delete next[questionId];
+            return next;
+          })
+        }
+        onRemoveDecision={(decisionId) =>
+          setQueuedDecisions((prev) => {
+            const next = { ...prev };
+            delete next[decisionId];
+            return next;
+          })
+        }
+        onRemoveNode={(nodeId) =>
+          setQueuedNodes((prev) => {
+            const next = { ...prev };
+            delete next[nodeId];
+            return next;
+          })
+        }
+        onClearAll={() => {
+          setQueuedQuestions({});
+          setQueuedDecisions({});
+          setQueuedNodes({});
+          setBatchGeneralNote("");
+        }}
+        onSendBatch={(sendToAgent) =>
+          batchMutation.mutate({
+            questionAnswers: queuedQuestionList.map((q) => ({
+              questionId: q.questionId,
+              optionId: q.optionId,
+              note: q.note,
+            })),
+            decisionNotes: queuedDecisionList.map((d) => ({
+              decisionId: d.decisionId,
+              status: d.status,
+              message: d.message,
+            })),
+            nodeNotes: queuedNodeList.map((n) => ({
+              nodeId: n.nodeId,
+              message: n.message,
+            })),
+            generalNote: batchGeneralNote.trim() || undefined,
+            sendToAgent,
+            clearBatchOnSuccess: true,
+          })
+        }
+        actionLabel={isGrillOpen ? `Send round ${grillSession?.round ?? 1}` : "Send all"}
+        sending={batchMutation.isPending}
+        theme={theme}
+        compact={layout.compact}
+      />
+    )}
+    <ProofImageLightbox
+      image={lightboxImage}
+      theme={theme}
+      onClose={() => setLightboxImage(null)}
+    />
+    </View>
+  );
+}
