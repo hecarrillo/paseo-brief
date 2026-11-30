@@ -22,11 +22,19 @@ export interface DetectedChatAction {
 const ACTION_HEADING_RE =
   /^(?:#{1,6}\s+|\*\*)([^*\n]{3,90}?)(?:\*\*)?:?\s*$/;
 
-const ACTION_HEADING_KEYWORDS_RE =
-  /\b(action\s+items?|next\s+steps?\s*(for\s+you)?|manual\s+(steps?|actions?|follow-?ups?)|backfill\s+commands?|deploy\s+commands?|migration\s+commands?|rollout\s+commands?|apply\s+commands?|commands?\s*\([^)]*(ready|apply|run|prod|dev)[^)]*\)|for\s+when\s+you('?re|\s+are)\s+ready|when\s+you('?re|\s+are)\s+ready(\s+to\s+(apply|run|merge|deploy))?|ready\s+to\s+(apply|merge|deploy)|before\s+merging|waiting\s+on\s+you|needs?\s+your\s+(approval|sign-?off|action))\b/i;
+// Headings preceding a fenced shell command block (e.g., "Backfill Commands (for when you're ready to apply)").
+const COMMAND_HEADING_RE =
+  /^(?:(?:manual|remaining|pending|follow-?up)\s+)?(?:(?:backfill|deploy|migration|rollout|apply|run|followup|follow-?up)\s+commands?|commands?\s*\([^)]*(?:ready|apply|run|prod|dev)[^)]*\)|action\s+items?|next\s+steps?|manual\s+(?:steps?|actions?|follow-?ups?)|to\s+apply(?:\s+[^\n]{0,30})?|before\s+merging|when\s+you(?:'re|\s+are)\s+ready(?:\s+to\s+(?:apply|run|merge|deploy))?|ready\s+to\s+(?:apply|run|merge|deploy))(?:\s*(?:\([^)]*\)|for\s+(?:you|the\s+user)|when\s+ready))?\s*:?$/i;
+
+// Strict anchored heading for prose-only action sections (must NOT match numbered feature summaries like "1. Action items ...").
+const PROSE_ACTION_HEADING_RE =
+  /^(?:(?:your|manual|remaining|pending|follow-?up)\s+)?(?:action\s+items?|next\s+steps?\s+for\s+you|manual\s+(?:steps?|actions?|follow-?ups?)|before\s+merging|waiting\s+on\s+you|needs?\s+your\s+(?:approval|sign-?off|action))(?:\s*(?:\([^)]*\)|for\s+(?:you|the\s+user)|required|needed))?\s*:?$/i;
 
 const WAITING_PROSE_RE =
   /\b(waiting\s+(on|for)\s+(you|your\s+(word|approval|sign-?off|merge|ok|go-?ahead))|needs?\s+your\s+(approval|sign-?off|action|confirmation)|awaiting\s+your\s+(approval|sign-?off|go-?ahead)|when\s+you('?re|\s+are)\s+ready\s+to\s+(apply|run|deploy|merge)|for\s+when\s+you('?re|\s+are)\s+ready|once\s+you('?re|\s+are)\s+ready\s+to\s+(apply|run|deploy|merge)|ready\s+for\s+you\s+to\s+(run|apply|merge|deploy|approve))\b/i;
+
+const META_DESCRIPTION_RE =
+  /\b(never\s+write|auto-?captures?|detects?|renders?|surfaces?|inbox\s*[→>-]|shows?\s+in\s+brief|triggers?\s+on)\b/i;
 
 const SHELL_LANG_RE = /^(sh|bash|shell|zsh|console|terminal|cmd|fish)?$/i;
 
@@ -149,7 +157,7 @@ function extractHeadingActionSection(
     const hm = ACTION_HEADING_RE.exec(trimmed);
     if (!hm) continue;
     const heading = hm[1].trim();
-    if (!ACTION_HEADING_KEYWORDS_RE.test(heading)) continue;
+    if (!PROSE_ACTION_HEADING_RE.test(heading)) continue;
 
     const bullets: string[] = [];
     const bodyLines: string[] = [];
@@ -200,7 +208,7 @@ export function extractChatActionItems(assistantText: string): DetectedChatActio
   const actionableFences = fences.filter((fence) => {
     if (!SHELL_LANG_RE.test(fence.lang)) return false;
     const hasHeadingTrigger = Boolean(
-      fence.precedingHeading && ACTION_HEADING_KEYWORDS_RE.test(fence.precedingHeading),
+      fence.precedingHeading && COMMAND_HEADING_RE.test(fence.precedingHeading),
     );
     const hasContextTrigger = WAITING_PROSE_RE.test(fence.precedingContext);
     const hasActionableCmd = ACTIONABLE_COMMAND_RE.test(fence.body);
@@ -295,12 +303,18 @@ export function extractChatActionItems(assistantText: string): DetectedChatActio
     }
   }
 
-  // Fallback 3: direct "Waiting on you / Needs your approval" sentence outside headings.
-  const sentences = trimmed
+  // Fallback 3: direct "Waiting on you / Needs your approval" sentence outside headings,
+  // excluding quoted mentions, inline code, UI labels, and meta descriptions.
+  const proseOnly = trimmed
     .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]+`/g, " ")
+    .replace(/"[^"\n]{1,80}"/g, " ")
+    .replace(/'[^'\n]{1,80}'/g, " ")
+    .replace(/→\s*Waiting\s+on\s+you/gi, " ");
+  const sentences = proseOnly
     .split(/(?<=[.!?])\s+|\r?\n+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 12 && WAITING_PROSE_RE.test(s));
+    .filter((s) => s.length >= 12 && WAITING_PROSE_RE.test(s) && !META_DESCRIPTION_RE.test(s));
 
   if (sentences.length > 0) {
     const first = truncateWords(sentences[0], 18, 130);
