@@ -786,6 +786,7 @@ export function BriefInboxScreen({
   const setProjectStage = useRpc(setProjectStageRpc);
 
   const [filter, setFilter] = useState<ProjectFilter>("all");
+  const [compactBeforeSend, setCompactBeforeSend] = useState(false);
 
   const inboxQuery = useQuery({
     queryKey: ["paseo-brief", "inbox"],
@@ -806,6 +807,8 @@ export function BriefInboxScreen({
       note?: string;
       sendToAgent: boolean;
       retryDelivery?: boolean;
+      compactBeforeSend?: boolean;
+      compactThresholdPercent?: number;
     }) => answerQuestion(payload),
     onSuccess(result, variables) {
       queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
@@ -943,26 +946,58 @@ export function BriefInboxScreen({
             All active projects, live build status, impact summary, and open questions.
           </Text>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => void inboxQuery.refetch()}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            borderRadius: 8,
-            backgroundColor: theme.colors.surface2,
-            borderColor: theme.colors.border,
-            borderWidth: 1,
-          }}
-        >
-          <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-            Refresh
-          </Text>
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setCompactBeforeSend((prev) => !prev)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: compactBeforeSend ? theme.colors.surface1 : theme.colors.surface2,
+              borderColor: compactBeforeSend ? theme.colors.accent : theme.colors.border,
+              borderWidth: 1,
+            }}
+          >
+            <Icon
+              name={compactBeforeSend ? "CheckSquare" : "Square"}
+              size={12}
+              color={compactBeforeSend ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text
+              style={{
+                color: compactBeforeSend ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: 12,
+                fontWeight: compactBeforeSend ? "700" : "600",
+              }}
+            >
+              Compact if &gt;25%
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void inboxQuery.refetch()}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+              borderWidth: 1,
+            }}
+          >
+            <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              Refresh
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       {/* Failed deliveries */}
@@ -992,6 +1027,9 @@ export function BriefInboxScreen({
                   : undefined
               }
               agentLabel={item.agentTitle ? truncateLabel(item.agentTitle, 20) : undefined}
+              agentContextPercent={item.agentContextPercent ?? null}
+              compactBeforeSend={compactBeforeSend}
+              onToggleCompactBeforeSend={setCompactBeforeSend}
               onSubmitAnswer={(payload) =>
                 answerMutation.mutate({ workspaceId: item.workspaceId, ...payload })
               }
@@ -1027,6 +1065,9 @@ export function BriefInboxScreen({
                   : undefined
               }
               agentLabel={item.agentTitle ? truncateLabel(item.agentTitle, 20) : undefined}
+              agentContextPercent={item.agentContextPercent ?? null}
+              compactBeforeSend={compactBeforeSend}
+              onToggleCompactBeforeSend={setCompactBeforeSend}
               onSubmitAnswer={(payload) =>
                 answerMutation.mutate({ workspaceId: item.workspaceId, ...payload })
               }

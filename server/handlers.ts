@@ -147,6 +147,78 @@ async function resolveTargetAgentForReply(
   };
 }
 
+interface AgentUsageLike {
+  contextWindowMaxTokens?: number;
+  contextWindowUsedTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+}
+
+export function getAgentContextPercent(
+  agent?: { lastUsage?: AgentUsageLike | null } | null,
+): number | null {
+  const usage = agent?.lastUsage;
+  if (!usage || !usage.contextWindowMaxTokens || usage.contextWindowMaxTokens <= 0) {
+    return null;
+  }
+  const used =
+    typeof usage.contextWindowUsedTokens === "number" && usage.contextWindowUsedTokens >= 0
+      ? usage.contextWindowUsedTokens
+      : (usage.inputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
+  if (used <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((used / usage.contextWindowMaxTokens) * 100)));
+}
+
+export async function maybeCompactAgentBeforeSend(
+  paseo: PaseoServerApi,
+  agentId: string,
+  thresholdPercent = 25,
+): Promise<{
+  compacted: boolean;
+  percent: number | null;
+  skippedReason?: "below_threshold" | "agent_busy" | "compact_failed";
+  error?: string;
+}> {
+  const handle = paseo.agents.ref(agentId);
+  let snapshot: { status?: string; lastUsage?: AgentUsageLike | null } | null = null;
+  try {
+    const refreshed = await handle.refresh();
+    snapshot = refreshed?.agent ?? handle.current();
+  } catch {
+    snapshot = handle.current();
+  }
+
+  if (!snapshot) {
+    try {
+      const { entries } = await paseo.agents.list();
+      snapshot = entries.find((e) => e.agent.id === agentId)?.agent ?? null;
+    } catch {
+      snapshot = null;
+    }
+  }
+
+  const percent = getAgentContextPercent(snapshot);
+  if (percent === null || percent <= thresholdPercent) {
+    return { compacted: false, percent, skippedReason: "below_threshold" };
+  }
+
+  if (snapshot?.status === "running" || snapshot?.status === "initializing") {
+    return { compacted: false, percent, skippedReason: "agent_busy" };
+  }
+
+  try {
+    await handle.run("/compact", { timeoutMs: 90_000 });
+    return { compacted: true, percent };
+  } catch (error) {
+    return {
+      compacted: false,
+      percent,
+      skippedReason: "compact_failed",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
 function getParentAgentId(labels?: Readonly<Record<string, string>> | null): string | null {
@@ -406,6 +478,19 @@ async function loadWorkspaceBriefWithAgent(
   const topMain = mainCandidates[0]?.agent ?? null;
   const projectMainAgentIds = new Set<string>(mainCandidates.map((e) => e.agent.id));
   const trackedSubagents = getTrackedSubagentRunsForWorkspace(workspaceId, cwd);
+  const allAgentsById = new Map(allAgents.map((e) => [e.agent.id, e.agent]));
+  const primaryAgentContextPercent = getAgentContextPercent(topMain);
+
+  const questionAgentContextPercents: Record<string, number | null> = {};
+  if (payload.branch) {
+    for (const q of payload.branch.questions) {
+      if (q.status === "open" || (q.status === "answered" && q.deliveryStatus === "failed")) {
+        const asking = q.askedByAgentId ? allAgentsById.get(q.askedByAgentId) : undefined;
+        const target = asking && !asking.archivedAt ? asking : topMain;
+        questionAgentContextPercents[q.id] = getAgentContextPercent(target);
+      }
+    }
+  }
 
   const subagents = collectProjectSubagents({
     allAgents,
@@ -422,6 +507,8 @@ async function loadWorkspaceBriefWithAgent(
     ...payload,
     primaryAgentId: topMain?.id ?? null,
     primaryAgentTitle: topMain ? (topMain.title?.trim() || topMain.provider) : null,
+    primaryAgentContextPercent,
+    questionAgentContextPercents,
     subagents,
   };
 }
@@ -774,9 +861,19 @@ export async function handleGetInbox(
           .map((id) => decById.get(id))
           .filter((d): d is NonNullable<typeof d> => Boolean(d));
         const askingAgent = q.askedByAgentId ? wsAgentsById.get(q.askedByAgentId) : undefined;
-        const resolvedAgentId = askingAgent?.id ?? primaryAgent?.id ?? null;
+        const fallbackWorkspaceAgent = primaryAgent
+          ? wsAgentsById.get(primaryAgent.id)
+          : wsAgents.find(
+              (e) =>
+                !e.agent.background &&
+                !(e.agent.title?.startsWith("[Advisor]") ?? false) &&
+                e.agent.labels?.["brief/readonly"] !== "true",
+            )?.agent;
+        const resolvedAgentObj = askingAgent ?? fallbackWorkspaceAgent;
+        const resolvedAgentId = resolvedAgentObj?.id ?? primaryAgent?.id ?? null;
         const resolvedAgentTitle =
-          askingAgent?.title?.trim() ?? q.askedByAgentTitle ?? primaryAgent?.title ?? null;
+          resolvedAgentObj?.title?.trim() ?? q.askedByAgentTitle ?? primaryAgent?.title ?? null;
+        const resolvedAgentContextPercent = getAgentContextPercent(resolvedAgentObj);
 
         if (q.status === "open") {
           if (q.kind === "approval" || q.kind === "action") {
@@ -795,6 +892,7 @@ export async function handleGetInbox(
             branchName,
             agentId: resolvedAgentId,
             agentTitle: resolvedAgentTitle,
+            agentContextPercent: resolvedAgentContextPercent,
             question: q,
             affectedDecisions,
           });
@@ -806,6 +904,7 @@ export async function handleGetInbox(
             branchName,
             agentId: resolvedAgentId,
             agentTitle: resolvedAgentTitle,
+            agentContextPercent: resolvedAgentContextPercent,
             question: q,
             affectedDecisions,
           });
@@ -1523,6 +1622,7 @@ export async function handleAnswerQuestion(
   let deliveredToAgentId: string | null = null;
   let deliveryNote = "Decision saved to Shared Brief.";
   let deliveryOk = true;
+  let compacted = false;
 
   if (input.sendToAgent) {
     const preferredId = input.targetAgentId ?? prepared.question.askedByAgentId;
@@ -1534,6 +1634,22 @@ export async function handleAnswerQuestion(
       deliveryOk = false;
       deliveryNote = `Decision saved, reply not delivered: ${target.reason}`;
     } else {
+      let compactNoteSuffix = "";
+      let compactContextHint: string | null = null;
+      if (input.compactBeforeSend) {
+        const threshold = input.compactThresholdPercent ?? 25;
+        const compactRes = await maybeCompactAgentBeforeSend(paseo, target.id, threshold);
+        if (compactRes.compacted) {
+          compacted = true;
+          compactNoteSuffix = ` (compacted from ${compactRes.percent}% context first)`;
+          compactContextHint = `Context was just compacted (was ${compactRes.percent}%). Call brief_get if you need the full Shared Brief before acting.`;
+        } else if (compactRes.skippedReason === "agent_busy") {
+          compactNoteSuffix = " (skipped compact: agent busy)";
+        } else if (compactRes.skippedReason === "compact_failed") {
+          compactNoteSuffix = " (compact skipped on error, reply still sent)";
+        }
+      }
+
       const isOperationalCard =
         prepared.question.kind === "approval" || prepared.question.kind === "action";
       const commandsBlock =
@@ -1543,6 +1659,7 @@ export async function handleAnswerQuestion(
               .join("\n")}`
           : null;
       const promptLines = [
+        compactContextHint,
         `Shared Brief ${isOperationalCard ? prepared.question.kind : "decision"} on ${prepared.question.id} ("${prepared.question.title}"):`,
         `Choice: ${prepared.answerSummary}`,
         commandsBlock,
@@ -1560,9 +1677,11 @@ export async function handleAnswerQuestion(
         await paseo.agents.ref(target.id).send(promptLines.join("\n"));
         deliveryStatus = "delivered";
         deliveredToAgentId = target.id;
-        deliveryNote = target.usedFallback
-          ? "Decision locked and sent to the workspace main agent."
-          : "Decision locked and sent to the asking agent.";
+        deliveryNote = `${
+          target.usedFallback
+            ? "Decision locked and sent to the workspace main agent"
+            : "Decision locked and sent to the asking agent"
+        }${compactNoteSuffix}.`;
         deliveryOk = true;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1603,6 +1722,7 @@ export async function handleAnswerQuestion(
     deliveryOk,
     deliveredToAgentId,
     deliveryNote,
+    compacted,
   };
 }
 
@@ -2132,6 +2252,8 @@ export async function handleSubmitBatch(
   let deliveryOk = true;
   const errors: string[] = [];
 
+  let compactedCount = 0;
+
   if (input.sendToAgent) {
     const defaultAgentId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId);
 
@@ -2194,7 +2316,18 @@ export async function handleSubmitBatch(
     }
 
     for (const [agentId, bucket] of buckets.entries()) {
+      let compactHintLine: string | null = null;
+      if (input.compactBeforeSend) {
+        const threshold = input.compactThresholdPercent ?? 25;
+        const compactRes = await maybeCompactAgentBeforeSend(paseo, agentId, threshold);
+        if (compactRes.compacted) {
+          compactedCount += 1;
+          compactHintLine = `Context was just compacted (was ${compactRes.percent}%). Call brief_get if you need the full Shared Brief before acting.`;
+        }
+      }
+
       const lines: string[] = [
+        ...(compactHintLine ? [compactHintLine, ""] : []),
         `Shared Brief batch feedback (${
           bucket.questions.length +
           bucket.decisions.length +
@@ -2285,10 +2418,14 @@ export async function handleSubmitBatch(
   }
 
   const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const compactSuffix =
+    compactedCount > 0
+      ? ` (compacted ${compactedCount} agent${compactedCount === 1 ? "" : "s"} first)`
+      : "";
   const note = !input.sendToAgent
     ? `Saved ${totalItems} item(s) to Shared Brief.`
     : deliveryOk
-      ? `Sent ${totalItems} item(s) in one message to the agent.`
+      ? `Sent ${totalItems} item(s) in one message to the agent${compactSuffix}.`
       : `Saved ${totalItems} item(s), with delivery issues: ${errors.join(" | ")}`;
 
   return {
@@ -2297,6 +2434,7 @@ export async function handleSubmitBatch(
     sentCount: totalItems,
     notifiedAgentIds,
     note,
+    compactedCount,
   };
 }
 

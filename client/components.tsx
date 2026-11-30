@@ -1545,6 +1545,9 @@ export function QuestionCard({
   onOpenBrief,
   onOpenAgent,
   agentLabel,
+  agentContextPercent,
+  compactBeforeSend,
+  onToggleCompactBeforeSend,
   onSelectNode,
   onQueueAnswer,
   onRemoveQueuedAnswer,
@@ -1563,6 +1566,9 @@ export function QuestionCard({
   onOpenBrief?: () => void;
   onOpenAgent?: () => void;
   agentLabel?: string;
+  agentContextPercent?: number | null;
+  compactBeforeSend?: boolean;
+  onToggleCompactBeforeSend?: (next: boolean) => void;
   onSelectNode?: (nodeId: string) => void;
   onQueueAnswer?: (item: QueuedQuestionAnswer) => void;
   onRemoveQueuedAnswer?: (questionId: string) => void;
@@ -1572,6 +1578,8 @@ export function QuestionCard({
     note?: string;
     sendToAgent: boolean;
     retryDelivery?: boolean;
+    compactBeforeSend?: boolean;
+    compactThresholdPercent?: number;
   }) => void;
   onCloseQuestion?: (questionId: string, reason: string) => void;
 }) {
@@ -1584,6 +1592,25 @@ export function QuestionCard({
   const [note, setNote] = useState(queuedAnswer?.note ?? "");
   const [peekDecisionId, setPeekDecisionId] = useState<string | null>(null);
   const [copiedCommandIdx, setCopiedCommandIdx] = useState<number | null>(null);
+  const [localCompact, setLocalCompact] = useState(false);
+
+  const compactEnabled = compactBeforeSend ?? localCompact;
+  const toggleCompact = () => {
+    const next = !compactEnabled;
+    if (onToggleCompactBeforeSend) {
+      onToggleCompactBeforeSend(next);
+    } else {
+      setLocalCompact(next);
+    }
+  };
+  const willTriggerCompact =
+    compactEnabled && (agentContextPercent === undefined || agentContextPercent === null || agentContextPercent > 25);
+  const compactToggleLabel =
+    agentContextPercent !== undefined && agentContextPercent !== null
+      ? agentContextPercent > 25
+        ? `Compact first (${agentContextPercent}% > 25%)`
+        : `Compact if >25% (${agentContextPercent}%)`
+      : "Compact if >25%";
 
   const handleCopyCommand = async (idx: number, cmd: string) => {
     try {
@@ -2019,6 +2046,8 @@ export function QuestionCard({
                       optionId: selectedOptionId,
                       note: note.trim() || undefined,
                       sendToAgent: true,
+                      compactBeforeSend: compactEnabled,
+                      compactThresholdPercent: 25,
                     })
                   }
                   style={{
@@ -2046,7 +2075,61 @@ export function QuestionCard({
                       fontWeight: onQueueAnswer ? "600" : "700",
                     }}
                   >
-                    {submitting ? "Sending..." : onQueueAnswer ? "Send now" : "Lock and reply"}
+                    {submitting
+                      ? willTriggerCompact
+                        ? "Compacting & sending..."
+                        : "Sending..."
+                      : onQueueAnswer
+                        ? "Send now"
+                        : "Lock and reply"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={submitting}
+                  accessibilityRole="button"
+                  onPress={toggleCompact}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    backgroundColor: compactEnabled ? theme.colors.surface1 : theme.colors.surface2,
+                    borderColor: compactEnabled
+                      ? agentContextPercent !== undefined &&
+                        agentContextPercent !== null &&
+                        agentContextPercent > 25
+                        ? theme.colors.statusWarning
+                        : theme.colors.accent
+                      : theme.colors.border,
+                    borderWidth: 1,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    opacity: submitting ? 0.5 : 1,
+                  }}
+                >
+                  <Icon
+                    name={compactEnabled ? "CheckSquare" : "Square"}
+                    size={12}
+                    color={
+                      compactEnabled
+                        ? agentContextPercent !== undefined &&
+                          agentContextPercent !== null &&
+                          agentContextPercent > 25
+                          ? theme.colors.statusWarning
+                          : theme.colors.accent
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                  <Text
+                    style={{
+                      color: compactEnabled
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: compactEnabled ? "700" : "600",
+                    }}
+                  >
+                    {compactToggleLabel}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -2159,6 +2242,8 @@ export function QuestionCard({
                       questionId: question.id,
                       sendToAgent: true,
                       retryDelivery: true,
+                      compactBeforeSend: compactEnabled,
+                      compactThresholdPercent: 25,
                     })
                   }
                   style={{
@@ -2170,7 +2255,43 @@ export function QuestionCard({
                   }}
                 >
                   <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
-                    {submitting ? "Retrying..." : "Retry reply"}
+                    {submitting
+                      ? willTriggerCompact
+                        ? "Compacting & retrying..."
+                        : "Retrying..."
+                      : "Retry reply"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={submitting}
+                  accessibilityRole="button"
+                  onPress={toggleCompact}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    backgroundColor: compactEnabled ? theme.colors.surface1 : theme.colors.surface2,
+                    borderColor: compactEnabled ? theme.colors.accent : theme.colors.border,
+                    borderWidth: 1,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    opacity: submitting ? 0.55 : 1,
+                  }}
+                >
+                  <Icon
+                    name={compactEnabled ? "CheckSquare" : "Square"}
+                    size={12}
+                    color={compactEnabled ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      color: compactEnabled ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: compactEnabled ? "700" : "600",
+                    }}
+                  >
+                    {compactToggleLabel}
                   </Text>
                 </Pressable>
                 <Pressable

@@ -81,6 +81,7 @@ export function BriefPanel({
   const [syncPendingSince, setSyncPendingSince] = useState<string | null>(null);
   const [grillDrawerOpen, setGrillDrawerOpen] = useState(false);
   const [grillGoalDraft, setGrillGoalDraft] = useState("");
+  const [compactBeforeSend, setCompactBeforeSend] = useState(false);
 
   // Capture the prior seen timestamp for this visit so newly changed decisions stand out.
   const priorSeenRef = useRef<string | null>(null);
@@ -148,6 +149,8 @@ export function BriefPanel({
       note?: string;
       sendToAgent: boolean;
       retryDelivery?: boolean;
+      compactBeforeSend?: boolean;
+      compactThresholdPercent?: number;
     }) => answerQuestion({ workspaceId, ...payload }),
     onSuccess(result) {
       queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
@@ -278,6 +281,8 @@ export function BriefPanel({
       nodeNotes: Array<{ nodeId: string; message: string }>;
       generalNote?: string;
       sendToAgent: boolean;
+      compactBeforeSend?: boolean;
+      compactThresholdPercent?: number;
       clearBatchOnSuccess?: boolean;
     }) =>
       submitBatch({
@@ -287,6 +292,8 @@ export function BriefPanel({
         nodeNotes: payload.nodeNotes,
         generalNote: payload.generalNote,
         sendToAgent: payload.sendToAgent,
+        compactBeforeSend: payload.compactBeforeSend ?? false,
+        compactThresholdPercent: payload.compactThresholdPercent ?? 25,
       }),
     onSuccess(result, variables) {
       queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
@@ -515,6 +522,13 @@ export function BriefPanel({
               closeQuestionMutation.isPending
             }
             queuedAnswer={queuedQuestions[question.id]}
+            agentContextPercent={
+              data?.questionAgentContextPercents?.[question.id] ??
+              data?.primaryAgentContextPercent ??
+              null
+            }
+            compactBeforeSend={compactBeforeSend}
+            onToggleCompactBeforeSend={setCompactBeforeSend}
             onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
             onQueueAnswer={(item) => {
               setQueuedQuestions((prev) => ({ ...prev, [item.questionId]: item }));
@@ -1537,10 +1551,15 @@ export function BriefPanel({
             })),
             generalNote: batchGeneralNote.trim() || undefined,
             sendToAgent,
+            compactBeforeSend,
+            compactThresholdPercent: 25,
             clearBatchOnSuccess: true,
           })
         }
         actionLabel={isGrillOpen ? `Send round ${grillSession?.round ?? 1}` : "Send all"}
+        agentContextPercent={data?.primaryAgentContextPercent ?? null}
+        compactBeforeSend={compactBeforeSend}
+        onToggleCompactBeforeSend={setCompactBeforeSend}
         sending={batchMutation.isPending}
         theme={theme}
         compact={layout.compact}

@@ -39,6 +39,9 @@ export function BatchSendBar({
   onClearAll,
   onSendBatch,
   actionLabel,
+  agentContextPercent,
+  compactBeforeSend,
+  onToggleCompactBeforeSend,
   sending,
   theme,
   compact,
@@ -54,6 +57,9 @@ export function BatchSendBar({
   onClearAll: () => void;
   onSendBatch: (sendToAgent: boolean) => void;
   actionLabel?: string;
+  agentContextPercent?: number | null;
+  compactBeforeSend: boolean;
+  onToggleCompactBeforeSend: (next: boolean) => void;
   sending: boolean;
   theme: Theme;
   compact: boolean;
@@ -62,6 +68,16 @@ export function BatchSendBar({
 
   const count = questionAnswers.length + decisionNotes.length + nodeNotes.length;
   if (count === 0) return null;
+
+  const willTriggerCompact =
+    compactBeforeSend &&
+    (agentContextPercent === undefined || agentContextPercent === null || agentContextPercent > 25);
+  const compactToggleLabel =
+    agentContextPercent !== undefined && agentContextPercent !== null
+      ? agentContextPercent > 25
+        ? `Compact first (${agentContextPercent}% > 25%)`
+        : `Compact if >25% (${agentContextPercent}%)`
+      : "Compact if >25%";
 
   const summaryParts = [
     questionAnswers.length > 0 ? `${questionAnswers.length} Q` : null,
@@ -249,7 +265,53 @@ export function BatchSendBar({
           />
         </Pressable>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <Pressable
+            disabled={sending}
+            accessibilityRole="button"
+            onPress={() => onToggleCompactBeforeSend(!compactBeforeSend)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 9,
+              paddingVertical: 6,
+              borderRadius: 7,
+              backgroundColor: compactBeforeSend ? theme.colors.surface0 : theme.colors.surface2,
+              borderColor: compactBeforeSend
+                ? agentContextPercent !== undefined &&
+                  agentContextPercent !== null &&
+                  agentContextPercent > 25
+                  ? theme.colors.statusWarning
+                  : theme.colors.accent
+                : theme.colors.border,
+              borderWidth: 1,
+              opacity: sending ? 0.55 : 1,
+            }}
+          >
+            <Icon
+              name={compactBeforeSend ? "CheckSquare" : "Square"}
+              size={11}
+              color={
+                compactBeforeSend
+                  ? agentContextPercent !== undefined &&
+                    agentContextPercent !== null &&
+                    agentContextPercent > 25
+                    ? theme.colors.statusWarning
+                    : theme.colors.accent
+                  : theme.colors.foregroundMuted
+              }
+            />
+            <Text
+              style={{
+                color: compactBeforeSend ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: 11,
+                fontWeight: compactBeforeSend ? "700" : "600",
+              }}
+            >
+              {compactToggleLabel}
+            </Text>
+          </Pressable>
           <Pressable
             disabled={sending}
             accessibilityRole="button"
@@ -282,7 +344,11 @@ export function BatchSendBar({
           >
             <Icon name="Send" size={12} color={theme.colors.accentForeground} />
             <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>
-              {sending ? "Sending..." : `${actionLabel ?? "Send all"} (${count})`}
+              {sending
+                ? willTriggerCompact
+                  ? "Compacting & sending..."
+                  : "Sending..."
+                : `${actionLabel ?? "Send all"} (${count})`}
             </Text>
           </Pressable>
         </View>

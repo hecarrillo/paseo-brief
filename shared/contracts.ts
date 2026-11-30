@@ -43,6 +43,10 @@ export const workspaceBriefPayloadSchema = z.object({
   parseError: z.string().nullable(),
   primaryAgentId: z.string().nullable().optional(),
   primaryAgentTitle: z.string().nullable().optional(),
+  primaryAgentContextPercent: z.number().int().min(0).max(100).nullable().optional(),
+  questionAgentContextPercents: z
+    .record(z.string(), z.number().int().min(0).max(100).nullable())
+    .optional(),
   subagents: z.array(projectSubagentRefSchema).default([]),
   branch: branchBriefSchema.nullable(),
   repo: repoBaselineSchema.nullable(),
@@ -72,6 +76,7 @@ export const inboxQuestionItemSchema = z.object({
   branchName: z.string(),
   agentId: z.string().nullable(),
   agentTitle: z.string().nullable(),
+  agentContextPercent: z.number().int().min(0).max(100).nullable().optional(),
   question: openQuestionSchema,
   affectedDecisions: z.array(decisionSchema),
 });
@@ -203,12 +208,15 @@ export const answerQuestionRpc = defineRpc({
     sendToAgent: z.boolean().default(true),
     targetAgentId: z.string().optional(),
     retryDelivery: z.boolean().default(false),
+    compactBeforeSend: z.boolean().default(false),
+    compactThresholdPercent: z.number().int().min(1).max(99).default(25),
   }),
   output: z.object({
     brief: workspaceBriefPayloadSchema,
     deliveryOk: z.boolean(),
     deliveredToAgentId: z.string().nullable(),
     deliveryNote: z.string(),
+    compacted: z.boolean().optional(),
   }),
 });
 
@@ -308,6 +316,8 @@ export const submitBatchRpc = defineRpc({
     nodeNotes: z.array(batchNodeNoteInputSchema).default([]),
     generalNote: z.string().optional(),
     sendToAgent: z.boolean().default(true),
+    compactBeforeSend: z.boolean().default(false),
+    compactThresholdPercent: z.number().int().min(1).max(99).default(25),
   }),
   output: z.object({
     brief: workspaceBriefPayloadSchema,
@@ -315,6 +325,7 @@ export const submitBatchRpc = defineRpc({
     sentCount: z.number().int().nonnegative(),
     notifiedAgentIds: z.array(z.string()),
     note: z.string(),
+    compactedCount: z.number().int().nonnegative().optional(),
   }),
 });
 
