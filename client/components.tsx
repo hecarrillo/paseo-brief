@@ -1,8 +1,8 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import type { ProjectSubagentRef } from "../shared/contracts";
+import { useEffect, useMemo, useState } from "react";
+import { Image, Pressable, Text, View } from "react-native";
+import type { AttachedImageInput, ProjectSubagentRef } from "../shared/contracts";
 import { buildMermaidMarkdown, normalizeMermaidFence } from "../shared/diagram";
 import {
   computeNodeProgress,
@@ -23,6 +23,11 @@ import type {
   QueuedQuestionAnswer,
 } from "./batch-bar";
 import { ProofGallery, type ProofLightboxImage } from "./proof-gallery";
+import {
+  pickImagesFromDisk,
+  subscribeImagePaste,
+  type AttachedImageDraft,
+} from "./web";
 
 type Theme = PluginHostProps["theme"];
 
@@ -1947,6 +1952,7 @@ export function QuestionCard({
     questionId: string;
     optionId?: string;
     note?: string;
+    images?: AttachedImageInput[];
     sendToAgent: boolean;
     retryDelivery?: boolean;
     compactBeforeSend?: boolean;
@@ -1961,10 +1967,26 @@ export function QuestionCard({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [selectedOptionId, setSelectedOptionId] = useState<string | undefined>(defaultOptionId);
   const [note, setNote] = useState(queuedAnswer?.note ?? "");
+  const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>(
+    queuedAnswer?.images ?? [],
+  );
+  const [noteFocused, setNoteFocused] = useState(false);
   const [peekDecisionId, setPeekDecisionId] = useState<string | null>(null);
   const [copiedCommandIdx, setCopiedCommandIdx] = useState<number | null>(null);
   const [localCompact, setLocalCompact] = useState(false);
   const [diagramOpen, setDiagramOpen] = useState(true);
+
+  useEffect(() => {
+    return subscribeImagePaste(expanded && noteFocused, (pasted) => {
+      setAttachedImages((prev) => [...prev, ...pasted].slice(0, 6));
+    });
+  }, [expanded, noteFocused]);
+
+  const toImagePayload = (): AttachedImageInput[] | undefined =>
+    attachedImages.length > 0
+      ? attachedImages.map(({ data, mimeType, name }) => ({ data, mimeType, name }))
+      : undefined;
+  const hasAnswerContent = Boolean(selectedOptionId || note.trim() || attachedImages.length > 0);
 
   const questionDiagramMarkdown = useMemo(
     () => (question.diagram ? normalizeMermaidFence(question.diagram) : null),
@@ -2395,26 +2417,117 @@ export function QuestionCard({
 
           {isOpen ? (
             <View style={{ gap: 8 }}>
-              <TextInput
-                value={note}
-                onChangeText={setNote}
-                placeholder="Add note (optional)"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  backgroundColor: theme.colors.surface2,
-                  borderColor: theme.colors.border,
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  color: theme.colors.foreground,
-                  fontSize: 12,
-                }}
-              />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <TextInput
+                  value={note}
+                  onChangeText={setNote}
+                  onFocus={() => setNoteFocused(true)}
+                  onBlur={() => setNoteFocused(false)}
+                  placeholder="Add note or paste image (Cmd+V)..."
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    flex: 1,
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    color: theme.colors.foreground,
+                    fontSize: 12,
+                  }}
+                />
+                <Pressable
+                  disabled={submitting || attachedImages.length >= 6}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void pickImagesFromDisk(6 - attachedImages.length).then((picked) => {
+                      if (picked.length > 0) {
+                        setAttachedImages((prev) => [...prev, ...picked].slice(0, 6));
+                      }
+                    });
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    backgroundColor: theme.colors.surface2,
+                    borderColor:
+                      attachedImages.length > 0 ? theme.colors.accent : theme.colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    opacity: submitting || attachedImages.length >= 6 ? 0.5 : 1,
+                  }}
+                >
+                  <Icon
+                    name="Image"
+                    size={13}
+                    color={attachedImages.length > 0 ? theme.colors.accent : theme.colors.foreground}
+                  />
+                  <Text
+                    style={{
+                      color:
+                        attachedImages.length > 0 ? theme.colors.accent : theme.colors.foreground,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {attachedImages.length > 0 ? `Images (${attachedImages.length})` : "Image"}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {attachedImages.length > 0 && (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {attachedImages.map((img) => (
+                    <View
+                      key={img.id}
+                      style={{
+                        position: "relative",
+                        width: 64,
+                        height: 64,
+                        borderRadius: 8,
+                        overflow: "hidden",
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                    >
+                      <Image
+                        source={{ uri: img.dataUrl }}
+                        style={{ width: 64, height: 64 }}
+                        resizeMode="cover"
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() =>
+                          setAttachedImages((prev) => prev.filter((item) => item.id !== img.id))
+                        }
+                        style={{
+                          position: "absolute",
+                          top: 3,
+                          right: 3,
+                          width: 18,
+                          height: 18,
+                          borderRadius: 9,
+                          backgroundColor: theme.colors.surface1,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Icon name="X" size={11} color={theme.colors.foreground} />
+                      </Pressable>
+                    </View>
+                  ))}
+                </View>
+              )}
+
               <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
                 {onQueueAnswer && (
                   <Pressable
-                    disabled={submitting || (!selectedOptionId && !note.trim())}
+                    disabled={submitting || !hasAnswerContent}
                     accessibilityRole="button"
                     onPress={() => {
                       const opt = question.options.find((o) => o.id === selectedOptionId);
@@ -2424,6 +2537,7 @@ export function QuestionCard({
                         optionId: selectedOptionId,
                         optionLabel: opt ? `${opt.id}. ${opt.label}` : undefined,
                         note: note.trim() || undefined,
+                        images: attachedImages.length > 0 ? attachedImages : undefined,
                       });
                       setExpanded(false);
                     }}
@@ -2435,7 +2549,7 @@ export function QuestionCard({
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 6,
-                      opacity: submitting || (!selectedOptionId && !note.trim()) ? 0.5 : 1,
+                      opacity: submitting || !hasAnswerContent ? 0.5 : 1,
                     }}
                   >
                     <Icon name="Plus" size={13} color={theme.colors.accentForeground} />
@@ -2470,18 +2584,20 @@ export function QuestionCard({
                   </Pressable>
                 )}
                 <Pressable
-                  disabled={submitting || (!selectedOptionId && !note.trim())}
+                  disabled={submitting || !hasAnswerContent}
                   accessibilityRole="button"
-                  onPress={() =>
+                  onPress={() => {
                     onSubmitAnswer({
                       questionId: question.id,
                       optionId: selectedOptionId,
                       note: note.trim() || undefined,
+                      images: toImagePayload(),
                       sendToAgent: true,
                       compactBeforeSend: compactEnabled,
                       compactThresholdPercent: 25,
-                    })
-                  }
+                    });
+                    setAttachedImages([]);
+                  }}
                   style={{
                     backgroundColor: onQueueAnswer ? theme.colors.surface2 : theme.colors.accent,
                     borderColor: theme.colors.border,
@@ -2492,7 +2608,7 @@ export function QuestionCard({
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 6,
-                    opacity: submitting || (!selectedOptionId && !note.trim()) ? 0.5 : 1,
+                    opacity: submitting || !hasAnswerContent ? 0.5 : 1,
                   }}
                 >
                   <Icon
@@ -2565,16 +2681,18 @@ export function QuestionCard({
                   </Text>
                 </Pressable>
                 <Pressable
-                  disabled={submitting || (!selectedOptionId && !note.trim())}
+                  disabled={submitting || !hasAnswerContent}
                   accessibilityRole="button"
-                  onPress={() =>
+                  onPress={() => {
                     onSubmitAnswer({
                       questionId: question.id,
                       optionId: selectedOptionId,
                       note: note.trim() || undefined,
+                      images: toImagePayload(),
                       sendToAgent: false,
-                    })
-                  }
+                    });
+                    setAttachedImages([]);
+                  }}
                   style={{
                     backgroundColor: theme.colors.surface2,
                     borderColor: theme.colors.border,
@@ -2582,7 +2700,7 @@ export function QuestionCard({
                     paddingHorizontal: 11,
                     paddingVertical: 8,
                     borderRadius: 8,
-                    opacity: submitting || (!selectedOptionId && !note.trim()) ? 0.5 : 1,
+                    opacity: submitting || !hasAnswerContent ? 0.5 : 1,
                   }}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>

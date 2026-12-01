@@ -1,8 +1,13 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useState } from "react";
+import { Image, Pressable, Text, View } from "react-native";
 import type { DecisionStatus } from "../shared/schema";
+import {
+  pickImagesFromDisk,
+  subscribeImagePaste,
+  type AttachedImageDraft,
+} from "./web";
 
 type Theme = PluginHostProps["theme"];
 
@@ -12,6 +17,7 @@ export interface QueuedQuestionAnswer {
   optionId?: string;
   optionLabel?: string;
   note?: string;
+  images?: AttachedImageDraft[];
 }
 
 export interface QueuedDecisionNote {
@@ -33,6 +39,8 @@ export function BatchSendBar({
   nodeNotes,
   generalNote,
   onChangeGeneralNote,
+  batchImages,
+  onChangeBatchImages,
   onRemoveQuestion,
   onRemoveDecision,
   onRemoveNode,
@@ -51,6 +59,8 @@ export function BatchSendBar({
   nodeNotes: QueuedNodeNote[];
   generalNote: string;
   onChangeGeneralNote: (text: string) => void;
+  batchImages?: AttachedImageDraft[];
+  onChangeBatchImages?: (next: AttachedImageDraft[]) => void;
   onRemoveQuestion: (questionId: string) => void;
   onRemoveDecision: (decisionId: string) => void;
   onRemoveNode: (nodeId: string) => void;
@@ -65,6 +75,15 @@ export function BatchSendBar({
   compact: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [noteFocused, setNoteFocused] = useState(false);
+
+  const images = batchImages ?? [];
+  useEffect(() => {
+    if (!onChangeBatchImages) return;
+    return subscribeImagePaste(expanded && noteFocused, (pasted) => {
+      onChangeBatchImages([...images, ...pasted].slice(0, 6));
+    });
+  }, [expanded, images, noteFocused, onChangeBatchImages]);
 
   const count = questionAnswers.length + decisionNotes.length + nodeNotes.length;
   if (count === 0) return null;
@@ -122,7 +141,15 @@ export function BatchSendBar({
                   numberOfLines={1}
                   style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
                 >
-                  {[item.optionLabel, item.note].filter(Boolean).join(" — ")}
+                  {[
+                    item.optionLabel,
+                    item.note,
+                    item.images && item.images.length > 0
+                      ? `${item.images.length} image${item.images.length === 1 ? "" : "s"}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" — ")}
                 </Text>
               </View>
               <Pressable
@@ -210,22 +237,102 @@ export function BatchSendBar({
             </View>
           ))}
 
-          <TextInput
-            value={generalNote}
-            onChangeText={onChangeGeneralNote}
-            placeholder="Overall note for the agent (optional)..."
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={{
-              backgroundColor: theme.colors.surface2,
-              borderColor: theme.colors.border,
-              borderWidth: 1,
-              borderRadius: 8,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              color: theme.colors.foreground,
-              fontSize: 12,
-            }}
-          />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <TextInput
+              value={generalNote}
+              onChangeText={onChangeGeneralNote}
+              onFocus={() => setNoteFocused(true)}
+              onBlur={() => setNoteFocused(false)}
+              placeholder="Overall note or paste image (Cmd+V)..."
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={{
+                flex: 1,
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+                borderWidth: 1,
+                borderRadius: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                color: theme.colors.foreground,
+                fontSize: 12,
+              }}
+            />
+            {onChangeBatchImages && (
+              <Pressable
+                disabled={sending || images.length >= 6}
+                accessibilityRole="button"
+                onPress={() => {
+                  void pickImagesFromDisk(6 - images.length).then((picked) => {
+                    if (picked.length > 0) {
+                      onChangeBatchImages([...images, ...picked].slice(0, 6));
+                    }
+                  });
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                  borderWidth: 1,
+                  borderRadius: 8,
+                  paddingHorizontal: 9,
+                  paddingVertical: 6,
+                  opacity: sending || images.length >= 6 ? 0.5 : 1,
+                }}
+              >
+                <Icon name="Image" size={12} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                  Image
+                </Text>
+              </Pressable>
+            )}
+          </View>
+
+          {images.length > 0 && onChangeBatchImages && (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {images.map((img) => (
+                <View
+                  key={img.id}
+                  style={{
+                    position: "relative",
+                    width: 56,
+                    height: 56,
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                >
+                  <Image
+                    source={{ uri: img.dataUrl }}
+                    style={{ width: 56, height: 56 }}
+                    resizeMode="cover"
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() =>
+                      onChangeBatchImages(images.filter((item) => item.id !== img.id))
+                    }
+                    style={{
+                      position: "absolute",
+                      top: 2,
+                      right: 2,
+                      width: 16,
+                      height: 16,
+                      borderRadius: 8,
+                      backgroundColor: theme.colors.surface1,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Icon name="X" size={10} color={theme.colors.foreground} />
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
         </View>
       )}
 

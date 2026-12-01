@@ -199,6 +199,13 @@ export const markSeenRpc = defineRpc({
   }),
 });
 
+export const attachedImageInputSchema = z.object({
+  data: z.string().min(1),
+  mimeType: z.string().min(1),
+  name: z.string().optional(),
+});
+export type AttachedImageInput = z.infer<typeof attachedImageInputSchema>;
+
 export const answerQuestionRpc = defineRpc({
   name: "brief.answer-question",
   input: z.object({
@@ -206,6 +213,7 @@ export const answerQuestionRpc = defineRpc({
     questionId: z.string().min(1),
     optionId: z.string().optional(),
     note: z.string().optional(),
+    images: z.array(attachedImageInputSchema).max(6).optional(),
     sendToAgent: z.boolean().default(true),
     targetAgentId: z.string().optional(),
     retryDelivery: z.boolean().default(false),
@@ -295,6 +303,7 @@ export const batchQuestionAnswerInputSchema = z.object({
   questionId: z.string().min(1),
   optionId: z.string().optional(),
   note: z.string().optional(),
+  images: z.array(attachedImageInputSchema).max(6).optional(),
 });
 
 export const batchDecisionNoteInputSchema = z.object({
@@ -316,6 +325,7 @@ export const submitBatchRpc = defineRpc({
     decisionNotes: z.array(batchDecisionNoteInputSchema).default([]),
     nodeNotes: z.array(batchNodeNoteInputSchema).default([]),
     generalNote: z.string().optional(),
+    images: z.array(attachedImageInputSchema).max(6).optional(),
     sendToAgent: z.boolean().default(true),
     compactBeforeSend: z.boolean().default(false),
     compactThresholdPercent: z.number().int().min(1).max(99).default(25),

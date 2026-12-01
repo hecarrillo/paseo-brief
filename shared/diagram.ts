@@ -38,16 +38,21 @@ function escapeMermaidNodeLabel(raw: string): string {
 
 /**
  * Strip characters that break Mermaid edge labels inside `-->|label|` or `== label ==>`.
+ * Never emit unquoted parentheses, brackets, braces, or `&` inside pipe edge labels.
  */
 function escapeMermaidEdgeLabel(raw: string): string {
   return raw
     .replaceAll('"', "")
     .replaceAll("'", "")
     .replaceAll("|", "/")
-    .replaceAll("[", "(")
-    .replaceAll("]", ")")
-    .replaceAll("{", "(")
-    .replaceAll("}", ")")
+    .replaceAll("&", " and ")
+    .replace(/\(([^)]*)\)/g, " - $1")
+    .replaceAll("(", "")
+    .replaceAll(")", "")
+    .replaceAll("[", "")
+    .replaceAll("]", "")
+    .replaceAll("{", "")
+    .replaceAll("}", "")
     .replaceAll("<", "")
     .replaceAll(">", "")
     .replaceAll("=", "-")
@@ -57,18 +62,81 @@ function escapeMermaidEdgeLabel(raw: string): string {
     .trim();
 }
 
-export function normalizeMermaidFence(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^```mermaid\b/i.test(trimmed)) {
-    return trimmed;
-  }
-  const stripped = trimmed
-    .replace(/^```[a-zA-Z0-9_-]*\r?\n/, "")
-    .replace(/\r?\n```$/, "")
+/**
+ * Sanitizes agent-authored Mermaid source so common syntax traps (unquoted parentheses/ampersands
+ * inside `|...|` edge labels, invalid `==>|label|` arrows, unquoted node labels with parens,
+ * or double-escaped `\\n`) never break Mermaid parsing and fall back to raw code blocks.
+ */
+export function sanitizeMermaidSource(raw: string): string {
+  let body = raw.trim();
+  // Strip outer markdown fence if provided.
+  body = body
+    .replace(/^```(?:mermaid|[a-zA-Z0-9_-]*)?[ \t]*\r?\n/, "")
+    .replace(/\r?\n```[ \t]*$/, "")
     .trim();
-  if (!stripped) return null;
-  return `\`\`\`mermaid\n${stripped}\n\`\`\``;
+
+  // Unescape accidental literal `\n` when the whole diagram was serialized on one line.
+  if (!body.includes("\n") && body.includes("\\n")) {
+    body = body.replaceAll("\\n", "\n");
+  }
+
+  const lines = body.split(/\r?\n/);
+  const firstNonEmpty = lines.find((l) => l.trim().length > 0)?.trim() ?? "";
+  const isFlowchart = /^(?:flowchart|graph)\b/i.test(firstNonEmpty);
+
+  if (!isFlowchart) {
+    return body;
+  }
+
+  return lines
+    .map((line) => {
+      let out = line;
+
+      // 1. Convert invalid thick-arrow pipe syntax `==>|label|` into valid `== label ==>`.
+      out = out.replace(/==>\|([^|\n]+)\|/g, (_m, label: string) => {
+        const clean = escapeMermaidEdgeLabel(label);
+        return clean ? `== ${clean} ==>` : "==>";
+      });
+
+      // 2. Convert dotted pipe syntax `-.->|label|` into universally valid `-. label .->`.
+      out = out.replace(/-\.->\|([^|\n]+)\|/g, (_m, label: string) => {
+        const clean = escapeMermaidEdgeLabel(label);
+        return clean ? `-. ${clean} .->` : "-.->";
+      });
+
+      // 3. Sanitize remaining pipe edge labels (`-->|...|`, `---|...|`, `<-->|...|`, `~~>|...|`).
+      out = out.replace(
+        /((?:<)?(?:-->|---|-\.-|~~>))\|([^|\n]+)\|/g,
+        (_m, arrow: string, label: string) => {
+          const clean = escapeMermaidEdgeLabel(label);
+          return clean ? `${arrow}|${clean}|` : arrow;
+        },
+      );
+
+      // 3. Auto-quote unquoted square-bracket node labels that contain parens/slashes/ampersands
+      //    e.g. `MCP[v2 POST /mcp (Engine)]` -> `MCP["v2 POST /mcp (Engine)"]`
+      out = out.replace(
+        /\b([A-Za-z_][A-Za-z0-9_-]*)\[([^"\]\n][^\n\]]*)\]/g,
+        (full, id: string, inner: string) => {
+          // Skip subgraph headers like `subgraph g_1 [Title]`
+          if (id === "subgraph") return full;
+          if (/[()&/:;,]/.test(inner)) {
+            const safeInner = inner.replaceAll('"', "'").trim();
+            return `${id}["${safeInner}"]`;
+          }
+          return full;
+        },
+      );
+
+      return out;
+    })
+    .join("\n");
+}
+
+export function normalizeMermaidFence(raw: string): string | null {
+  const sanitized = sanitizeMermaidSource(raw);
+  if (!sanitized) return null;
+  return `\`\`\`mermaid\n${sanitized}\n\`\`\``;
 }
 
 export function buildMermaidSource(

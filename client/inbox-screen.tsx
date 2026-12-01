@@ -15,6 +15,7 @@ import {
   setProjectStageRpc,
   updateDecisionStatusRpc,
   watchBriefSubscription,
+  type AttachedImageInput,
   type InboxPendingDecision,
   type InboxProjectItem,
   type ProjectDeliveryStatus,
@@ -845,6 +846,7 @@ export function BriefInboxScreen({
       questionId: string;
       optionId?: string;
       note?: string;
+      images?: AttachedImageInput[];
       sendToAgent: boolean;
       retryDelivery?: boolean;
       compactBeforeSend?: boolean;

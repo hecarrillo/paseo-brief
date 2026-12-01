@@ -31,6 +31,7 @@ import {
   type OpenQuestion,
   type RepoBaseline,
 } from "../shared/schema";
+import { sanitizeMermaidSource } from "../shared/diagram";
 import {
   STE_LIMITS,
   validateArchitecture,
@@ -1082,7 +1083,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           options: input.options,
           commands: input.commands ?? [],
           cards: input.cards ?? [],
-          diagram: input.diagram?.trim() || undefined,
+          diagram: input.diagram?.trim() ? sanitizeMermaidSource(input.diagram) : undefined,
           status: "open",
           askedByAgentId: agent.id,
           askedByAgentTitle: actor,

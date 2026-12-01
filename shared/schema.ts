@@ -174,6 +174,7 @@ export const questionAnswerSchema = z.object({
   optionId: z.string().optional(),
   optionLabel: z.string().optional(),
   note: z.string().optional(),
+  imagePaths: z.array(z.string()).optional(),
   answeredAt: z.string(),
 });
 export type QuestionAnswer = z.infer<typeof questionAnswerSchema>;

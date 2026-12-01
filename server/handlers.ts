@@ -6,6 +6,7 @@ import type { RpcInput, RpcOutput, SubscriptionInput } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   answerQuestionRpc,
+  AttachedImageInput,
   closeQuestionRpc,
   completeGrillRpc,
   getBriefRpc,
@@ -50,6 +51,39 @@ import {
 } from "./store";
 
 const execFileAsync = promisify(execFile);
+
+function imageExtForMime(mimeType: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes("jpeg") || lower.includes("jpg")) return "jpg";
+  if (lower.includes("webp")) return "webp";
+  if (lower.includes("gif")) return "gif";
+  return "png";
+}
+
+async function persistAnswerImages(
+  briefRoot: string,
+  prefix: string,
+  images?: readonly AttachedImageInput[],
+): Promise<string[]> {
+  if (!images || images.length === 0) return [];
+  const proofsDir = path.join(briefRoot, ".brief", "proofs");
+  await mkdir(proofsDir, { recursive: true });
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 40);
+  const stamp = Date.now();
+  const savedPaths: string[] = [];
+
+  for (let i = 0; i < images.length; i += 1) {
+    const img = images[i];
+    if (!img.mimeType.toLowerCase().startsWith("image/")) continue;
+    const buf = Buffer.from(img.data, "base64");
+    if (buf.length === 0 || buf.length > 12 * 1024 * 1024) continue;
+    const ext = imageExtForMime(img.mimeType);
+    const filename = `answer-${safePrefix}-${stamp}-${i + 1}.${ext}`;
+    await writeFile(path.join(proofsDir, filename), buf);
+    savedPaths.push(`.brief/proofs/${filename}`);
+  }
+  return savedPaths;
+}
 
 type PaseoServerApi = Parameters<Parameters<PluginServerContext["handle"]>[1]>[1]["paseo"];
 
@@ -1495,6 +1529,7 @@ export async function handleAnswerQuestion(
     }
 
     const now = new Date().toISOString();
+    const attachedImages = input.images ?? [];
     let selectedOption = input.optionId
       ? question.options.find((opt) => opt.id === input.optionId)
       : undefined;
@@ -1505,15 +1540,22 @@ export async function handleAnswerQuestion(
         ? question.options.find((opt) => opt.id === question.answer?.optionId)
         : undefined;
       note = question.answer.note;
-    } else if (!selectedOption && !note) {
-      throw new Error("Select an option or enter a note before submitting.");
+    } else if (!selectedOption && !note && attachedImages.length === 0) {
+      throw new Error("Select an option, enter a note, or attach an image before submitting.");
     }
+
+    const savedImagePaths = isRetry
+      ? (question.answer?.imagePaths ?? [])
+      : await persistAnswerImages(paths.briefRoot, question.id, attachedImages);
 
     const answerSummary = [
       selectedOption
         ? `${selectedOption.id}: ${selectedOption.label} (${selectedOption.summary})`
         : null,
       note ? `Note: ${note}` : null,
+      savedImagePaths.length > 0
+        ? `Attached ${savedImagePaths.length} image${savedImagePaths.length === 1 ? "" : "s"} (${savedImagePaths.join(", ")})`
+        : null,
     ]
       .filter(Boolean)
       .join(" | ");
@@ -1523,7 +1565,7 @@ export async function handleAnswerQuestion(
       ? note
         ? `${selectedOption.summary} (${note})`
         : selectedOption.summary
-      : note!;
+      : (note ?? `User attached ${savedImagePaths.length} reference image(s).`);
 
     const nextQuestions = [...existing.questions];
     nextQuestions[qIdx] = {
@@ -1535,6 +1577,7 @@ export async function handleAnswerQuestion(
             optionId: selectedOption?.id,
             optionLabel: selectedOption?.label,
             note,
+            imagePaths: savedImagePaths.length > 0 ? savedImagePaths : undefined,
             answeredAt: now,
           },
       deliveryStatus: input.sendToAgent ? "pending" : "saved_only",
@@ -1680,7 +1723,11 @@ export async function handleAnswerQuestion(
       ].filter(Boolean);
 
       try {
-        await paseo.agents.ref(target.id).send(promptLines.join("\n"));
+        const sendImages = (input.images ?? []).map(({ data, mimeType }) => ({ data, mimeType }));
+        await paseo.agents.ref(target.id).send(
+          promptLines.join("\n"),
+          sendImages.length > 0 ? { images: sendImages } : undefined,
+        );
         deliveryStatus = "delivered";
         deliveredToAgentId = target.id;
         deliveryNote = `${
@@ -2044,15 +2091,21 @@ export async function handleSubmitBatch(
         ? question.options.find((opt) => opt.id === qa.optionId)
         : undefined;
       const note = qa.note?.trim() || undefined;
-      if (!selectedOption && !note) {
-        throw new Error(`Question "${qa.questionId}" needs a selected option or note.`);
+      const qaImages = qa.images ?? [];
+      if (!selectedOption && !note && qaImages.length === 0) {
+        throw new Error(`Question "${qa.questionId}" needs a selected option, note, or image.`);
       }
+
+      const savedPaths = await persistAnswerImages(paths.briefRoot, qa.questionId, qaImages);
 
       const answerSummary = [
         selectedOption
           ? `${selectedOption.id}: ${selectedOption.label} (${selectedOption.summary})`
           : null,
         note ? `Note: ${note}` : null,
+        savedPaths.length > 0
+          ? `Attached ${savedPaths.length} image${savedPaths.length === 1 ? "" : "s"} (${savedPaths.join(", ")})`
+          : null,
       ]
         .filter(Boolean)
         .join(" | ");
@@ -2061,7 +2114,7 @@ export async function handleSubmitBatch(
         ? note
           ? `${selectedOption.summary} (${note})`
           : selectedOption.summary
-        : note!;
+        : (note ?? `User attached ${savedPaths.length} reference image(s).`);
 
       nextQuestions[qIdx] = {
         ...question,
@@ -2070,6 +2123,7 @@ export async function handleSubmitBatch(
           optionId: selectedOption?.id,
           optionLabel: selectedOption?.label,
           note,
+          imagePaths: savedPaths.length > 0 ? savedPaths : undefined,
           answeredAt: now,
         },
         deliveryStatus: input.sendToAgent ? "pending" : "saved_only",
@@ -2383,8 +2437,24 @@ export async function handleSubmitBatch(
           : "Address all items above together, then update the Shared Brief (and attach screenshot proofs in `.brief/proofs/` for visual checks).",
       );
 
+      const batchImages: Array<{ data: string; mimeType: string }> = [];
+      for (const q of bucket.questions) {
+        const qaMatch = questionAnswers.find((x) => x.questionId === q.questionId);
+        for (const img of qaMatch?.images ?? []) {
+          batchImages.push({ data: img.data, mimeType: img.mimeType });
+        }
+      }
+      if (bucket.generalNote !== undefined || bucket.decisions.length > 0 || bucket.nodes.length > 0 || buckets.size === 1) {
+        for (const img of input.images ?? []) {
+          batchImages.push({ data: img.data, mimeType: img.mimeType });
+        }
+      }
+
       try {
-        await paseo.agents.ref(agentId).send(lines.join("\n"));
+        await paseo.agents.ref(agentId).send(
+          lines.join("\n"),
+          batchImages.length > 0 ? { images: batchImages.slice(0, 8) } : undefined,
+        );
         notifiedAgentIds.push(agentId);
         for (const q of bucket.questions) {
           questionOutcomes.set(q.questionId, { status: "delivered", agentId });

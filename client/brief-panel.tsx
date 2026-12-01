@@ -23,6 +23,7 @@ import {
   submitBatchRpc,
   updateDecisionStatusRpc,
   watchBriefSubscription,
+  type AttachedImageInput,
 } from "../shared/contracts";
 import type { ArchitectureNode, Decision, DecisionStatus, ProjectStage } from "../shared/schema";
 import {
@@ -44,6 +45,7 @@ import {
   ResultCardGrid,
 } from "./components";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
+import type { AttachedImageDraft } from "./web";
 
 const tabStateSchema = z.object({
   view: z.enum(["branch", "repo"]).default("branch"),
@@ -76,6 +78,7 @@ export function BriefPanel({
   const [queuedDecisions, setQueuedDecisions] = useState<Record<string, QueuedDecisionNote>>({});
   const [queuedNodes, setQueuedNodes] = useState<Record<string, QueuedNodeNote>>({});
   const [batchGeneralNote, setBatchGeneralNote] = useState("");
+  const [batchImages, setBatchImages] = useState<AttachedImageDraft[]>([]);
   const [showNonGoals, setShowNonGoals] = useState(false);
   const [showResolved, setShowResolved] = useState(false);
   const [showDecisions, setShowDecisions] = useState(false);
@@ -150,6 +153,7 @@ export function BriefPanel({
       questionId: string;
       optionId?: string;
       note?: string;
+      images?: AttachedImageInput[];
       sendToAgent: boolean;
       retryDelivery?: boolean;
       compactBeforeSend?: boolean;
@@ -279,10 +283,16 @@ export function BriefPanel({
 
   const batchMutation = useMutation({
     mutationFn: (payload: {
-      questionAnswers: Array<{ questionId: string; optionId?: string; note?: string }>;
+      questionAnswers: Array<{
+        questionId: string;
+        optionId?: string;
+        note?: string;
+        images?: AttachedImageInput[];
+      }>;
       decisionNotes: Array<{ decisionId: string; status: DecisionStatus; message: string }>;
       nodeNotes: Array<{ nodeId: string; message: string }>;
       generalNote?: string;
+      images?: AttachedImageInput[];
       sendToAgent: boolean;
       compactBeforeSend?: boolean;
       compactThresholdPercent?: number;
@@ -294,6 +304,7 @@ export function BriefPanel({
         decisionNotes: payload.decisionNotes,
         nodeNotes: payload.nodeNotes,
         generalNote: payload.generalNote,
+        images: payload.images,
         sendToAgent: payload.sendToAgent,
         compactBeforeSend: payload.compactBeforeSend ?? false,
         compactThresholdPercent: payload.compactThresholdPercent ?? 25,
@@ -307,6 +318,7 @@ export function BriefPanel({
         setQueuedDecisions({});
         setQueuedNodes({});
         setBatchGeneralNote("");
+        setBatchImages([]);
       }
       toast.show(result.note, { variant: result.deliveryOk ? "success" : "warning" });
     },
@@ -1614,6 +1626,8 @@ export function BriefPanel({
         nodeNotes={queuedNodeList}
         generalNote={batchGeneralNote}
         onChangeGeneralNote={setBatchGeneralNote}
+        batchImages={batchImages}
+        onChangeBatchImages={setBatchImages}
         onRemoveQuestion={(questionId) =>
           setQueuedQuestions((prev) => {
             const next = { ...prev };
@@ -1640,6 +1654,7 @@ export function BriefPanel({
           setQueuedDecisions({});
           setQueuedNodes({});
           setBatchGeneralNote("");
+          setBatchImages([]);
         }}
         onSendBatch={(sendToAgent) =>
           batchMutation.mutate({
@@ -1647,6 +1662,10 @@ export function BriefPanel({
               questionId: q.questionId,
               optionId: q.optionId,
               note: q.note,
+              images:
+                q.images && q.images.length > 0
+                  ? q.images.map(({ data, mimeType, name }) => ({ data, mimeType, name }))
+                  : undefined,
             })),
             decisionNotes: queuedDecisionList.map((d) => ({
               decisionId: d.decisionId,
@@ -1658,6 +1677,10 @@ export function BriefPanel({
               message: n.message,
             })),
             generalNote: batchGeneralNote.trim() || undefined,
+            images:
+              batchImages.length > 0
+                ? batchImages.map(({ data, mimeType, name }) => ({ data, mimeType, name }))
+                : undefined,
             sendToAgent,
             compactBeforeSend,
             compactThresholdPercent: 25,
