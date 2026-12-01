@@ -90,15 +90,9 @@ export function buildMermaidSource(
   const nodeCompletionById = options?.nodeCompletionById;
 
   const formatNodeTitle = (node: ArchitectureNode): string => {
-    const pct =
-      nodeCompletionById !== undefined
-        ? nodeCompletionById.get(node.id)
-        : node.completionPercent ?? null;
-    const base = escapeMermaidNodeLabel(node.label);
-    if (typeof pct === "number") {
-      return `${base} (${pct}%)`;
-    }
-    return base;
+    // Keep Mermaid box text clean so long component labels never clip inside Mermaid SVG boxes;
+    // completion % and delivery stage are shown cleanly in the Layer Map and Architecture & Proof rows.
+    return escapeMermaidNodeLabel(node.label);
   };
 
   const idMap = new Map<string, string>();

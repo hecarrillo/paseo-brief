@@ -970,28 +970,35 @@ export function BriefPanel({
                 {branch.impactSummary ?? branch.summary}
               </Text>
               {typeof summary?.completionPercent === "number" && (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
-                  <ProgressBar
-                    percent={summary.completionPercent}
-                    color={
-                      summary.completionPercent === 100
-                        ? theme.colors.statusSuccess
-                        : theme.colors.accent
-                    }
-                    height={5}
-                    theme={theme}
-                  />
-                  <Text
-                    style={{
-                      color:
+                <View style={{ gap: 3, paddingTop: 2 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <ProgressBar
+                      percent={summary.completionPercent}
+                      color={
                         summary.completionPercent === 100
                           ? theme.colors.statusSuccess
-                          : theme.colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: "700",
-                    }}
-                  >
-                    {summary.completionPercent}%
+                          : summary.completionPercent >= 75
+                            ? theme.colors.accent
+                            : theme.colors.statusWarning
+                      }
+                      height={5}
+                      theme={theme}
+                    />
+                    <Text
+                      style={{
+                        color:
+                          summary.completionPercent === 100
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: "700",
+                      }}
+                    >
+                      {summary.completionPercent}%
+                    </Text>
+                  </View>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                    50% implemented · 75% tested in dev · 90% prod gated · 100% live in prod (no gates)
                   </Text>
                 </View>
               )}
@@ -1076,6 +1083,7 @@ export function BriefPanel({
               decisionsById={decisionsById}
               decisionsByNode={decisionsByNode}
               questionNodeIds={questionNodeIds}
+              branchDone={branch.stage === "done"}
               expandedNodeId={expandedNodeId}
               filterNodeId={filterNodeId}
               queuedNodeNotes={queuedNodeMap}

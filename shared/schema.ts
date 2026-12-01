@@ -18,6 +18,34 @@ export const nodeStatusSchema = z.enum([
 ]);
 export type NodeStatus = z.infer<typeof nodeStatusSchema>;
 
+export const nodeDeliveryStageSchema = z.enum([
+  "planned",
+  "implementing",
+  "implemented",
+  "tested_dev",
+  "prod_gated",
+  "shipped_prod",
+]);
+export type NodeDeliveryStage = z.infer<typeof nodeDeliveryStageSchema>;
+
+export const NODE_DELIVERY_PERCENT: Record<NodeDeliveryStage, number> = {
+  planned: 0,
+  implementing: 25,
+  implemented: 50,
+  tested_dev: 75,
+  prod_gated: 90,
+  shipped_prod: 100,
+};
+
+export const NODE_DELIVERY_LABEL: Record<NodeDeliveryStage, string> = {
+  planned: "Planned",
+  implementing: "Building",
+  implemented: "Implemented",
+  tested_dev: "Tested in dev",
+  prod_gated: "Prod (gated)",
+  shipped_prod: "Live in prod",
+};
+
 export const proofKindSchema = z.enum(["file", "screenshot", "check", "url"]);
 export type ProofKind = z.infer<typeof proofKindSchema>;
 
@@ -96,6 +124,7 @@ export const architectureNodeSchema = z.object({
   role: z.string().min(1),
   layer: z.string().optional(),
   status: nodeStatusSchema.default("unchanged"),
+  deliveryStage: nodeDeliveryStageSchema.optional(),
   completionPercent: z.number().int().min(0).max(100).optional(),
   verifiedSummary: z.string().optional(),
   files: z.array(z.string()).default([]),
@@ -335,15 +364,27 @@ export type BriefSummary = z.infer<typeof briefSummarySchema>;
 
 export interface NodeProgressSummary {
   completionPercent: number | null;
+  deliveryStage: NodeDeliveryStage | null;
+  deliveryLabel: string | null;
   isActivePart: boolean;
   isProven: boolean;
   combinedProofs: ProofItem[];
   verifiedSummary: string | null;
 }
 
+export function deliveryStageForPercent(pct: number): NodeDeliveryStage {
+  if (pct >= 100) return "shipped_prod";
+  if (pct >= 90) return "prod_gated";
+  if (pct >= 75) return "tested_dev";
+  if (pct >= 50) return "implemented";
+  if (pct > 0) return "implementing";
+  return "planned";
+}
+
 export function computeNodeProgress(
   node: ArchitectureNode,
   linkedDecisions: readonly Decision[],
+  options?: { branchDone?: boolean },
 ): NodeProgressSummary {
   const activeLinked = linkedDecisions.filter((d) => d.status !== "superseded");
   const builtLinked = activeLinked.filter((d) => d.status === "built");
@@ -367,21 +408,41 @@ export function computeNodeProgress(
     combinedProofs.find((p) => p.detail)?.detail ||
     null;
 
+  // Unchanged parts stay neutral unless explicitly given a deliveryStage or completionPercent.
   const isActivePart =
     node.status !== "unchanged" ||
-    node.completionPercent !== undefined ||
-    activeLinked.length > 0 ||
-    node.proof.length > 0 ||
-    Boolean(node.verifiedSummary);
+    node.deliveryStage !== undefined ||
+    node.completionPercent !== undefined;
 
   let completionPercent: number | null = null;
-  if (typeof node.completionPercent === "number") {
-    completionPercent = Math.min(100, Math.max(0, Math.round(node.completionPercent)));
-  } else if (activeLinked.length > 0) {
-    completionPercent = Math.round((builtLinked.length / activeLinked.length) * 100);
-  } else if (node.status !== "unchanged") {
+  let deliveryStage: NodeDeliveryStage | null = null;
+
+  if (node.deliveryStage) {
+    deliveryStage = node.deliveryStage;
+    const stageCap = NODE_DELIVERY_PERCENT[node.deliveryStage];
     completionPercent =
-      combinedProofs.length > 0 || Boolean(node.verifiedSummary) ? 100 : 0;
+      typeof node.completionPercent === "number"
+        ? Math.min(stageCap, Math.max(0, Math.round(node.completionPercent)))
+        : stageCap;
+  } else if (typeof node.completionPercent === "number") {
+    // Without an explicit post-dev deliveryStage (or user marking branch Done),
+    // local implementation is capped at 50% (75% = tested in dev, 100% = live in prod, no gates).
+    const cap = options?.branchDone ? 100 : 50;
+    completionPercent = Math.min(cap, Math.max(0, Math.round(node.completionPercent)));
+    deliveryStage = deliveryStageForPercent(completionPercent);
+  } else if (isActivePart) {
+    if (options?.branchDone) {
+      completionPercent = 100;
+      deliveryStage = "shipped_prod";
+    } else if (activeLinked.length > 0) {
+      // All linked decisions built locally = 50% (implementation done; dev testing = 75%, prod = 100%).
+      completionPercent = Math.round((builtLinked.length / activeLinked.length) * 50);
+      deliveryStage = deliveryStageForPercent(completionPercent);
+    } else {
+      completionPercent =
+        combinedProofs.length > 0 || Boolean(node.verifiedSummary) ? 50 : 0;
+      deliveryStage = deliveryStageForPercent(completionPercent);
+    }
   }
 
   const isProven =
@@ -391,6 +452,8 @@ export function computeNodeProgress(
 
   return {
     completionPercent,
+    deliveryStage,
+    deliveryLabel: deliveryStage ? NODE_DELIVERY_LABEL[deliveryStage] : null,
     isActivePart,
     isProven,
     combinedProofs,
@@ -413,13 +476,16 @@ export function computeBriefProgress(branch: BranchBrief): {
     }
   }
 
+  const branchDone = branch.stage === "done";
   let sumPct = 0;
   let pctCount = 0;
   let provenPartsCount = 0;
   let totalActivePartsCount = 0;
 
   for (const node of branch.architecture.nodes) {
-    const progress = computeNodeProgress(node, decisionsByNode.get(node.id) ?? []);
+    const progress = computeNodeProgress(node, decisionsByNode.get(node.id) ?? [], {
+      branchDone,
+    });
     if (progress.isActivePart) {
       totalActivePartsCount += 1;
       if (progress.isProven) provenPartsCount += 1;
@@ -433,13 +499,14 @@ export function computeBriefProgress(branch: BranchBrief): {
   let completionPercent: number | null = null;
   if (pctCount > 0) {
     completionPercent = Math.round(sumPct / pctCount);
+  } else if (branchDone) {
+    completionPercent = 100;
   } else {
     const activeDecisions = branch.decisions.filter((d) => d.status !== "superseded");
     if (activeDecisions.length > 0) {
       const built = activeDecisions.filter((d) => d.status === "built").length;
-      completionPercent = Math.round((built / activeDecisions.length) * 100);
-    } else if (branch.stage === "done") {
-      completionPercent = 100;
+      // Built in code without prod/dev stage = max 50%.
+      completionPercent = Math.round((built / activeDecisions.length) * 50);
     }
   }
 

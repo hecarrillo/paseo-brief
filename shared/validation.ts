@@ -1,9 +1,10 @@
-import type {
-  ArchitectureEdge,
-  ArchitectureNode,
-  Decision,
-  OpenQuestion,
-  ResultCard,
+import {
+  NODE_DELIVERY_PERCENT,
+  type ArchitectureEdge,
+  type ArchitectureNode,
+  type Decision,
+  type OpenQuestion,
+  type ResultCard,
 } from "./schema";
 
 export const STE_LIMITS = {
@@ -109,6 +110,16 @@ export function validateArchitecture(
           maxWordsPerSentence: 25,
         }),
       );
+    }
+    if (typeof node.completionPercent === "number") {
+      const allowedMax = node.deliveryStage ? NODE_DELIVERY_PERCENT[node.deliveryStage] : 50;
+      if (node.completionPercent > allowedMax) {
+        errors.push(
+          `node "${node.id}" completionPercent (${node.completionPercent}%) exceeds ${
+            node.deliveryStage ? `deliveryStage "${node.deliveryStage}" max (${allowedMax}%)` : "local implementation max (50%)"
+          }. Rubric: implemented=50%, tested_dev=75%, prod_gated=90%, shipped_prod=100% (live in prod for real users with no gates). Set deliveryStage explicitly if deployed.`,
+        );
+      }
     }
   }
 

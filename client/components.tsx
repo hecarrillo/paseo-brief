@@ -492,6 +492,7 @@ export function DiagramSection({
   decisionsById,
   decisionsByNode,
   questionNodeIds,
+  branchDone = false,
   expandedNodeId,
   filterNodeId,
   queuedNodeNotes,
@@ -510,6 +511,7 @@ export function DiagramSection({
   decisionsById?: Map<string, Decision>;
   decisionsByNode: Map<string, string[]>;
   questionNodeIds: Set<string>;
+  branchDone?: boolean;
   expandedNodeId: string | null;
   filterNodeId?: string | null;
   queuedNodeNotes?: Map<string, QueuedNodeNote>;
@@ -537,10 +539,10 @@ export function DiagramSection({
       const linkedDecs = linkedIds
         .map((id) => decisionsById?.get(id))
         .filter((d): d is Decision => Boolean(d));
-      map.set(node.id, computeNodeProgress(node, linkedDecs));
+      map.set(node.id, computeNodeProgress(node, linkedDecs, { branchDone }));
     }
     return map;
-  }, [architecture.nodes, decisionsById, decisionsByNode]);
+  }, [architecture.nodes, branchDone, decisionsById, decisionsByNode]);
 
   const nodeCompletionById = useMemo(() => {
     const map = new Map<string, number | null>();
@@ -877,16 +879,19 @@ export function DiagramSection({
               ? theme.colors.statusWarning
               : nodeStatusColor(node.status, theme);
             const linkedIds = decisionsByNode.get(node.id) ?? [];
-            const progress = nodeProgressById.get(node.id) ?? computeNodeProgress(node, []);
+            const progress =
+              nodeProgressById.get(node.id) ?? computeNodeProgress(node, [], { branchDone });
             const combinedProofs = progress.combinedProofs;
             const shotCount = combinedProofs.filter(isScreenshotProof).length;
             const pct = progress.completionPercent;
             const pctColor =
               pct === 100
                 ? theme.colors.statusSuccess
-                : pct !== null && pct > 0
+                : pct !== null && pct >= 75
                   ? theme.colors.accent
-                  : theme.colors.foregroundMuted;
+                  : pct !== null && pct > 0
+                    ? theme.colors.statusWarning
+                    : theme.colors.foregroundMuted;
             const nodeEdges = expanded
               ? architecture.edges.filter((edge) => edge.from === node.id || edge.to === node.id)
               : [];
@@ -946,7 +951,11 @@ export function DiagramSection({
                       )}
                       {pct !== null && (
                         <Pill
-                          label={`${pct}%`}
+                          label={
+                            progress.deliveryLabel
+                              ? `${pct}% · ${progress.deliveryLabel}`
+                              : `${pct}%`
+                          }
                           color={pctColor}
                           backgroundColor={theme.colors.surface2}
                         />
@@ -1032,7 +1041,7 @@ export function DiagramSection({
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                         <ProgressBar percent={pct} color={pctColor} height={6} theme={theme} />
                         <Text style={{ color: pctColor, fontSize: 11, fontWeight: "700" }}>
-                          {pct}% complete
+                          {pct}%{progress.deliveryLabel ? ` · ${progress.deliveryLabel}` : ""}
                         </Text>
                       </View>
                     )}

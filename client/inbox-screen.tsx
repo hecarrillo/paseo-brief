@@ -443,7 +443,7 @@ function ProjectCard({
         {project.impactSummary}
       </Text>
 
-      {/* Completion progress bar */}
+      {/* Completion progress bar (50% built · 75% dev · 100% live in prod) */}
       {project.summary.hasBrief && typeof project.summary.completionPercent === "number" && (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <ProgressBar
@@ -451,7 +451,9 @@ function ProjectCard({
             color={
               project.summary.completionPercent === 100
                 ? theme.colors.statusSuccess
-                : theme.colors.accent
+                : project.summary.completionPercent >= 75
+                  ? theme.colors.accent
+                  : theme.colors.statusWarning
             }
             height={4}
             theme={theme}

@@ -12,6 +12,7 @@ import {
   glossaryEntrySchema,
   grillSessionStatusSchema,
   isScreenshotProof,
+  nodeDeliveryStageSchema,
   nodeStatusSchema,
   projectStageSchema,
   proofItemSchema,
@@ -56,7 +57,7 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- Treat the workspace Shared Brief (`brief_get`) as the ONLY context the human holds for this worktree.",
   "- Never assume the human read earlier chat updates or recalls details across worktrees.",
   "- Update the Shared Brief as needed (`brief_update_branch`, `brief_update_decision`, `brief_update_repo_baseline`) so the diagram, per-part completion %, proof it works, results/findings cards, latest updates, impact summary, and stage (`planning` | `building` | `ready_to_test` | `done`) stay true.",
-  "- On every changed/added architecture node (`architecture.upsertNodes`), set `completionPercent` (0-100), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). Use top-level `results[]` cards for benchmark scores, eval findings, or concrete bug examples (with `metric`, `tone`, `summary`, `example`, and `nodeId`).",
+  "- On every changed/added architecture node (`architecture.upsertNodes`), set `deliveryStage` (`planned`=0% | `implementing`=25% | `implemented`=50% | `tested_dev`=75% | `prod_gated`=90% | `shipped_prod`=100%), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). NEVER report 100% unless live in prod and working for real users with no gates (implementation done = 50%, tested in dev = 75%). Use top-level `results[]` cards for benchmark scores, eval findings, or concrete bug examples (with `metric`, `tone`, `summary`, `example`, and `nodeId`).",
   "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
   "- When running a grill-me session, run every round through the Shared Brief so the user stays on the diagram view: map the architecture first via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` anchored to diagram `affectedNodeIds` (1-line chat pointer), update the diagram and `agreed` decisions after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
   "- Never rewrite locked decision title, text, or rationale directly. Call `brief_ask_question` to propose a change (answering unlocks one rewrite), or mark the old decision `superseded` and add a new decision after user approval.",
@@ -71,13 +72,16 @@ const architectureNodeInputSchema = z.object({
   role: z.string().min(1),
   layer: z.string().optional(),
   status: nodeStatusSchema.optional(),
+  deliveryStage: nodeDeliveryStageSchema
+    .optional()
+    .describe("Real delivery stage: planned (0%) | implementing (25%) | implemented (50%, code + local tests) | tested_dev (75%, verified in dev/staging) | prod_gated (90%, in prod behind flag/gate) | shipped_prod (100%, live in prod for real users with no gates)"),
   completionPercent: z
     .number()
     .int()
     .min(0)
     .max(100)
     .optional()
-    .describe("Completion percentage (0-100) for this architecture part"),
+    .describe("Optional fine-grained completion % (capped by deliveryStage: max 50% if only implemented locally, 75% in dev, 90% prod gated, 100% only when shipped_prod)"),
   verifiedSummary: z
     .string()
     .optional()
@@ -398,6 +402,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           role: item.role,
           layer: item.layer ?? prev?.layer,
           status: item.status ?? prev?.status ?? "unchanged",
+          deliveryStage: item.deliveryStage ?? prev?.deliveryStage,
           completionPercent: item.completionPercent ?? prev?.completionPercent,
           verifiedSummary: item.verifiedSummary ?? prev?.verifiedSummary,
           files: item.files ?? prev?.files ?? [],
