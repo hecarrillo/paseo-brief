@@ -741,12 +741,13 @@ export function BriefPanel({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="Flame" size={14} color={theme.colors.accent} />
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
-              Start grill-me session in Shared Brief
+              Start /grill-with-docs session in Shared Brief
             </Text>
           </View>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-            The agent maps the architecture diagram first and posts each round of design questions
-            under the diagram so you can batch answers and lock decisions here.
+            The agent checks existing ADRs and glossary first, maps the architecture diagram, posts
+            each round of design questions under the diagram, and preserves/updates `docs/adr/` ADRs
+            and `GLOSSARY.md` as decisions settle.
           </Text>
           <TextInput
             value={grillGoalDraft}

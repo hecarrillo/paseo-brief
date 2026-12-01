@@ -1717,8 +1717,8 @@ export async function handleAnswerQuestion(
           : null,
         prepared.activeGrillRound !== null
           ? prepared.remainingOpenQuestions > 0
-            ? `Grill-me Round ${prepared.activeGrillRound} is active (${prepared.remainingOpenQuestions} open question(s) remain). Update the diagram and settled decisions via brief_update_branch if needed.`
-            : `Grill-me Round ${prepared.activeGrillRound} is now answered. Update the diagram and lock settled decisions as "agreed" via brief_update_branch, then post the next frontier round with brief_ask_question (increment grillSession.round) OR set grillSession.status: "ready_to_lock" if the frontier is empty. Keep your chat reply to one line.`
+            ? `Grill-with-docs Round ${prepared.activeGrillRound} is active (${prepared.remainingOpenQuestions} open question(s) remain). Update the diagram, settled decisions, GLOSSARY.md, and any warranted docs/adr/ ADRs if needed.`
+            : `Grill-with-docs Round ${prepared.activeGrillRound} is now answered. Update the diagram and lock settled decisions as "agreed" via brief_update_branch, update GLOSSARY.md inline for resolved terms, and write/update docs/adr/ ADRs for qualifying tradeoffs (preserving existing ADRs). Then post the next frontier round with brief_ask_question (increment grillSession.round) OR set grillSession.status: "ready_to_lock" if the frontier is empty. Keep your chat reply to one line.`
           : "Proceed with this decision and keep the Shared Brief updated.",
       ].filter(Boolean);
 
@@ -2429,11 +2429,11 @@ export async function handleSubmitBatch(
       lines.push(
         "",
         prepared.activeGrillRound !== null
-          ? `Grill-me session (Round ${prepared.activeGrillRound}) is active${
+          ? `Grill-with-docs session (Round ${prepared.activeGrillRound}) is active${
               prepared.remainingOpenQuestions > 0
                 ? ` (${prepared.remainingOpenQuestions} open question(s) still remain)`
                 : ""
-            }. Update the Shared Brief diagram and lock settled decisions as "agreed" via brief_update_branch, then recompute the design tree frontier: post all next-round frontier questions with brief_ask_question (anchored to diagram affectedNodeIds) and increment grillSession.round, OR if the frontier is empty set grillSession.status: "ready_to_lock" and wait for confirmation. Keep your chat reply to one line.`
+            }. Update the Shared Brief diagram and lock settled decisions as "agreed" via brief_update_branch, update GLOSSARY.md inline for settled terms, and write/update docs/adr/ ADRs for qualifying tradeoffs (preserving existing ADRs). Then recompute the design tree frontier: post all next-round frontier questions with brief_ask_question (anchored to diagram affectedNodeIds) and increment grillSession.round, OR if the frontier is empty set grillSession.status: "ready_to_lock" and wait for confirmation. Keep your chat reply to one line.`
           : "Address all items above together, then update the Shared Brief (and attach screenshot proofs in `.brief/proofs/` for visual checks).",
       );
 
@@ -2640,13 +2640,13 @@ export async function handleStartGrill(
     message = "Grill-me started in Brief, but no active agent was found in this workspace. Open an agent first.";
   } else {
     const promptLines = [
-      `Start a grill-me design interview through the Shared Brief${goal ? ` focused on: "${goal}"` : " for this branch"}.`,
+      `Start a /grill-with-docs design interview (grilling + domain-modeling) through the Shared Brief${goal ? ` focused on: "${goal}"` : " for this branch"}.`,
       "",
-      "Follow this brief-native grill-me loop so I can stay on the diagram view:",
-      "1. Look up codebase facts yourself first (never ask me facts you can verify). Call `brief_update_branch` first to map/update the architecture diagram (`nodes`, `edges`), `stage: \"planning\"`, and `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`.",
-      "2. Work the design tree in rounds. Post EVERY frontier question for Round 1 using `brief_ask_question` (with concrete options, one `recommended: true` choice, and anchored to valid `affectedNodeIds` and `affectedDecisionIds`). Keep your chat reply to one short line pointing me to the Brief tab.",
-      "3. After I answer a round from the Brief, immediately update the diagram and lock settled decisions as `agreed` via `brief_update_branch`, increment `grillSession.round`, and post the next frontier round.",
-      "4. When the frontier is empty (every design branch resolved, nothing silently assumed), update `brief_update_branch` with `grillSession: { status: \"ready_to_lock\", frontierSummary: \"All design branches resolved. Review diagram and confirm to lock.\" }` and wait for me to confirm before implementing.",
+      "Follow this brief-native grill-with-docs loop so I can stay on the diagram view while preserving ADRs and domain terms:",
+      "1. Invoke the `grilling` and `domain-modeling` skills if available. Read existing `docs/adr/` ADRs, `GLOSSARY.md` / `GLOSSARY-MAP.md`, and codebase facts yourself first (never ask me facts you can verify, and never silently contradict an existing ADR). Call `brief_update_branch` first to map/update the architecture diagram (`nodes`, `edges`), `stage: \"planning\"`, and `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`.",
+      "2. Work the design tree in rounds. Post EVERY frontier question for Round 1 using `brief_ask_question` (with concrete options, one `recommended: true` choice, optional `cards[]`/`diagram`, and anchored to valid `affectedNodeIds` and `affectedDecisionIds`). Call out any conflicts with existing ADRs or glossary terms. Keep your chat reply to one short line pointing me to the Brief tab.",
+      "3. After I answer a round from the Brief, immediately update the diagram and lock settled decisions as `agreed` via `brief_update_branch`, update `GLOSSARY.md` inline for resolved domain terms, and write/update ADRs in `docs/adr/` whenever a settled decision is hard to reverse, surprising without context, and resolves a real trade-off (attaching the ADR path in `proof[]`). Then increment `grillSession.round` and post the next frontier round.",
+      "4. When the frontier is empty (every design branch resolved, nothing silently assumed, and all warranted ADRs/glossary updates recorded), update `brief_update_branch` with `grillSession: { status: \"ready_to_lock\", frontierSummary: \"All design branches resolved and ADRs/glossary updated. Review diagram and confirm to lock.\" }` and wait for me to confirm before implementing.",
     ];
 
     try {
@@ -2757,11 +2757,11 @@ export async function handleCompleteGrill(
             `Grill-me session on the Shared Brief was ended by the user.${note ? ` Note: ${note}` : ""}`,
           ]
         : [
-            `Shared understanding confirmed on the Shared Brief (grill-me session complete after Round ${state.round}).`,
+            `Shared understanding confirmed on the Shared Brief (grill-with-docs session complete after Round ${state.round}).`,
             note ? `Final note: ${note}` : null,
             input.startBuilding
-              ? "Make sure every settled decision is locked as `agreed` and the diagram + `impactSummary` are accurate via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then start implementation. Keep the Shared Brief updated with proofs as you build."
-              : "Make sure every settled decision is locked as `agreed` and the diagram + `impactSummary` are accurate via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"planning\"`), then pause before writing code until I say go.",
+              ? "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then start implementation. Keep the Shared Brief updated with delivery stages and proofs as you build."
+              : "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"planning\"`), then pause before writing code until I say go.",
           ].filter(Boolean);
 
       try {
