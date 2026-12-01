@@ -23,6 +23,7 @@ import type { DecisionStatus, ProjectStage } from "../shared/schema";
 import {
   formatShortTime,
   Pill,
+  ProgressBar,
   ProjectSubagentsStrip,
   QuestionCard,
   StatusDot,
@@ -442,6 +443,34 @@ function ProjectCard({
         {project.impactSummary}
       </Text>
 
+      {/* Completion progress bar */}
+      {project.summary.hasBrief && typeof project.summary.completionPercent === "number" && (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <ProgressBar
+            percent={project.summary.completionPercent}
+            color={
+              project.summary.completionPercent === 100
+                ? theme.colors.statusSuccess
+                : theme.colors.accent
+            }
+            height={4}
+            theme={theme}
+          />
+          <Text
+            style={{
+              color:
+                project.summary.completionPercent === 100
+                  ? theme.colors.statusSuccess
+                  : theme.colors.foregroundMuted,
+              fontSize: 10,
+              fontWeight: "700",
+            }}
+          >
+            {project.summary.completionPercent}%
+          </Text>
+        </View>
+      )}
+
       {/* Live subagent-driven development / active build indicator */}
       {project.isBuilding && (
         <View
@@ -490,7 +519,16 @@ function ProjectCard({
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-          {project.summary.hasBrief && (
+          {project.summary.hasBrief && (project.summary.totalActivePartsCount ?? 0) > 0 ? (
+            <Pill
+              label={`${project.summary.provenPartsCount ?? 0}/${project.summary.totalActivePartsCount ?? 0} proven`}
+              color={
+                project.summary.provenPartsCount === project.summary.totalActivePartsCount
+                  ? theme.colors.statusSuccess
+                  : theme.colors.statusWarning
+              }
+            />
+          ) : project.summary.hasBrief ? (
             <Pill
               label={`${project.summary.builtDecisions}/${project.summary.totalActiveDecisions} built`}
               color={
@@ -500,7 +538,7 @@ function ProjectCard({
                   : theme.colors.foregroundMuted
               }
             />
-          )}
+          ) : null}
           {project.screenshotProofCount > 0 && (
             <View
               style={{
@@ -1012,11 +1050,16 @@ export function BriefInboxScreen({
               question={item.question}
               decisionsById={new Map(item.affectedDecisions.map((d) => [d.id, d]))}
               nodesById={new Map()}
+              nodeLabels={item.nodeLabels}
               theme={theme}
               compact={layout.compact}
               defaultExpanded
               submitting={answerMutation.isPending}
               workspaceHeader={`${item.repoName} / ${item.branchName}`}
+              onSelectNode={() => {
+                navigation?.openWorkspace({ workspaceId: item.workspaceId });
+                openBriefForWorkspace(item.workspaceId);
+              }}
               onOpenBrief={() => {
                 navigation?.openWorkspace({ workspaceId: item.workspaceId });
                 openBriefForWorkspace(item.workspaceId);
@@ -1050,11 +1093,16 @@ export function BriefInboxScreen({
               question={item.question}
               decisionsById={new Map(item.affectedDecisions.map((d) => [d.id, d]))}
               nodesById={new Map()}
+              nodeLabels={item.nodeLabels}
               theme={theme}
               compact={layout.compact}
               defaultExpanded={idx === 0}
               submitting={answerMutation.isPending || closeQuestionMutation.isPending}
               workspaceHeader={`${item.repoName} / ${item.branchName}`}
+              onSelectNode={() => {
+                navigation?.openWorkspace({ workspaceId: item.workspaceId });
+                openBriefForWorkspace(item.workspaceId);
+              }}
               onOpenBrief={() => {
                 navigation?.openWorkspace({ workspaceId: item.workspaceId });
                 openBriefForWorkspace(item.workspaceId);

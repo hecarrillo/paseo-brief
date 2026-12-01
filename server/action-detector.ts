@@ -482,6 +482,7 @@ export async function captureTurnActionItems(
       affectedNodeIds: [],
       options: detected.options,
       commands: detected.commands,
+      cards: [],
       autoCaptured: true,
       sourceTurnId: turnId ?? undefined,
       status: "open",

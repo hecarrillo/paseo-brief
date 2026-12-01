@@ -96,10 +96,26 @@ export const architectureNodeSchema = z.object({
   role: z.string().min(1),
   layer: z.string().optional(),
   status: nodeStatusSchema.default("unchanged"),
+  completionPercent: z.number().int().min(0).max(100).optional(),
+  verifiedSummary: z.string().optional(),
   files: z.array(z.string()).default([]),
   proof: z.array(proofItemSchema).default([]),
 });
 export type ArchitectureNode = z.infer<typeof architectureNodeSchema>;
+
+export const resultCardToneSchema = z.enum(["neutral", "good", "warn", "bad"]);
+export type ResultCardTone = z.infer<typeof resultCardToneSchema>;
+
+export const resultCardSchema = z.object({
+  id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  metric: z.string().min(1).optional(),
+  tone: resultCardToneSchema.default("neutral"),
+  summary: z.string().min(1),
+  example: z.string().min(1).optional(),
+  nodeId: z.string().min(1).optional(),
+});
+export type ResultCard = z.infer<typeof resultCardSchema>;
 
 export const architectureEdgeSchema = z.object({
   from: z.string().min(1),
@@ -160,6 +176,8 @@ export const openQuestionSchema = z.object({
   affectedNodeIds: z.array(z.string()).default([]),
   options: z.array(questionOptionSchema).default([]),
   commands: z.array(questionCommandSchema).default([]),
+  cards: z.array(resultCardSchema).default([]),
+  diagram: z.string().optional(),
   autoCaptured: z.boolean().optional(),
   sourceTurnId: z.string().optional(),
   status: z.enum(["open", "answered", "closed"]).default("open"),
@@ -240,6 +258,7 @@ export const branchBriefSchema = z.object({
   stage: projectStageSchema.optional(),
   grillSession: grillSessionSchema.optional(),
   nonGoals: z.array(z.string()).default([]),
+  results: z.array(resultCardSchema).default([]),
   architecture: architectureSchema.default({ nodes: [], edges: [] }),
   decisions: z.array(decisionSchema).default([]),
   questions: z.array(openQuestionSchema).default([]),
@@ -302,6 +321,9 @@ export const briefSummarySchema = z.object({
   driftedDecisions: z.number().int().nonnegative(),
   builtDecisions: z.number().int().nonnegative(),
   totalActiveDecisions: z.number().int().nonnegative(),
+  completionPercent: z.number().int().min(0).max(100).nullable().optional(),
+  provenPartsCount: z.number().int().nonnegative().optional(),
+  totalActivePartsCount: z.number().int().nonnegative().optional(),
   commitsSinceUpdate: z.number().int().nonnegative(),
   dirtyFilesCount: z.number().int().nonnegative(),
   branchMismatch: z.boolean(),
@@ -310,6 +332,119 @@ export const briefSummarySchema = z.object({
   updatedAt: z.string().nullable(),
 });
 export type BriefSummary = z.infer<typeof briefSummarySchema>;
+
+export interface NodeProgressSummary {
+  completionPercent: number | null;
+  isActivePart: boolean;
+  isProven: boolean;
+  combinedProofs: ProofItem[];
+  verifiedSummary: string | null;
+}
+
+export function computeNodeProgress(
+  node: ArchitectureNode,
+  linkedDecisions: readonly Decision[],
+): NodeProgressSummary {
+  const activeLinked = linkedDecisions.filter((d) => d.status !== "superseded");
+  const builtLinked = activeLinked.filter((d) => d.status === "built");
+
+  // Combine node proofs + proofs attached to linked active decisions (deduped).
+  const seenProof = new Set<string>();
+  const combinedProofs: ProofItem[] = [];
+  const pushProof = (p: ProofItem) => {
+    const key = `${p.label}|${p.path ?? ""}|${p.imagePath ?? ""}|${p.detail ?? ""}`;
+    if (seenProof.has(key)) return;
+    seenProof.add(key);
+    combinedProofs.push(p);
+  };
+  for (const p of node.proof) pushProof(p);
+  for (const dec of activeLinked) {
+    for (const p of dec.proof) pushProof(p);
+  }
+
+  const verifiedSummary =
+    node.verifiedSummary?.trim() ||
+    combinedProofs.find((p) => p.detail)?.detail ||
+    null;
+
+  const isActivePart =
+    node.status !== "unchanged" ||
+    node.completionPercent !== undefined ||
+    activeLinked.length > 0 ||
+    node.proof.length > 0 ||
+    Boolean(node.verifiedSummary);
+
+  let completionPercent: number | null = null;
+  if (typeof node.completionPercent === "number") {
+    completionPercent = Math.min(100, Math.max(0, Math.round(node.completionPercent)));
+  } else if (activeLinked.length > 0) {
+    completionPercent = Math.round((builtLinked.length / activeLinked.length) * 100);
+  } else if (node.status !== "unchanged") {
+    completionPercent =
+      combinedProofs.length > 0 || Boolean(node.verifiedSummary) ? 100 : 0;
+  }
+
+  const isProven =
+    combinedProofs.length > 0 ||
+    Boolean(node.verifiedSummary) ||
+    (activeLinked.length > 0 && builtLinked.length === activeLinked.length);
+
+  return {
+    completionPercent,
+    isActivePart,
+    isProven,
+    combinedProofs,
+    verifiedSummary,
+  };
+}
+
+export function computeBriefProgress(branch: BranchBrief): {
+  completionPercent: number | null;
+  provenPartsCount: number;
+  totalActivePartsCount: number;
+} {
+  const decisionsByNode = new Map<string, Decision[]>();
+  for (const dec of branch.decisions) {
+    if (dec.status === "superseded") continue;
+    for (const nodeId of dec.affectsNodes) {
+      const list = decisionsByNode.get(nodeId) ?? [];
+      list.push(dec);
+      decisionsByNode.set(nodeId, list);
+    }
+  }
+
+  let sumPct = 0;
+  let pctCount = 0;
+  let provenPartsCount = 0;
+  let totalActivePartsCount = 0;
+
+  for (const node of branch.architecture.nodes) {
+    const progress = computeNodeProgress(node, decisionsByNode.get(node.id) ?? []);
+    if (progress.isActivePart) {
+      totalActivePartsCount += 1;
+      if (progress.isProven) provenPartsCount += 1;
+    }
+    if (progress.completionPercent !== null) {
+      sumPct += progress.completionPercent;
+      pctCount += 1;
+    }
+  }
+
+  let completionPercent: number | null = null;
+  if (pctCount > 0) {
+    completionPercent = Math.round(sumPct / pctCount);
+  } else {
+    const activeDecisions = branch.decisions.filter((d) => d.status !== "superseded");
+    if (activeDecisions.length > 0) {
+      const built = activeDecisions.filter((d) => d.status === "built").length;
+      completionPercent = Math.round((built / activeDecisions.length) * 100);
+    } else if (branch.stage === "done") {
+      completionPercent = 100;
+    }
+  }
+
+  return { completionPercent, provenPartsCount, totalActivePartsCount };
+}
 
 export function summarizeBranchBrief(
   branch: BranchBrief | null,
@@ -328,6 +463,9 @@ export function summarizeBranchBrief(
       driftedDecisions: 0,
       builtDecisions: 0,
       totalActiveDecisions: 0,
+      completionPercent: null,
+      provenPartsCount: 0,
+      totalActivePartsCount: 0,
       commitsSinceUpdate: 0,
       dirtyFilesCount: git.dirtyFilesCount,
       branchMismatch: false,
@@ -338,6 +476,7 @@ export function summarizeBranchBrief(
   }
 
   const activeDecisions = branch.decisions.filter((d) => d.status !== "superseded");
+  const progress = computeBriefProgress(branch);
   // Do not mark active dirty worktrees stale on uncommitted edits alone; track committed drift,
   // missing verification, branch mismatch, or git lookup errors.
   const isStale =
@@ -361,6 +500,9 @@ export function summarizeBranchBrief(
     driftedDecisions: activeDecisions.filter((d) => d.status === "drifted").length,
     builtDecisions: activeDecisions.filter((d) => d.status === "built").length,
     totalActiveDecisions: activeDecisions.length,
+    completionPercent: progress.completionPercent,
+    provenPartsCount: progress.provenPartsCount,
+    totalActivePartsCount: progress.totalActivePartsCount,
     commitsSinceUpdate: git.commitsSinceUpdate,
     dirtyFilesCount: git.dirtyFilesCount,
     branchMismatch: git.branchMismatch,

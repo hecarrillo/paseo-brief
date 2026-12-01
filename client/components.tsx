@@ -3,8 +3,9 @@ import { copyText, Icon, Markdown, TextInput } from "@getpaseo/plugin/client/ui"
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { ProjectSubagentRef } from "../shared/contracts";
-import { buildMermaidMarkdown } from "../shared/diagram";
+import { buildMermaidMarkdown, normalizeMermaidFence } from "../shared/diagram";
 import {
+  computeNodeProgress,
   isScreenshotProof,
   type ArchitectureMap,
   type ArchitectureNode,
@@ -13,6 +14,8 @@ import {
   type DecisionStatus,
   type GrillSession,
   type OpenQuestion,
+  type ResultCard,
+  type ResultCardTone,
 } from "../shared/schema";
 import type {
   QueuedDecisionNote,
@@ -123,6 +126,186 @@ export function Pill({
       }}
     >
       <Text style={{ color, fontSize: 11, fontWeight: "700" }}>{label}</Text>
+    </View>
+  );
+}
+
+export function ProgressBar({
+  percent,
+  color,
+  height = 5,
+  theme,
+}: {
+  percent: number;
+  color: string;
+  height?: number;
+  theme: Theme;
+}) {
+  const clamped = Math.min(100, Math.max(0, Math.round(percent)));
+  return (
+    <View
+      style={{
+        height,
+        borderRadius: height / 2,
+        backgroundColor: theme.colors.surface2,
+        overflow: "hidden",
+        flex: 1,
+      }}
+    >
+      <View
+        style={{
+          width: `${clamped}%`,
+          height: "100%",
+          borderRadius: height / 2,
+          backgroundColor: color,
+        }}
+      />
+    </View>
+  );
+}
+
+function resultToneColor(tone: ResultCardTone, theme: Theme): string {
+  switch (tone) {
+    case "good":
+      return theme.colors.statusSuccess;
+    case "warn":
+      return theme.colors.statusWarning;
+    case "bad":
+      return theme.colors.statusDanger;
+    case "neutral":
+      return theme.colors.accent;
+  }
+}
+
+/** Structured finding/result/example cards for Brief top-level results and Question prompts. */
+export function ResultCardGrid({
+  cards,
+  nodesById,
+  nodeLabels,
+  onSelectNode,
+  theme,
+  compact,
+}: {
+  cards: ResultCard[];
+  nodesById?: Map<string, ArchitectureNode>;
+  nodeLabels?: Record<string, string>;
+  onSelectNode?: (nodeId: string) => void;
+  theme: Theme;
+  compact: boolean;
+}) {
+  if (!cards || cards.length === 0) return null;
+
+  return (
+    <View
+      style={{
+        flexDirection: compact ? "column" : "row",
+        flexWrap: "wrap",
+        gap: 8,
+      }}
+    >
+      {cards.map((card, idx) => {
+        const toneColor = resultToneColor(card.tone ?? "neutral", theme);
+        const nodeLabel = card.nodeId
+          ? (nodesById?.get(card.nodeId)?.label ?? nodeLabels?.[card.nodeId] ?? card.nodeId)
+          : null;
+        return (
+          <View
+            key={card.id ?? `res-${idx}-${card.title}`}
+            style={{
+              flexGrow: 1,
+              flexBasis: compact ? undefined : 240,
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+              borderLeftColor: toneColor,
+              borderWidth: 1,
+              borderLeftWidth: 3,
+              borderRadius: 8,
+              padding: 10,
+              gap: 6,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                alignItems: "flex-start",
+                gap: 8,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: 12,
+                  fontWeight: "700",
+                  flex: 1,
+                  lineHeight: 16,
+                }}
+              >
+                {card.title}
+              </Text>
+              {card.metric && (
+                <Pill
+                  label={card.metric}
+                  color={toneColor}
+                  backgroundColor={theme.colors.surface2}
+                />
+              )}
+            </View>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17 }}>
+              {card.summary}
+            </Text>
+            {card.example && (
+              <View
+                style={{
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  borderWidth: 1,
+                  borderRadius: 6,
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                }}
+              >
+                <Text
+                  selectable
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: 11,
+                    lineHeight: 15,
+                    fontFamily: "monospace",
+                  }}
+                >
+                  {card.example}
+                </Text>
+              </View>
+            )}
+            {card.nodeId && nodeLabel && (
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <Pressable
+                  disabled={!onSelectNode}
+                  accessibilityRole="button"
+                  onPress={() => onSelectNode?.(card.nodeId!)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                    borderWidth: 1,
+                  }}
+                >
+                  <Icon name="ArrowUpRight" size={10} color={theme.colors.accent} />
+                  <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+                    {nodeLabel}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -347,14 +530,57 @@ export function DiagramSection({
   const [nodeComposerId, setNodeComposerId] = useState<string | null>(null);
   const [nodeDraftText, setNodeDraftText] = useState("");
 
+  const nodeProgressById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeNodeProgress>>();
+    for (const node of architecture.nodes) {
+      const linkedIds = decisionsByNode.get(node.id) ?? [];
+      const linkedDecs = linkedIds
+        .map((id) => decisionsById?.get(id))
+        .filter((d): d is Decision => Boolean(d));
+      map.set(node.id, computeNodeProgress(node, linkedDecs));
+    }
+    return map;
+  }, [architecture.nodes, decisionsById, decisionsByNode]);
+
+  const nodeCompletionById = useMemo(() => {
+    const map = new Map<string, number | null>();
+    for (const [id, prog] of nodeProgressById.entries()) {
+      map.set(id, prog.completionPercent);
+    }
+    return map;
+  }, [nodeProgressById]);
+
+  const archProgressTotals = useMemo(() => {
+    let sum = 0;
+    let pctCount = 0;
+    let proven = 0;
+    let active = 0;
+    for (const prog of nodeProgressById.values()) {
+      if (prog.isActivePart) {
+        active += 1;
+        if (prog.isProven) proven += 1;
+      }
+      if (prog.completionPercent !== null) {
+        sum += prog.completionPercent;
+        pctCount += 1;
+      }
+    }
+    return {
+      percent: pctCount > 0 ? Math.round(sum / pctCount) : null,
+      proven,
+      active,
+    };
+  }, [nodeProgressById]);
+
   // Deliberately omit expandedNodeId from Mermaid inputs so expanding a part never flickers the diagram.
   const mermaidMarkdown = useMemo(
     () =>
       buildMermaidMarkdown(architecture, {
         direction,
         questionNodeIds,
+        nodeCompletionById,
       }),
-    [architecture, direction, questionNodeIds],
+    [architecture, direction, questionNodeIds, nodeCompletionById],
   );
 
   const nodeLabelById = useMemo(() => {
@@ -607,19 +833,60 @@ export function DiagramSection({
         )}
       </View>
 
-      {/* Expandable Architecture Parts (with inline screenshot proofs) */}
+      {/* Expandable Architecture Parts with Completion % and Proof It Works */}
       {architecture.nodes.length > 0 && (
         <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
-            Architecture ({architecture.nodes.length})
-          </Text>
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              Architecture &amp; Proof ({architecture.nodes.length})
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {archProgressTotals.percent !== null && (
+                <Pill
+                  label={`${archProgressTotals.percent}% complete`}
+                  color={
+                    archProgressTotals.percent === 100
+                      ? theme.colors.statusSuccess
+                      : theme.colors.accent
+                  }
+                />
+              )}
+              {archProgressTotals.active > 0 && (
+                <Pill
+                  label={`${archProgressTotals.proven}/${archProgressTotals.active} proven`}
+                  color={
+                    archProgressTotals.proven === archProgressTotals.active
+                      ? theme.colors.statusSuccess
+                      : theme.colors.statusWarning
+                  }
+                />
+              )}
+            </View>
+          </View>
           {architecture.nodes.map((node) => {
             const expanded = expandedNodeId === node.id;
             const dotColor = questionNodeIds.has(node.id)
               ? theme.colors.statusWarning
               : nodeStatusColor(node.status, theme);
             const linkedIds = decisionsByNode.get(node.id) ?? [];
-            const shotCount = node.proof.filter(isScreenshotProof).length;
+            const progress = nodeProgressById.get(node.id) ?? computeNodeProgress(node, []);
+            const combinedProofs = progress.combinedProofs;
+            const shotCount = combinedProofs.filter(isScreenshotProof).length;
+            const pct = progress.completionPercent;
+            const pctColor =
+              pct === 100
+                ? theme.colors.statusSuccess
+                : pct !== null && pct > 0
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted;
             const nodeEdges = expanded
               ? architecture.edges.filter((edge) => edge.from === node.id || edge.to === node.id)
               : [];
@@ -642,74 +909,113 @@ export function DiagramSection({
                   style={{
                     paddingHorizontal: 12,
                     paddingVertical: 9,
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
+                    gap: 6,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-                    <StatusDot color={dotColor} size={8} />
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: theme.colors.foreground,
-                        fontSize: 13,
-                        fontWeight: "600",
-                        flexShrink: 1,
-                      }}
-                    >
-                      {node.label}
-                    </Text>
-                    {node.layer && (
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                        {node.layer}
-                      </Text>
-                    )}
-                  </View>
-
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    {queuedNodeNotes?.has(node.id) && (
-                      <Pill label="Queued" color={theme.colors.accent} />
-                    )}
-                    {shotCount > 0 && (
-                      <View
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                      <StatusDot color={dotColor} size={8} />
+                      <Text
+                        numberOfLines={1}
                         style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 3,
-                          paddingHorizontal: 6,
-                          paddingVertical: 2,
-                          borderRadius: 999,
-                          backgroundColor: theme.colors.surface2,
-                          borderWidth: 1,
-                          borderColor: theme.colors.statusSuccess,
+                          color: theme.colors.foreground,
+                          fontSize: 13,
+                          fontWeight: "600",
+                          flexShrink: 1,
                         }}
                       >
-                        <Icon name="Camera" size={10} color={theme.colors.statusSuccess} />
-                        <Text
+                        {node.label}
+                      </Text>
+                      {node.layer && (
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                          {node.layer}
+                        </Text>
+                      )}
+                    </View>
+
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {queuedNodeNotes?.has(node.id) && (
+                        <Pill label="Queued" color={theme.colors.accent} />
+                      )}
+                      {pct !== null && (
+                        <Pill
+                          label={`${pct}%`}
+                          color={pctColor}
+                          backgroundColor={theme.colors.surface2}
+                        />
+                      )}
+                      {progress.isProven ? (
+                        <View
                           style={{
-                            color: theme.colors.statusSuccess,
-                            fontSize: 10,
-                            fontWeight: "700",
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 3,
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            borderRadius: 999,
+                            backgroundColor: theme.colors.surface2,
+                            borderWidth: 1,
+                            borderColor: theme.colors.statusSuccess,
                           }}
                         >
-                          {shotCount}
-                        </Text>
-                      </View>
-                    )}
-                    {linkedIds.length > 0 && (
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                        {linkedIds.length} dec
-                      </Text>
-                    )}
-                    <Pill label={nodeStatusLabel(node.status)} color={dotColor} />
-                    <Icon
-                      name={expanded ? "ChevronDown" : "ChevronRight"}
-                      size={14}
-                      color={theme.colors.foregroundMuted}
-                    />
+                          <Icon
+                            name={shotCount > 0 ? "Camera" : "CheckCircle2"}
+                            size={10}
+                            color={theme.colors.statusSuccess}
+                          />
+                          <Text
+                            style={{
+                              color: theme.colors.statusSuccess,
+                              fontSize: 10,
+                              fontWeight: "700",
+                            }}
+                          >
+                            {combinedProofs.length > 0
+                              ? `Proven · ${combinedProofs.length}`
+                              : "Proven"}
+                          </Text>
+                        </View>
+                      ) : progress.isActivePart ? (
+                        <Pill label="Needs proof" color={theme.colors.statusWarning} />
+                      ) : null}
+                      <Pill label={nodeStatusLabel(node.status)} color={dotColor} />
+                      <Icon
+                        name={expanded ? "ChevronDown" : "ChevronRight"}
+                        size={14}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </View>
                   </View>
+
+                  {!expanded && (pct !== null || progress.verifiedSummary) && (
+                    <View style={{ gap: 4, paddingLeft: 16 }}>
+                      {pct !== null && (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <ProgressBar percent={pct} color={pctColor} height={4} theme={theme} />
+                        </View>
+                      )}
+                      {progress.verifiedSummary && (
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: progress.isProven
+                              ? theme.colors.statusSuccess
+                              : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                          }}
+                        >
+                          Proof: {progress.verifiedSummary}
+                        </Text>
+                      )}
+                    </View>
+                  )}
                 </Pressable>
 
                 {expanded && (
@@ -722,6 +1028,69 @@ export function DiagramSection({
                       backgroundColor: theme.colors.surface0,
                     }}
                   >
+                    {pct !== null && (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <ProgressBar percent={pct} color={pctColor} height={6} theme={theme} />
+                        <Text style={{ color: pctColor, fontSize: 11, fontWeight: "700" }}>
+                          {pct}% complete
+                        </Text>
+                      </View>
+                    )}
+
+                    {/* Proof it works FIRST */}
+                    <View
+                      style={{
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: progress.isProven
+                          ? theme.colors.statusSuccess
+                          : theme.colors.border,
+                        borderWidth: 1,
+                        borderRadius: 8,
+                        padding: 10,
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon
+                          name={progress.isProven ? "CheckCircle2" : "AlertCircle"}
+                          size={13}
+                          color={
+                            progress.isProven
+                              ? theme.colors.statusSuccess
+                              : theme.colors.statusWarning
+                          }
+                        />
+                        <Text
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: 12,
+                            fontWeight: "700",
+                          }}
+                        >
+                          Proof it works
+                        </Text>
+                      </View>
+                      {progress.verifiedSummary && (
+                        <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17 }}>
+                          {progress.verifiedSummary}
+                        </Text>
+                      )}
+                      {combinedProofs.length > 0 ? (
+                        <ProofGallery
+                          workspaceId={workspaceId}
+                          proofs={combinedProofs}
+                          theme={theme}
+                          compact={compact}
+                          onPreviewImage={onPreviewImage}
+                        />
+                      ) : !progress.verifiedSummary ? (
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                          No verification proof attached yet. Ask the agent to add tests, dry-run
+                          checks, or screenshots to this part.
+                        </Text>
+                      ) : null}
+                    </View>
+
                     <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 19 }}>
                       {node.role}
                     </Text>
@@ -742,15 +1111,6 @@ export function DiagramSection({
                         ))}
                       </View>
                     )}
-
-                    {/* Screenshot + file/check proofs for this architecture component */}
-                    <ProofGallery
-                      workspaceId={workspaceId}
-                      proofs={node.proof}
-                      theme={theme}
-                      compact={compact}
-                      onPreviewImage={onPreviewImage}
-                    />
 
                     {node.files.length > 0 && (
                       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
@@ -1536,6 +1896,7 @@ export function QuestionCard({
   question,
   decisionsById,
   nodesById,
+  nodeLabels,
   theme,
   compact,
   defaultExpanded,
@@ -1557,6 +1918,7 @@ export function QuestionCard({
   question: OpenQuestion;
   decisionsById: Map<string, Decision>;
   nodesById: Map<string, ArchitectureNode>;
+  nodeLabels?: Record<string, string>;
   theme: Theme;
   compact: boolean;
   defaultExpanded: boolean;
@@ -1593,6 +1955,12 @@ export function QuestionCard({
   const [peekDecisionId, setPeekDecisionId] = useState<string | null>(null);
   const [copiedCommandIdx, setCopiedCommandIdx] = useState<number | null>(null);
   const [localCompact, setLocalCompact] = useState(false);
+  const [diagramOpen, setDiagramOpen] = useState(true);
+
+  const questionDiagramMarkdown = useMemo(
+    () => (question.diagram ? normalizeMermaidFence(question.diagram) : null),
+    [question.diagram],
+  );
 
   const compactEnabled = compactBeforeSend ?? localCompact;
   const toggleCompact = () => {
@@ -1720,6 +2088,60 @@ export function QuestionCard({
           <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 19 }}>
             {question.prompt}
           </Text>
+
+          {(question.cards?.length ?? 0) > 0 && (
+            <ResultCardGrid
+              cards={question.cards}
+              nodesById={nodesById}
+              nodeLabels={nodeLabels}
+              onSelectNode={onSelectNode}
+              theme={theme}
+              compact={compact}
+            />
+          )}
+
+          {questionDiagramMarkdown && (
+            <View
+              style={{
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+                borderWidth: 1,
+                borderRadius: 8,
+                overflow: "hidden",
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setDiagramOpen((prev) => !prev)}
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderBottomWidth: diagramOpen ? 1 : 0,
+                  borderBottomColor: theme.colors.border,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                  <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "700" }}>
+                    Prompt diagram
+                  </Text>
+                </View>
+                <Icon
+                  name={diagramOpen ? "ChevronUp" : "ChevronDown"}
+                  size={12}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+              {diagramOpen && (
+                <View style={{ padding: 8, minHeight: 110 }}>
+                  <Markdown>{questionDiagramMarkdown}</Markdown>
+                </View>
+              )}
+            </View>
+          )}
 
           {(question.commands?.length ?? 0) > 0 && (
             <View style={{ gap: 6 }}>
@@ -1854,6 +2276,7 @@ export function QuestionCard({
                 })}
                 {question.affectedNodeIds.map((id) => {
                   const node = nodesById.get(id);
+                  const displayLabel = node?.label ?? nodeLabels?.[id] ?? id;
                   if (onSelectNode) {
                     return (
                       <Pressable
@@ -1870,7 +2293,7 @@ export function QuestionCard({
                         }}
                       >
                         <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                          {node ? node.label : id}
+                          {displayLabel}
                         </Text>
                       </Pressable>
                     );
@@ -1886,7 +2309,7 @@ export function QuestionCard({
                       }}
                     >
                       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                        {node ? node.label : id}
+                        {displayLabel}
                       </Text>
                     </View>
                   );

@@ -855,6 +855,10 @@ export async function handleGetInbox(
       }
 
       const decById = new Map(branch.decisions.map((d) => [d.id, d]));
+      const nodeLabels: Record<string, string> = {};
+      for (const n of branch.architecture.nodes) {
+        nodeLabels[n.id] = n.label;
+      }
       const coveredByOpenQuestion = new Set<string>();
       for (const q of branch.questions) {
         const affectedDecisions = q.affectedDecisionIds
@@ -893,6 +897,7 @@ export async function handleGetInbox(
             agentId: resolvedAgentId,
             agentTitle: resolvedAgentTitle,
             agentContextPercent: resolvedAgentContextPercent,
+            nodeLabels,
             question: q,
             affectedDecisions,
           });
@@ -905,6 +910,7 @@ export async function handleGetInbox(
             agentId: resolvedAgentId,
             agentTitle: resolvedAgentTitle,
             agentContextPercent: resolvedAgentContextPercent,
+            nodeLabels,
             question: q,
             affectedDecisions,
           });
@@ -2537,6 +2543,7 @@ export async function handleStartGrill(
             startedByAgentTitle: target?.title,
           },
           nonGoals: [],
+          results: [],
           architecture: { nodes: [], edges: [] },
           decisions: [],
           questions: [],

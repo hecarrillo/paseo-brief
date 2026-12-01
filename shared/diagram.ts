@@ -57,12 +57,27 @@ function escapeMermaidEdgeLabel(raw: string): string {
     .trim();
 }
 
+export function normalizeMermaidFence(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^```mermaid\b/i.test(trimmed)) {
+    return trimmed;
+  }
+  const stripped = trimmed
+    .replace(/^```[a-zA-Z0-9_-]*\r?\n/, "")
+    .replace(/\r?\n```$/, "")
+    .trim();
+  if (!stripped) return null;
+  return `\`\`\`mermaid\n${stripped}\n\`\`\``;
+}
+
 export function buildMermaidSource(
   arch: ArchitectureMap,
   options?: {
     direction?: "LR" | "TD";
     questionNodeIds?: ReadonlySet<string>;
     selectedNodeId?: string | null;
+    nodeCompletionById?: ReadonlyMap<string, number | null>;
   },
 ): string | null {
   if (arch.nodes.length === 0) {
@@ -72,6 +87,19 @@ export function buildMermaidSource(
   const direction = options?.direction ?? (arch.nodes.length > 5 ? "TD" : "LR");
   const questionNodeIds = options?.questionNodeIds ?? new Set<string>();
   const selectedNodeId = options?.selectedNodeId ?? null;
+  const nodeCompletionById = options?.nodeCompletionById;
+
+  const formatNodeTitle = (node: ArchitectureNode): string => {
+    const pct =
+      nodeCompletionById !== undefined
+        ? nodeCompletionById.get(node.id)
+        : node.completionPercent ?? null;
+    const base = escapeMermaidNodeLabel(node.label);
+    if (typeof pct === "number") {
+      return `${base} (${pct}%)`;
+    }
+    return base;
+  };
 
   const idMap = new Map<string, string>();
   const usedIds = new Set<string>();
@@ -107,14 +135,14 @@ export function buildMermaidSource(
       lines.push(`  subgraph g_${groupIdx} [${title}]`);
       for (const node of nodes) {
         const mId = idMap.get(node.id) ?? safeId(node.id);
-        lines.push(`    ${mId}["${escapeMermaidNodeLabel(node.label)}"]`);
+        lines.push(`    ${mId}["${formatNodeTitle(node)}"]`);
       }
       lines.push("  end");
     }
   } else {
     for (const node of arch.nodes) {
       const mId = idMap.get(node.id) ?? safeId(node.id);
-      lines.push(`  ${mId}["${escapeMermaidNodeLabel(node.label)}"]`);
+      lines.push(`  ${mId}["${formatNodeTitle(node)}"]`);
     }
   }
 
@@ -169,6 +197,7 @@ export function buildMermaidMarkdown(
     direction?: "LR" | "TD";
     questionNodeIds?: ReadonlySet<string>;
     selectedNodeId?: string | null;
+    nodeCompletionById?: ReadonlyMap<string, number | null>;
   },
 ): string | null {
   const source = buildMermaidSource(arch, options);

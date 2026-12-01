@@ -11,6 +11,7 @@ import {
   type OpenQuestion,
   type ProofItem,
   type RepoBaseline,
+  type ResultCard,
 } from "../shared/schema";
 
 function escapeHtml(value: string): string {
@@ -225,6 +226,32 @@ function renderSvgDiagram(
   </div>`;
 }
 
+function renderResultCardsHtml(cards: ResultCard[]): string {
+  if (!cards || cards.length === 0) return "";
+  return `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:8px 0;">
+    ${cards
+      .map((c) => {
+        const toneColor =
+          c.tone === "good"
+            ? "#22c55e"
+            : c.tone === "warn"
+              ? "#f59e0b"
+              : c.tone === "bad"
+                ? "#ef4444"
+                : "var(--border)";
+        return `<div style="border:1px solid ${toneColor};border-left-width:3px;border-radius:8px;padding:10px;background:var(--surface2);">
+          <div class="row-between" style="gap:6px;margin-bottom:4px;">
+            <strong>${escapeHtml(c.title)}</strong>
+            ${c.metric ? `<span class="pill" style="border-color:${toneColor};">${escapeHtml(c.metric)}</span>` : ""}
+          </div>
+          <p class="small" style="margin:0 0 6px 0;">${escapeHtml(c.summary)}</p>
+          ${c.example ? `<pre style="margin:0;padding:6px 8px;border-radius:6px;background:var(--surface0);font-size:11px;overflow-x:auto;white-space:pre-wrap;"><code>${escapeHtml(c.example)}</code></pre>` : ""}
+        </div>`;
+      })
+      .join("")}
+  </div>`;
+}
+
 function renderQuestionAccordion(
   question: OpenQuestion,
   decisionsById: Map<string, Decision>,
@@ -283,6 +310,15 @@ function renderQuestionAccordion(
     <div class="acc-body">
       <p class="warn small">${escapeHtml(question.whyNow)}</p>
       <p>${escapeHtml(question.prompt)}</p>
+      ${renderResultCardsHtml(question.cards ?? [])}
+      ${
+        question.diagram
+          ? `<div style="margin:8px 0;border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--surface2);">
+              <div class="muted small" style="margin-bottom:4px;">Diagram</div>
+              <pre style="margin:0;overflow-x:auto;font-size:11px;"><code>${escapeHtml(question.diagram)}</code></pre>
+            </div>`
+          : ""
+      }
       ${commandsHtml}
       ${affectedHtml}
       ${optionsHtml ? `<div class="opt-list">${optionsHtml}</div>` : ""}
@@ -557,6 +593,7 @@ export function renderBriefHtml(params: {
           ${summary.openQuestions > 0 ? `<span class="pill pill-needs_call">${summary.openQuestions} open</span>` : ""}
           ${summary.needsCallDecisions > 0 ? `<span class="pill pill-needs_call">${summary.needsCallDecisions} call</span>` : ""}
           ${summary.driftedDecisions > 0 ? `<span class="pill pill-drifted">${summary.driftedDecisions} drift</span>` : ""}
+          ${typeof summary.completionPercent === "number" ? `<span class="pill pill-built">${summary.completionPercent}% complete</span>` : ""}
           <span class="pill pill-built">${summary.builtDecisions}/${summary.totalActiveDecisions} built</span>
           ${git.commitsSinceUpdate > 0 ? `<span class="pill pill-needs_call">${git.commitsSinceUpdate} commits behind</span>` : ""}
           ${git.dirtyFilesCount > 0 ? `<span class="pill pill-needs_call">${git.dirtyFilesCount} uncommitted</span>` : ""}
@@ -580,6 +617,15 @@ export function renderBriefHtml(params: {
     }
 
     ${renderLatestUpdates(branch.updates ?? [])}
+
+    ${
+      (branch.results?.length ?? 0) > 0
+        ? `<section class="block card">
+            <h2 style="margin-bottom:8px;">Key results &amp; findings</h2>
+            ${renderResultCardsHtml(branch.results ?? [])}
+          </section>`
+        : ""
+    }
 
     <section class="block card">
       <div class="row-between" style="margin-bottom:8px">

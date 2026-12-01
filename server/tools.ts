@@ -19,6 +19,7 @@ import {
   questionKindSchema,
   questionOptionSchema,
   repoInvariantSchema,
+  resultCardSchema,
   type ArchitectureEdge,
   type ArchitectureNode,
   type BranchBrief,
@@ -34,6 +35,7 @@ import {
   validateArchitecture,
   validateDecisions,
   validateQuestion,
+  validateResultCards,
   validateShortLabel,
   validateSteText,
 } from "../shared/validation";
@@ -53,12 +55,12 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "SHARED BRIEF CONTRACT (common shared language with the human):",
   "- Treat the workspace Shared Brief (`brief_get`) as the ONLY context the human holds for this worktree.",
   "- Never assume the human read earlier chat updates or recalls details across worktrees.",
-  "- Update the Shared Brief as needed (`brief_update_branch`, `brief_update_decision`, `brief_update_repo_baseline`) so the diagram, locked decisions, latest updates, impact summary, stage (`planning` | `building` | `ready_to_test` | `done`), and proofs stay true.",
+  "- Update the Shared Brief as needed (`brief_update_branch`, `brief_update_decision`, `brief_update_repo_baseline`) so the diagram, per-part completion %, proof it works, results/findings cards, latest updates, impact summary, and stage (`planning` | `building` | `ready_to_test` | `done`) stay true.",
+  "- On every changed/added architecture node (`architecture.upsertNodes`), set `completionPercent` (0-100), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). Use top-level `results[]` cards for benchmark scores, eval findings, or concrete bug examples (with `metric`, `tone`, `summary`, `example`, and `nodeId`).",
   "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
-  "- Attach real proof when marking decisions `built` or verifying architecture parts. For UI or visual work, save screenshots in `.brief/proofs/` and attach them via `proof` (`kind: \"screenshot\"`, `path` or `imagePath`) on the relevant decisions AND architecture nodes.",
   "- When running a grill-me session, run every round through the Shared Brief so the user stays on the diagram view: map the architecture first via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` anchored to diagram `affectedNodeIds` (1-line chat pointer), update the diagram and `agreed` decisions after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
   "- Never rewrite locked decision title, text, or rationale directly. Call `brief_ask_question` to propose a change (answering unlocks one rewrite), or mark the old decision `superseded` and add a new decision after user approval.",
-  "- Whenever you are waiting on the human OR finishing work that leaves manual follow-up steps for the human (design/schema fork, PR merge approval, deploy/flag/migration sign-off, backfill/--apply commands, or manual QA/actions), you MUST call `brief_ask_question` first (use `kind: \"approval\"` or `kind: \"action\"` and attach runnable snippets in `commands: [{ label, command }]`). NEVER write \"Waiting on you\" or dump follow-up commands only in chat without an open card on the Shared Brief. Keep the chat reply to one short line.",
+  "- Whenever you are waiting on the human OR finishing work that leaves manual follow-up steps for the human (design/schema fork, PR merge approval, deploy/flag/migration sign-off, backfill/--apply commands, or manual QA/actions), you MUST call `brief_ask_question` first (use `kind: \"approval\"` or `kind: \"action\"`, attach runnable snippets in `commands[]`, attach concrete findings/examples in `cards[]` so the user does not have to open external files, and attach a focused Mermaid `diagram` whenever visualizing a bug flow, option tradeoff, or sequence clarifies the call). NEVER write \"Waiting on you\" or dump follow-up commands only in chat without an open card on the Shared Brief. Keep the chat reply to one short line.",
   "- If the user answers an open question in chat or the fork disappears, call `brief_close_question` so the card closes.",
   `- ASD-STE100 standard (enforced by tools): active voice, simple tenses, one idea per sentence, max ${STE_LIMITS.maxSentenceWords} words per sentence, max ${STE_LIMITS.maxNodeRoleWords} words per node role, max ${STE_LIMITS.maxSummarySentences} sentences for summary/decision, max ${STE_LIMITS.maxNodes} diagram nodes, no invented shorthand labels.`,
 ].join("\n");
@@ -69,11 +71,22 @@ const architectureNodeInputSchema = z.object({
   role: z.string().min(1),
   layer: z.string().optional(),
   status: nodeStatusSchema.optional(),
+  completionPercent: z
+    .number()
+    .int()
+    .min(0)
+    .max(100)
+    .optional()
+    .describe("Completion percentage (0-100) for this architecture part"),
+  verifiedSummary: z
+    .string()
+    .optional()
+    .describe("1-2 short sentences proving what works for this part (e.g. tests, dry-run, live check)"),
   files: z.array(z.string()).optional(),
   proof: z
     .array(proofItemSchema)
     .optional()
-    .describe("Proofs for this architecture part, including screenshots in .brief/proofs/"),
+    .describe("Proofs for this architecture part, including tests, checks, and screenshots in .brief/proofs/"),
 });
 
 const decisionInputSchema = z.object({
@@ -289,6 +302,10 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .optional()
         .describe("Track a brief-native grill-me session: active | ready_to_lock | completed"),
       nonGoals: z.array(z.string()).optional().describe("Out-of-scope items"),
+      results: z
+        .array(resultCardSchema)
+        .optional()
+        .describe("Key result/finding cards (eval scores, bug examples, dry-run metrics) shown prominently on the Brief. Each card supports title, metric, tone (neutral|good|warn|bad), summary, concrete example snippet, and optional nodeId linking to the diagram."),
       architecture: z
         .object({
           summary: z.string().optional(),
@@ -381,6 +398,8 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           role: item.role,
           layer: item.layer ?? prev?.layer,
           status: item.status ?? prev?.status ?? "unchanged",
+          completionPercent: item.completionPercent ?? prev?.completionPercent,
+          verifiedSummary: item.verifiedSummary ?? prev?.verifiedSummary,
           files: item.files ?? prev?.files ?? [],
           proof: item.proof ?? prev?.proof ?? [],
         });
@@ -575,6 +594,11 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             ...validateDecisions(touchedDecisions, new Set(nodes.map((n) => n.id))),
           );
         }
+        if (input.results && input.results.length > 0) {
+          validationErrors.push(
+            ...validateResultCards("results", input.results, new Set(nodes.map((n) => n.id)), 12),
+          );
+        }
 
         if (validationErrors.length > 0) {
           return {
@@ -695,6 +719,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           stage: input.stage ?? existing?.stage,
           grillSession: nextGrillSession,
           nonGoals: input.nonGoals ?? existing?.nonGoals ?? [],
+          results: input.results ?? existing?.results ?? [],
           architecture: {
             summary: input.architecture?.summary ?? existing?.architecture.summary,
             nodes,
@@ -974,6 +999,14 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .array(questionCommandSchema)
         .optional()
         .describe("Optional runnable shell commands for kind=action or kind=approval (e.g. backfill, migration, deploy). Rendered as copyable code blocks."),
+      cards: z
+        .array(resultCardSchema)
+        .optional()
+        .describe("Optional findings/results/example cards shown right inside this prompt so the user sees concrete numbers, bugs, and examples without opening external files. Each card can link to a diagram nodeId."),
+      diagram: z
+        .string()
+        .optional()
+        .describe("Optional Mermaid diagram (e.g. flowchart LR or sequenceDiagram) rendered right inside this prompt to visualize the bug, finding, or option comparison."),
       flagDecisionsNeedsCall: z
         .boolean()
         .optional()
@@ -1012,6 +1045,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           title: paths.branchName,
           summary: "Active worktree branch brief.",
           nonGoals: [],
+          results: [],
           architecture: { nodes: [], edges: [] },
           decisions: [],
           questions: [],
@@ -1042,6 +1076,8 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           affectedNodeIds: input.affectedNodeIds,
           options: input.options,
           commands: input.commands ?? [],
+          cards: input.cards ?? [],
+          diagram: input.diagram?.trim() || undefined,
           status: "open",
           askedByAgentId: agent.id,
           askedByAgentTitle: actor,

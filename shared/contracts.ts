@@ -77,6 +77,7 @@ export const inboxQuestionItemSchema = z.object({
   agentId: z.string().nullable(),
   agentTitle: z.string().nullable(),
   agentContextPercent: z.number().int().min(0).max(100).nullable().optional(),
+  nodeLabels: z.record(z.string(), z.string()).optional(),
   question: openQuestionSchema,
   affectedDecisions: z.array(decisionSchema),
 });

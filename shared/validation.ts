@@ -3,6 +3,7 @@ import type {
   ArchitectureNode,
   Decision,
   OpenQuestion,
+  ResultCard,
 } from "./schema";
 
 export const STE_LIMITS = {
@@ -101,6 +102,14 @@ export function validateArchitecture(
         maxWordsPerSentence: STE_LIMITS.maxNodeRoleWords,
       }),
     );
+    if (node.verifiedSummary) {
+      errors.push(
+        ...validateSteText(`node "${node.id}" verifiedSummary`, node.verifiedSummary, {
+          maxSentences: 2,
+          maxWordsPerSentence: 25,
+        }),
+      );
+    }
   }
 
   for (const edge of edges) {
@@ -157,10 +166,46 @@ export function validateDecisions(
   return errors;
 }
 
+export function validateResultCards(
+  field: string,
+  cards: readonly ResultCard[],
+  validNodeIds: ReadonlySet<string>,
+  maxCards = 12,
+): string[] {
+  const errors: string[] = [];
+  if (cards.length > maxCards) {
+    errors.push(`${field}: ${cards.length} cards exceeds max ${maxCards}.`);
+  }
+  for (let i = 0; i < cards.length; i += 1) {
+    const card = cards[i];
+    const label = `${field}[${i}] ("${card.title}")`;
+    if (card.title.trim().length > 90) {
+      errors.push(`${label}: title exceeds 90 chars.`);
+    }
+    if (card.metric && card.metric.trim().length > 48) {
+      errors.push(`${label}: metric exceeds 48 chars.`);
+    }
+    if (card.summary.trim().length > 320) {
+      errors.push(`${label}: summary exceeds 320 chars (keep it concise).`);
+    }
+    if (card.nodeId && validNodeIds.size > 0 && !validNodeIds.has(card.nodeId)) {
+      errors.push(`${label}: unknown nodeId "${card.nodeId}".`);
+    }
+  }
+  return errors;
+}
+
 export function validateQuestion(
   question: Pick<
     OpenQuestion,
-    "id" | "title" | "prompt" | "whyNow" | "affectedDecisionIds" | "affectedNodeIds" | "options"
+    | "id"
+    | "title"
+    | "prompt"
+    | "whyNow"
+    | "affectedDecisionIds"
+    | "affectedNodeIds"
+    | "options"
+    | "cards"
   >,
   validDecisionIds: ReadonlySet<string>,
   validNodeIds: ReadonlySet<string>,
@@ -218,6 +263,12 @@ export function validateQuestion(
         }),
       );
     }
+  }
+
+  if (question.cards && question.cards.length > 0) {
+    errors.push(
+      ...validateResultCards(`question "${question.id}" cards`, question.cards, validNodeIds, 8),
+    );
   }
 
   return errors;

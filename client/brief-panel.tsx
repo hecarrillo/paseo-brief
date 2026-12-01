@@ -38,8 +38,10 @@ import {
   GrillSessionBanner,
   LatestUpdatesSection,
   Pill,
+  ProgressBar,
   ProjectSubagentsStrip,
   QuestionCard,
+  ResultCardGrid,
 } from "./components";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
 
@@ -76,6 +78,7 @@ export function BriefPanel({
   const [batchGeneralNote, setBatchGeneralNote] = useState("");
   const [showNonGoals, setShowNonGoals] = useState(false);
   const [showResolved, setShowResolved] = useState(false);
+  const [showDecisions, setShowDecisions] = useState(false);
   const [showInvariants, setShowInvariants] = useState(false);
   const [showGlossary, setShowGlossary] = useState(false);
   const [syncPendingSince, setSyncPendingSince] = useState<string | null>(null);
@@ -870,15 +873,36 @@ export function BriefPanel({
                   {(summary?.driftedDecisions ?? 0) > 0 && (
                     <Pill label={`${summary?.driftedDecisions} drift`} color={theme.colors.statusDanger} />
                   )}
-                  <Pill
-                    label={`${summary?.builtDecisions ?? 0}/${summary?.totalActiveDecisions ?? 0} built`}
-                    color={
-                      (summary?.totalActiveDecisions ?? 0) > 0 &&
-                      summary?.builtDecisions === summary?.totalActiveDecisions
-                        ? theme.colors.statusSuccess
-                        : theme.colors.foregroundMuted
-                    }
-                  />
+                  {typeof summary?.completionPercent === "number" ? (
+                    <Pill
+                      label={`${summary.completionPercent}% complete`}
+                      color={
+                        summary.completionPercent === 100
+                          ? theme.colors.statusSuccess
+                          : theme.colors.accent
+                      }
+                    />
+                  ) : (
+                    <Pill
+                      label={`${summary?.builtDecisions ?? 0}/${summary?.totalActiveDecisions ?? 0} built`}
+                      color={
+                        (summary?.totalActiveDecisions ?? 0) > 0 &&
+                        summary?.builtDecisions === summary?.totalActiveDecisions
+                          ? theme.colors.statusSuccess
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                  )}
+                  {(summary?.totalActivePartsCount ?? 0) > 0 && (
+                    <Pill
+                      label={`${summary?.provenPartsCount ?? 0}/${summary?.totalActivePartsCount ?? 0} proven`}
+                      color={
+                        summary?.provenPartsCount === summary?.totalActivePartsCount
+                          ? theme.colors.statusSuccess
+                          : theme.colors.statusWarning
+                      }
+                    />
+                  )}
                   {branch.stage === "done" ? (
                     <Pressable
                       disabled={stageMutation.isPending}
@@ -945,6 +969,32 @@ export function BriefPanel({
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 18 }}>
                 {branch.impactSummary ?? branch.summary}
               </Text>
+              {typeof summary?.completionPercent === "number" && (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
+                  <ProgressBar
+                    percent={summary.completionPercent}
+                    color={
+                      summary.completionPercent === 100
+                        ? theme.colors.statusSuccess
+                        : theme.colors.accent
+                    }
+                    height={5}
+                    theme={theme}
+                  />
+                  <Text
+                    style={{
+                      color:
+                        summary.completionPercent === 100
+                          ? theme.colors.statusSuccess
+                          : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {summary.completionPercent}%
+                  </Text>
+                </View>
+              )}
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
                 Updated {formatShortTime(branch.updatedAt)}
                 {branch.updatedByAgentTitle ? ` by ${branch.updatedByAgentTitle}` : ""}
@@ -1003,6 +1053,22 @@ export function BriefPanel({
               />
             )}
 
+            {/* Key Results & Findings Cards (above diagram when populated) */}
+            {(branch.results?.length ?? 0) > 0 && (
+              <View style={{ gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
+                  Key results &amp; findings ({branch.results.length})
+                </Text>
+                <ResultCardGrid
+                  cards={branch.results}
+                  nodesById={branchNodesById}
+                  onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
+                  theme={theme}
+                  compact={layout.compact}
+                />
+              </View>
+            )}
+
             {/* DIAGRAM FIRST + EXPANDABLE ARCHITECTURE PARTS */}
             <DiagramSection
               workspaceId={workspaceId}
@@ -1016,6 +1082,7 @@ export function BriefPanel({
               onToggleExpandNode={setExpandedNodeId}
               onFilterByNode={setFilterNodeId}
               onJumpDecision={(decisionId) => {
+                setShowDecisions(true);
                 setDecisionFilter("all");
                 setExpandedDecisionId(decisionId);
               }}
@@ -1046,125 +1113,158 @@ export function BriefPanel({
             {/* During Grill-me, render current round questions directly beneath the diagram */}
             {isGrillOpen && renderQuestionsBlock()}
 
-            {/* Locked Decisions */}
-            <View style={{ gap: 8 }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: 6,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
-                    Decisions ({filteredDecisions.length})
-                  </Text>
-                  {filterNodeId && (
+            {/* Locked Decisions (collapsed by default unless drifted/needs_call or expanded by user) */}
+            {branch.decisions.length > 0 && (() => {
+              const hasAttentionDecisions =
+                (summary?.needsCallDecisions ?? 0) > 0 || (summary?.driftedDecisions ?? 0) > 0;
+              const decisionsVisible =
+                showDecisions || hasAttentionDecisions || Boolean(filterNodeId);
+              return (
+                <View style={{ gap: 8 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 6,
+                    }}
+                  >
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => setFilterNodeId(null)}
-                      style={{
-                        paddingHorizontal: 7,
-                        paddingVertical: 2,
-                        borderRadius: 6,
-                        backgroundColor: theme.colors.surface2,
-                      }}
+                      onPress={() => setShowDecisions((prev) => !prev)}
+                      style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
                     >
-                      <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                        {branchNodesById.get(filterNodeId)?.label ?? filterNodeId} ×
-                      </Text>
-                    </Pressable>
-                  )}
-                </View>
-
-                <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-                  {(
-                    [
-                      ["all", "All"],
-                      ["needs_call", "Call"],
-                      ["drifted", "Drift"],
-                      ["agreed", "Agreed"],
-                      ["built", "Built"],
-                    ] as const
-                  ).map(([key, label]) => {
-                    const active = decisionFilter === key;
-                    return (
-                      <Pressable
-                        key={key}
-                        accessibilityRole="button"
-                        onPress={() => setDecisionFilter(key)}
+                      <Icon
+                        name={decisionsVisible ? "ChevronDown" : "ChevronRight"}
+                        size={13}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 3,
-                          borderRadius: 999,
-                          backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
-                          borderWidth: 1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          color: decisionsVisible
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                          fontSize: 13,
+                          fontWeight: "700",
                         }}
                       >
-                        <Text
-                          style={{
-                            color: active
-                              ? theme.colors.accentForeground
-                              : theme.colors.foregroundMuted,
-                            fontSize: 11,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {label}
+                        Decisions ({summary?.builtDecisions ?? 0}/{summary?.totalActiveDecisions ?? branch.decisions.length} built)
+                      </Text>
+                      {!decisionsVisible && (summary?.needsCallDecisions ?? 0) === 0 && (summary?.driftedDecisions ?? 0) === 0 && (
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                          · click to view
+                        </Text>
+                      )}
+                    </Pressable>
+                    {filterNodeId && (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setFilterNodeId(null)}
+                        style={{
+                          paddingHorizontal: 7,
+                          paddingVertical: 2,
+                          borderRadius: 6,
+                          backgroundColor: theme.colors.surface2,
+                        }}
+                      >
+                        <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                          {branchNodesById.get(filterNodeId)?.label ?? filterNodeId} ×
                         </Text>
                       </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
+                    )}
 
-              {filteredDecisions.length > 0 ? (
-                <View style={{ gap: 6 }}>
-                  {filteredDecisions.map((decision) => (
-                    <DecisionRow
-                      key={decision.id}
-                      workspaceId={workspaceId}
-                      decision={decision}
-                      nodesById={branchNodesById}
-                      theme={theme}
-                      compact={layout.compact}
-                      expanded={expandedDecisionId === decision.id}
-                      isNewSinceSeen={Boolean(
-                        priorSeenRef.current && decision.updatedAt > priorSeenRef.current,
-                      )}
-                      queuedNote={queuedDecisions[decision.id]}
-                      onToggle={() =>
-                        setExpandedDecisionId((prev) =>
-                          prev === decision.id ? null : decision.id,
-                        )
-                      }
-                      updating={decisionStatusMutation.isPending || batchMutation.isPending}
-                      onSendNote={(payload) => decisionStatusMutation.mutate(payload)}
-                      onQueueNote={(item) => {
-                        setQueuedDecisions((prev) => ({ ...prev, [item.decisionId]: item }));
-                        toast.show(`Added ${item.decisionId} note to batch.`, { variant: "info" });
-                      }}
-                      onRemoveQueuedNote={(decisionId) =>
-                        setQueuedDecisions((prev) => {
-                          const next = { ...prev };
-                          delete next[decisionId];
-                          return next;
-                        })
-                      }
-                      onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
-                      onPreviewImage={setLightboxImage}
-                    />
-                  ))}
+                    {decisionsVisible && (
+                      <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
+                        {(
+                          [
+                            ["all", "All"],
+                            ["needs_call", "Call"],
+                            ["drifted", "Drift"],
+                            ["agreed", "Agreed"],
+                            ["built", "Built"],
+                          ] as const
+                        ).map(([key, label]) => {
+                          const active = decisionFilter === key;
+                          return (
+                            <Pressable
+                              key={key}
+                              accessibilityRole="button"
+                              onPress={() => setDecisionFilter(key)}
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 3,
+                                borderRadius: 999,
+                                backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+                                borderWidth: 1,
+                                borderColor: active ? theme.colors.accent : theme.colors.border,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  color: active
+                                    ? theme.colors.accentForeground
+                                    : theme.colors.foregroundMuted,
+                                  fontSize: 11,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    )}
+                  </View>
+
+                  {decisionsVisible &&
+                    (filteredDecisions.length > 0 ? (
+                      <View style={{ gap: 6 }}>
+                        {filteredDecisions.map((decision) => (
+                          <DecisionRow
+                            key={decision.id}
+                            workspaceId={workspaceId}
+                            decision={decision}
+                            nodesById={branchNodesById}
+                            theme={theme}
+                            compact={layout.compact}
+                            expanded={expandedDecisionId === decision.id}
+                            isNewSinceSeen={Boolean(
+                              priorSeenRef.current && decision.updatedAt > priorSeenRef.current,
+                            )}
+                            queuedNote={queuedDecisions[decision.id]}
+                            onToggle={() =>
+                              setExpandedDecisionId((prev) =>
+                                prev === decision.id ? null : decision.id,
+                              )
+                            }
+                            updating={decisionStatusMutation.isPending || batchMutation.isPending}
+                            onSendNote={(payload) => decisionStatusMutation.mutate(payload)}
+                            onQueueNote={(item) => {
+                              setQueuedDecisions((prev) => ({ ...prev, [item.decisionId]: item }));
+                              toast.show(`Added ${item.decisionId} note to batch.`, { variant: "info" });
+                            }}
+                            onRemoveQueuedNote={(decisionId) =>
+                              setQueuedDecisions((prev) => {
+                                const next = { ...prev };
+                                delete next[decisionId];
+                                return next;
+                              })
+                            }
+                            onSelectNode={(nodeId) => setExpandedNodeId(nodeId)}
+                            onPreviewImage={setLightboxImage}
+                          />
+                        ))}
+                      </View>
+                    ) : (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                        No decisions match this filter.
+                      </Text>
+                    ))}
                 </View>
-              ) : (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  No decisions match this filter.
-                </Text>
-              )}
-            </View>
+              );
+            })()}
 
             {/* Latest Updates Feed (below decisions during Grill-me to keep diagram + round questions at top) */}
             {isGrillOpen && (
