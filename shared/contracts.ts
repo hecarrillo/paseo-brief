@@ -6,10 +6,12 @@ import {
   decisionSchema,
   decisionStatusSchema,
   gitBriefStateSchema,
+  grillSessionSchema,
   grillSessionStatusSchema,
   openQuestionSchema,
   projectStageSchema,
   repoBaselineSchema,
+  resultCardSchema,
 } from "./schema";
 
 export const inboxAgentRefSchema = z.object({
@@ -94,6 +96,22 @@ export const inboxPendingDecisionSchema = z.object({
 });
 export type InboxPendingDecision = z.infer<typeof inboxPendingDecisionSchema>;
 
+export const inboxReadyGrillSchema = z.object({
+  workspaceId: z.string(),
+  workspaceName: z.string(),
+  repoName: z.string(),
+  branchName: z.string(),
+  projectTitle: z.string(),
+  agentId: z.string().nullable(),
+  agentTitle: z.string().nullable(),
+  agentContextPercent: z.number().int().min(0).max(100).nullable().optional(),
+  grill: grillSessionSchema,
+  settledDecisionsCount: z.number().int().nonnegative(),
+  nodesCount: z.number().int().nonnegative(),
+  results: z.array(resultCardSchema).default([]),
+});
+export type InboxReadyGrill = z.infer<typeof inboxReadyGrillSchema>;
+
 export const projectDeliveryStatusSchema = z.enum([
   "needs_input",
   "blocked",
@@ -121,6 +139,7 @@ export const inboxProjectItemSchema = z.object({
   activeAgentTitles: z.array(z.string()),
   primaryAgentId: z.string().nullable(),
   primaryAgentTitle: z.string().nullable(),
+  primaryAgentContextPercent: z.number().int().min(0).max(100).nullable().optional(),
   agents: z.array(inboxAgentRefSchema),
   subagents: z.array(projectSubagentRefSchema).default([]),
   childWorkspaces: z.array(inboxChildWorkspaceSchema).default([]),
@@ -170,6 +189,7 @@ export const getInboxRpc = defineRpc({
   output: z.object({
     projects: z.array(inboxProjectItemSchema),
     openQuestions: z.array(inboxQuestionItemSchema),
+    readyGrills: z.array(inboxReadyGrillSchema).default([]),
     pendingDecisions: z.array(inboxPendingDecisionSchema),
     failedDeliveries: z.array(inboxQuestionItemSchema),
     attentionWorkspaces: z.array(inboxAttentionWorkspaceSchema),
@@ -363,12 +383,15 @@ export const completeGrillRpc = defineRpc({
     cancel: z.boolean().default(false),
     note: z.string().optional(),
     agentId: z.string().optional(),
+    compactBeforeSend: z.boolean().default(false),
+    compactThresholdPercent: z.number().int().min(1).max(99).default(25),
   }),
   output: z.object({
     brief: workspaceBriefPayloadSchema,
     sent: z.boolean(),
     agentId: z.string().nullable(),
     message: z.string(),
+    compacted: z.boolean().optional(),
   }),
 });
 

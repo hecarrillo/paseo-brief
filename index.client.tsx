@@ -28,7 +28,11 @@ function BriefInboxSidebarItem({
   const openCount =
     data?.totalWaiting ??
     Object.values(data?.summaries ?? {}).reduce(
-      (acc, s) => acc + Math.max(s.openQuestions, s.needsCallDecisions) + s.failedDeliveries,
+      (acc, s) =>
+        acc +
+        Math.max(s.openQuestions, s.needsCallDecisions) +
+        s.failedDeliveries +
+        (s.grillReadyToLock ? 1 : 0),
       0,
     );
 

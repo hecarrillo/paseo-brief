@@ -1977,6 +1977,12 @@ export function QuestionCard({
   const [diagramOpen, setDiagramOpen] = useState(true);
 
   useEffect(() => {
+    if (queuedAnswer?.optionId) {
+      setSelectedOptionId(queuedAnswer.optionId);
+    }
+  }, [queuedAnswer?.optionId]);
+
+  useEffect(() => {
     return subscribeImagePaste(expanded && noteFocused, (pasted) => {
       setAttachedImages((prev) => [...prev, ...pasted].slice(0, 6));
     });
@@ -2027,9 +2033,11 @@ export function QuestionCard({
   const isFailedDelivery = question.status === "answered" && question.deliveryStatus === "failed";
   const borderColor = isFailedDelivery
     ? theme.colors.statusDanger
-    : isOpen
-      ? theme.colors.statusWarning
-      : theme.colors.border;
+    : queuedAnswer
+      ? theme.colors.accent
+      : isOpen
+        ? theme.colors.statusWarning
+        : theme.colors.border;
 
   return (
     <View
@@ -2099,6 +2107,20 @@ export function QuestionCard({
         {workspaceHeader && (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
             {workspaceHeader} · asked {formatShortTime(question.askedAt)}
+          </Text>
+        )}
+        {!expanded && queuedAnswer && (
+          <Text numberOfLines={1} style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+            Queued:{" "}
+            {[
+              queuedAnswer.optionLabel,
+              queuedAnswer.note,
+              queuedAnswer.images && queuedAnswer.images.length > 0
+                ? `${queuedAnswer.images.length} image${queuedAnswer.images.length === 1 ? "" : "s"}`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" — ")}
           </Text>
         )}
       </Pressable>

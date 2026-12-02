@@ -51,6 +51,7 @@ export function BatchSendBar({
   compactBeforeSend,
   onToggleCompactBeforeSend,
   sending,
+  embedded = false,
   theme,
   compact,
 }: {
@@ -71,6 +72,7 @@ export function BatchSendBar({
   compactBeforeSend: boolean;
   onToggleCompactBeforeSend: (next: boolean) => void;
   sending: boolean;
+  embedded?: boolean;
   theme: Theme;
   compact: boolean;
 }) {
@@ -107,10 +109,10 @@ export function BatchSendBar({
   return (
     <View
       style={{
-        backgroundColor: theme.colors.surface1,
+        backgroundColor: embedded ? theme.colors.surface2 : theme.colors.surface1,
         borderTopWidth: 1,
         borderTopColor: theme.colors.accent,
-        paddingHorizontal: compact ? 12 : 18,
+        paddingHorizontal: embedded ? (compact ? 10 : 12) : compact ? 12 : 18,
         paddingVertical: 10,
         gap: 10,
       }}

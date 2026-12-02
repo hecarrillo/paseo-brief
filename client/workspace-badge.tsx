@@ -56,6 +56,17 @@ export function BriefWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItem
     );
   }
 
+  if (summary.grillReadyToLock) {
+    return (
+      <WorkspaceRowBadge
+        icon="Flame"
+        label="lock"
+        tone="warning"
+        accessibilityLabel="Grill-me session ready to lock"
+      />
+    );
+  }
+
   if (summary.driftedDecisions > 0) {
     return (
       <WorkspaceRowBadge

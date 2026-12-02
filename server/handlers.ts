@@ -17,6 +17,7 @@ import type {
   InboxPendingDecision,
   InboxProjectItem,
   InboxQuestionItem,
+  InboxReadyGrill,
   listBriefSummariesRpc,
   markSeenRpc,
   openHtmlRpc,
@@ -580,7 +581,8 @@ export async function handleListSummaries(
             const dirKey = path.resolve(workspace.workspaceDirectory);
             const waiting =
               Math.max(summary.openQuestions, summary.needsCallDecisions) +
-              summary.failedDeliveries;
+              summary.failedDeliveries +
+              (summary.grillReadyToLock ? 1 : 0);
             waitingByDir.set(dirKey, Math.max(waitingByDir.get(dirKey) ?? 0, waiting));
           }
         }
@@ -711,6 +713,7 @@ export async function handleGetInbox(
 
   const projects: InboxProjectItem[] = [];
   const openQuestions: InboxQuestionItem[] = [];
+  const readyGrills: InboxReadyGrill[] = [];
   const pendingDecisions: InboxPendingDecision[] = [];
   const failedDeliveries: InboxQuestionItem[] = [];
   const attentionWorkspaces: InboxAttentionWorkspace[] = [];
@@ -982,6 +985,46 @@ export async function handleGetInbox(
           if (!pendingItemSummary) {
             pendingItemSummary = `Drifted (${dec.id}): ${dec.title}`;
           }
+        }
+      }
+
+      if (branch.grillSession?.status === "ready_to_lock") {
+        const grill = branch.grillSession;
+        const grillAgent = grill.startedByAgentId
+          ? wsAgentsById.get(grill.startedByAgentId)
+          : undefined;
+        const fallbackAgent = primaryAgent
+          ? wsAgentsById.get(primaryAgent.id)
+          : wsAgents.find(
+              (e) =>
+                !e.agent.background &&
+                !(e.agent.title?.startsWith("[Advisor]") ?? false) &&
+                e.agent.labels?.["brief/readonly"] !== "true",
+            )?.agent;
+        const resolvedGrillAgent = grillAgent ?? fallbackAgent;
+        const settledDecisionsCount = branch.decisions.filter(
+          (d) => d.status === "agreed" || d.status === "built",
+        ).length;
+        readyGrills.push({
+          workspaceId: workspace.id,
+          workspaceName,
+          repoName,
+          branchName,
+          projectTitle: branch.title,
+          agentId: resolvedGrillAgent?.id ?? primaryAgent?.id ?? null,
+          agentTitle:
+            resolvedGrillAgent?.title?.trim() ??
+            grill.startedByAgentTitle ??
+            primaryAgent?.title ??
+            null,
+          agentContextPercent: getAgentContextPercent(resolvedGrillAgent),
+          grill,
+          settledDecisionsCount,
+          nodesCount: branch.architecture.nodes.length,
+          results: branch.results ?? [],
+        });
+        if (!pendingItemSummary) {
+          pendingItemSummary = `Grill Round ${grill.round} ready to lock`;
         }
       }
     }
@@ -1312,6 +1355,12 @@ export async function handleGetInbox(
 
     const mergedAgents = Array.from(mergedAgentsById.values()).slice(0, 6);
     const primaryAgent = root.primaryAgent ?? mergedAgents[0] ?? null;
+    const primaryAgentObj = primaryAgent
+      ? root.wsAgents.find((e) => e.agent.id === primaryAgent.id)?.agent ??
+        agentEntries.find((e) => e.agent.id === primaryAgent.id)?.agent ??
+        null
+      : null;
+    const primaryAgentContextPercent = getAgentContextPercent(primaryAgentObj);
 
     // Collect every delegated subagent belonging to this project (same workspace, rolled-up
     // child worktrees, or spawned within the same repo/project by one of this project's main agents).
@@ -1351,6 +1400,7 @@ export async function handleGetInbox(
       activeAgentTitles,
       primaryAgentId: primaryAgent?.id ?? null,
       primaryAgentTitle: primaryAgent?.title ?? null,
+      primaryAgentContextPercent,
       agents: mergedAgents,
       subagents: projectSubagents,
       childWorkspaces,
@@ -1384,6 +1434,7 @@ export async function handleGetInbox(
   }
 
   openQuestions.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
+  readyGrills.sort((a, b) => a.grill.startedAt.localeCompare(b.grill.startedAt));
   pendingDecisions.sort((a, b) => {
     const prioA = a.decision.status === "needs_call" ? 0 : 1;
     const prioB = b.decision.status === "needs_call" ? 0 : 1;
@@ -1410,7 +1461,14 @@ export async function handleGetInbox(
     return scoreB - scoreA;
   });
 
-  return { projects, openQuestions, pendingDecisions, failedDeliveries, attentionWorkspaces };
+  return {
+    projects,
+    openQuestions,
+    readyGrills,
+    pendingDecisions,
+    failedDeliveries,
+    attentionWorkspaces,
+  };
 }
 
 export async function handleSetProjectStage(
@@ -2737,40 +2795,73 @@ export async function handleCompleteGrill(
 
   let sent = false;
   let notifiedAgentId: string | null = null;
+  let compacted = false;
   let message = input.cancel
     ? "Ended grill-me session."
     : "Shared understanding confirmed and locked.";
 
   if (!input.cancel || note) {
-    const target = await pickWorkspaceBuilderAgent(
+    const resolved = await resolveTargetAgentForReply(
       paseo,
       input.workspaceId,
+      cwd,
       state.preferredAgentId,
     );
-    if (!target) {
+    const targetId = resolved.id;
+    let targetTitle = "the agent";
+    if (targetId) {
+      try {
+        const listed = await paseo.agents.list();
+        const found = listed.entries.find((e) => e.agent.id === targetId)?.agent;
+        if (found) {
+          targetTitle = found.title?.trim() || found.provider;
+        }
+      } catch {
+        // Keep generic title if listing fails.
+      }
+    }
+
+    if (!targetId) {
       message = input.cancel
         ? "Ended grill-me session."
         : "Grill-me locked in Brief, but no workspace agent was found to notify.";
     } else {
+      let compactHintLine: string | null = null;
+      if (!input.cancel && input.compactBeforeSend) {
+        const compactRes = await maybeCompactAgentBeforeSend(
+          paseo,
+          targetId,
+          input.compactThresholdPercent ?? 25,
+        );
+        if (compactRes.compacted) {
+          compacted = true;
+          compactHintLine = `Context was just compacted (was ${compactRes.percent}%). Call brief_get if you need the full Shared Brief before acting.`;
+        }
+      }
+
       const promptLines = input.cancel
         ? [
             `Grill-me session on the Shared Brief was ended by the user.${note ? ` Note: ${note}` : ""}`,
           ]
         : [
+            ...(compactHintLine ? [compactHintLine, ""] : []),
             `Shared understanding confirmed on the Shared Brief (grill-with-docs session complete after Round ${state.round}).`,
             note ? `Final note: ${note}` : null,
             input.startBuilding
               ? "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then start implementation. Keep the Shared Brief updated with delivery stages and proofs as you build."
               : "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"planning\"`), then pause before writing code until I say go.",
-          ].filter(Boolean);
+          ].filter((line): line is string => line !== null);
 
       try {
-        await paseo.agents.ref(target.id).send(promptLines.join("\n"));
+        await paseo.agents.ref(targetId).send(promptLines.join("\n"));
         sent = true;
-        notifiedAgentId = target.id;
-        message = input.startBuilding
-          ? `Grill-me locked! Told ${target.title} to start building.`
-          : `Grill-me locked! Told ${target.title} to finalize the plan and wait.`;
+        notifiedAgentId = targetId;
+        const compactSuffix = compacted ? " (compacted first)" : "";
+        message = input.cancel
+          ? `Ended grill-me session and notified ${targetTitle}.`
+          : input.startBuilding
+            ? `Grill-me locked! Told ${targetTitle} to start building${compactSuffix}.`
+            : `Grill-me locked! Told ${targetTitle} to finalize the plan and wait${compactSuffix}.`;
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         message = `Grill-me locked, but failed to notify agent: ${errMsg}`;
@@ -2784,6 +2875,7 @@ export async function handleCompleteGrill(
     sent,
     agentId: notifiedAgentId,
     message,
+    compacted,
   };
 }
 
