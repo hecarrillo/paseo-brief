@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { watch, type FSWatcher } from "node:fs";
-import { access, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { WorkspaceBriefPayload } from "../shared/contracts";
@@ -25,9 +25,42 @@ import { renderBriefHtml } from "./html";
 const execFileAsync = promisify(execFile);
 
 export const BRIEF_DIR_NAME = ".brief";
+export const AGENTS_BRIEF_SUBDIR = "agents";
 export const BRANCH_FILE_NAME = "branch.json";
 export const REPO_FILE_NAME = "repo.json";
 export const HTML_FILE_NAME = "board.html";
+export const DEFAULT_BRIEF_ID = "branch";
+
+export function sanitizeBriefAgentId(agentId: string): string {
+  const cleaned = agentId.trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.includes("..")) {
+    throw new Error(`Invalid agent brief ID: "${agentId}"`);
+  }
+  return cleaned.slice(0, 120);
+}
+
+export function agentBriefId(agentId: string): string {
+  return `agent:${sanitizeBriefAgentId(agentId)}`;
+}
+
+export function parseAgentIdFromBriefId(briefId?: string | null): string | null {
+  if (!briefId || briefId === DEFAULT_BRIEF_ID) return null;
+  if (briefId.startsWith("agent:")) {
+    const raw = briefId.slice("agent:".length).trim();
+    return raw.length > 0 ? raw : null;
+  }
+  return null;
+}
+
+export function normalizeBriefId(briefId?: string | null): string {
+  if (!briefId || briefId.trim() === "" || briefId === DEFAULT_BRIEF_ID) {
+    return DEFAULT_BRIEF_ID;
+  }
+  if (briefId.startsWith("agent:")) {
+    return agentBriefId(briefId.slice("agent:".length));
+  }
+  return DEFAULT_BRIEF_ID;
+}
 
 export interface BriefChangeEvent {
   cwd: string;
@@ -146,28 +179,36 @@ export function invalidateSummaryCache(briefRoot?: string): void {
   }
   const resolved = path.resolve(briefRoot);
   summaryCache.delete(resolved);
-  workspaceBriefCache.delete(resolved);
+  for (const key of Array.from(workspaceBriefCache.keys())) {
+    if (key === resolved || key.startsWith(`${resolved}::`)) {
+      workspaceBriefCache.delete(key);
+    }
+  }
 }
 
 export async function getCachedWorkspaceBrief(
   workspaceId: string,
   cwd: string,
   signal?: AbortSignal,
+  briefId?: string | null,
 ): Promise<WorkspaceBriefPayload> {
+  const normalizedBriefId = normalizeBriefId(briefId);
   const resolvedCwd = path.resolve(cwd);
   const knownRoot = cwdToBriefRootCache.get(resolvedCwd);
   if (knownRoot) {
-    const cached = workspaceBriefCache.get(knownRoot);
+    const cached = workspaceBriefCache.get(`${knownRoot}::${normalizedBriefId}`);
     if (cached && Date.now() - cached.fetchedAt < SUMMARY_CACHE_TTL_MS) {
       return { ...cached.payload, workspaceId };
     }
   }
-  const payload = await loadWorkspaceBrief(workspaceId, resolvedCwd, signal);
+  const payload = await loadWorkspaceBrief(workspaceId, resolvedCwd, signal, normalizedBriefId);
   const root = path.resolve(payload.workspaceDir);
   const now = Date.now();
   cwdToBriefRootCache.set(resolvedCwd, root);
-  summaryCache.set(root, { summary: payload.summary, fetchedAt: now });
-  workspaceBriefCache.set(root, { payload, fetchedAt: now });
+  if (normalizedBriefId === DEFAULT_BRIEF_ID) {
+    summaryCache.set(root, { summary: payload.summary, fetchedAt: now });
+  }
+  workspaceBriefCache.set(`${root}::${normalizedBriefId}`, { payload, fetchedAt: now });
   return payload;
 }
 
@@ -190,6 +231,7 @@ export async function getCachedSummary(
 
 interface DirWatcherEntry {
   watcher: FSWatcher;
+  agentsWatcher: FSWatcher | null;
   mode: "brief" | "root";
   refs: number;
   debounceTimer: NodeJS.Timeout | null;
@@ -222,8 +264,26 @@ export function emitBriefChange(
   } satisfies BriefChangeEvent);
 }
 
+function tryWatchAgentsSubdir(
+  agentsDir: string,
+  onEvent: () => void,
+): FSWatcher | null {
+  try {
+    const w = watch(agentsDir, { persistent: false }, (_eventType, filename) => {
+      if (!filename || filename.endsWith(".json")) {
+        onEvent();
+      }
+    });
+    w.on("error", () => {});
+    return w;
+  } catch {
+    return null;
+  }
+}
+
 function attachWatcher(resolvedCwd: string, refs: number): DirWatcherEntry | null {
   const targetDir = path.join(resolvedCwd, BRIEF_DIR_NAME);
+  const agentsDir = path.join(targetDir, AGENTS_BRIEF_SUBDIR);
 
   const scheduleEmit = (promote: boolean) => {
     const entry = dirWatchers.get(resolvedCwd);
@@ -234,10 +294,13 @@ function attachWatcher(resolvedCwd: string, refs: number): DirWatcherEntry | nul
       if (promote && entry.mode === "root") {
         const currentRefs = entry.refs;
         entry.watcher.close();
+        entry.agentsWatcher?.close();
         const promoted = attachWatcher(resolvedCwd, currentRefs);
         if (promoted) {
           dirWatchers.set(resolvedCwd, promoted);
         }
+      } else if (entry.mode === "brief" && !entry.agentsWatcher) {
+        entry.agentsWatcher = tryWatchAgentsSubdir(agentsDir, () => scheduleEmit(false));
       }
       emitBriefChange(resolvedCwd, "file_change");
     }, 150);
@@ -245,12 +308,18 @@ function attachWatcher(resolvedCwd: string, refs: number): DirWatcherEntry | nul
 
   try {
     const watcher = watch(targetDir, { persistent: false }, (_eventType, filename) => {
-      if (!filename || filename === BRANCH_FILE_NAME || filename === REPO_FILE_NAME) {
+      if (
+        !filename ||
+        filename === BRANCH_FILE_NAME ||
+        filename === REPO_FILE_NAME ||
+        filename === AGENTS_BRIEF_SUBDIR
+      ) {
         scheduleEmit(false);
       }
     });
     watcher.on("error", () => {});
-    return { watcher, mode: "brief", refs, debounceTimer: null };
+    const agentsWatcher = tryWatchAgentsSubdir(agentsDir, () => scheduleEmit(false));
+    return { watcher, agentsWatcher, mode: "brief", refs, debounceTimer: null };
   } catch {
     try {
       const watcher = watch(resolvedCwd, { persistent: false }, (_eventType, filename) => {
@@ -259,7 +328,7 @@ function attachWatcher(resolvedCwd: string, refs: number): DirWatcherEntry | nul
         }
       });
       watcher.on("error", () => {});
-      return { watcher, mode: "root", refs, debounceTimer: null };
+      return { watcher, agentsWatcher: null, mode: "root", refs, debounceTimer: null };
     } catch {
       return null;
     }
@@ -287,6 +356,7 @@ function releaseBriefWatcher(resolvedCwd: string): void {
   if (entry.refs <= 0) {
     if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
     entry.watcher.close();
+    entry.agentsWatcher?.close();
     dirWatchers.delete(resolvedCwd);
   }
 }
@@ -295,6 +365,7 @@ export function closeAllWatchers(): void {
   for (const entry of dirWatchers.values()) {
     if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
     entry.watcher.close();
+    entry.agentsWatcher?.close();
   }
   dirWatchers.clear();
 }
@@ -322,8 +393,10 @@ async function runGit(
 
 export interface BriefPaths {
   cwd: string;
+  briefId: string;
   briefRoot: string;
   branchDir: string;
+  agentsDir: string;
   branchJsonPath: string;
   htmlPath: string;
   repoDir: string;
@@ -340,7 +413,34 @@ export interface BriefPaths {
   gitError: string | null;
 }
 
-export async function resolveBriefPaths(cwd: string, signal?: AbortSignal): Promise<BriefPaths> {
+function resolveSlotPaths(
+  branchDir: string,
+  briefId?: string | null,
+): { briefId: string; agentsDir: string; branchJsonPath: string; htmlPath: string } {
+  const normalized = normalizeBriefId(briefId);
+  const agentsDir = path.join(branchDir, AGENTS_BRIEF_SUBDIR);
+  const agentId = parseAgentIdFromBriefId(normalized);
+  if (agentId) {
+    return {
+      briefId: normalized,
+      agentsDir,
+      branchJsonPath: path.join(agentsDir, `${agentId}.json`),
+      htmlPath: path.join(agentsDir, `${agentId}.html`),
+    };
+  }
+  return {
+    briefId: DEFAULT_BRIEF_ID,
+    agentsDir,
+    branchJsonPath: path.join(branchDir, BRANCH_FILE_NAME),
+    htmlPath: path.join(branchDir, HTML_FILE_NAME),
+  };
+}
+
+export async function resolveBriefPaths(
+  cwd: string,
+  signal?: AbortSignal,
+  briefId?: string | null,
+): Promise<BriefPaths> {
   const resolvedCwd = path.resolve(cwd);
   const revParse = await runGit(
     resolvedCwd,
@@ -358,12 +458,15 @@ export async function resolveBriefPaths(cwd: string, signal?: AbortSignal): Prom
   if (!revParse.ok) {
     const repoName = path.basename(resolvedCwd);
     const branchDir = path.join(resolvedCwd, BRIEF_DIR_NAME);
+    const slot = resolveSlotPaths(branchDir, briefId);
     return {
       cwd: resolvedCwd,
+      briefId: slot.briefId,
       briefRoot: resolvedCwd,
       branchDir,
-      branchJsonPath: path.join(branchDir, BRANCH_FILE_NAME),
-      htmlPath: path.join(branchDir, HTML_FILE_NAME),
+      agentsDir: slot.agentsDir,
+      branchJsonPath: slot.branchJsonPath,
+      htmlPath: slot.htmlPath,
       repoDir: branchDir,
       repoJsonPath: path.join(branchDir, REPO_FILE_NAME),
       gitCommonDir: null,
@@ -411,13 +514,16 @@ export async function resolveBriefPaths(cwd: string, signal?: AbortSignal): Prom
 
   const branchDir = path.join(gitTopLevel, BRIEF_DIR_NAME);
   const repoDir = path.join(repoRoot, BRIEF_DIR_NAME);
+  const slot = resolveSlotPaths(branchDir, briefId);
 
   return {
     cwd: resolvedCwd,
+    briefId: slot.briefId,
     briefRoot: gitTopLevel,
     branchDir,
-    branchJsonPath: path.join(branchDir, BRANCH_FILE_NAME),
-    htmlPath: path.join(branchDir, HTML_FILE_NAME),
+    agentsDir: slot.agentsDir,
+    branchJsonPath: slot.branchJsonPath,
+    htmlPath: slot.htmlPath,
     repoDir,
     repoJsonPath: path.join(repoDir, REPO_FILE_NAME),
     gitCommonDir,
@@ -431,6 +537,125 @@ export async function resolveBriefPaths(cwd: string, signal?: AbortSignal): Prom
     isLinkedWorktree,
     gitError: null,
   };
+}
+
+/** Lists all existing brief slots in a workspace directory ("branch" plus any ".brief/agents/*.json"). */
+export async function listBriefIdsInDirectory(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const base = await resolveBriefPaths(cwd, signal, DEFAULT_BRIEF_ID);
+  const ids: string[] = [];
+  if (await fileExists(base.branchJsonPath)) {
+    ids.push(DEFAULT_BRIEF_ID);
+  }
+  try {
+    const entries = await readdir(base.agentsDir);
+    for (const file of entries.sort()) {
+      if (!file.endsWith(".json")) continue;
+      const stem = file.slice(0, -".json".length);
+      if (!stem || stem.includes("..")) continue;
+      ids.push(agentBriefId(stem));
+    }
+  } catch {
+    // No per-agent briefs directory yet.
+  }
+  return ids;
+}
+
+export interface AgentDirectoryEntryLike {
+  id: string;
+  archivedAt?: string | null;
+  parentAgentId?: string | null;
+  labels?: Readonly<Record<string, string>> | null;
+}
+
+/**
+ * Resolves which brief slot an agent reads/writes in a directory:
+ * - Same-project delegated subagents follow their root parent agent's brief.
+ * - If `.brief/agents/<agentId>.json` exists, always use it.
+ * - If `.brief/branch.json` belongs to another active (non-archived) agent, isolate to
+ *   `agent:<agentId>` so parallel tabs in the same workspace never overwrite each other.
+ * - First/sole agent in a fresh workspace uses `"branch"` (100% backwards-compatible).
+ */
+export async function resolveAgentBriefId(params: {
+  cwd: string;
+  agentId: string;
+  parentAgentId?: string | null;
+  allAgents?: readonly AgentDirectoryEntryLike[];
+  signal?: AbortSignal;
+}): Promise<{ briefId: string; effectiveOwnerAgentId: string }> {
+  const { cwd, agentId, parentAgentId, allAgents = [], signal } = params;
+
+  const byId = new Map<string, AgentDirectoryEntryLike>();
+  for (const a of allAgents) {
+    byId.set(a.id, a);
+  }
+
+  // Subagents walk up to their root interactive owner agent.
+  let effectiveAgentId = agentId;
+  let currParent = parentAgentId ?? null;
+  const seen = new Set<string>([agentId]);
+  for (let hop = 0; hop < 6 && currParent; hop += 1) {
+    if (seen.has(currParent)) break;
+    seen.add(currParent);
+    effectiveAgentId = currParent;
+    const parentObj = byId.get(currParent);
+    if (!parentObj) break;
+    currParent =
+      parentObj.parentAgentId ??
+      parentObj.labels?.["paseo.parent-agent-id"] ??
+      parentObj.labels?.parentAgentId ??
+      null;
+  }
+
+  const candidateAgentBriefId = agentBriefId(effectiveAgentId);
+  const agentPaths = await resolveBriefPaths(cwd, signal, candidateAgentBriefId);
+  if (await fileExists(agentPaths.branchJsonPath)) {
+    return { briefId: candidateAgentBriefId, effectiveOwnerAgentId: effectiveAgentId };
+  }
+
+  const defaultPaths = await resolveBriefPaths(cwd, signal, DEFAULT_BRIEF_ID);
+  const defaultRead = await readBranchBriefSafe(defaultPaths);
+
+  if (defaultRead.status === "missing") {
+    // Check if another per-agent brief already exists in `.brief/agents/`.
+    const existingIds = await listBriefIdsInDirectory(cwd, signal);
+    if (existingIds.length > 0) {
+      return { briefId: candidateAgentBriefId, effectiveOwnerAgentId: effectiveAgentId };
+    }
+    return { briefId: DEFAULT_BRIEF_ID, effectiveOwnerAgentId: effectiveAgentId };
+  }
+
+  if (defaultRead.status === "ok" && defaultRead.brief) {
+    const existingOwner =
+      defaultRead.brief.ownerAgentId ?? defaultRead.brief.updatedByAgentId ?? null;
+    if (existingOwner === effectiveAgentId) {
+      return { briefId: DEFAULT_BRIEF_ID, effectiveOwnerAgentId: effectiveAgentId };
+    }
+    if (existingOwner) {
+      const ownerRecord = byId.get(existingOwner);
+      const ownerStillActive = ownerRecord ? !ownerRecord.archivedAt : false;
+      if (ownerStillActive) {
+        // Another live tab owns branch.json -> isolate this tab to its own per-agent brief!
+        return { briefId: candidateAgentBriefId, effectiveOwnerAgentId: effectiveAgentId };
+      }
+      // Owner is archived or gone: adopt branch.json only on a linked feature worktree with
+      // matching branch (smooth handoff); on shared/main checkouts, isolate to a fresh agent brief.
+      const branchMatches =
+        defaultPaths.isLinkedWorktree &&
+        defaultRead.brief.branch === defaultPaths.branchName;
+      if (branchMatches) {
+        return { briefId: DEFAULT_BRIEF_ID, effectiveOwnerAgentId: effectiveAgentId };
+      }
+      return { briefId: candidateAgentBriefId, effectiveOwnerAgentId: effectiveAgentId };
+    }
+    // Unowned legacy branch.json: adopt it.
+    return { briefId: DEFAULT_BRIEF_ID, effectiveOwnerAgentId: effectiveAgentId };
+  }
+
+  // If branch.json is invalid/corrupt, keep default so errors surface visibly.
+  return { briefId: DEFAULT_BRIEF_ID, effectiveOwnerAgentId: effectiveAgentId };
 }
 
 export async function ensureGitExclude(gitCommonDir: string | null): Promise<void> {
@@ -838,8 +1063,9 @@ export async function loadWorkspaceBrief(
   workspaceId: string,
   cwd: string,
   signal?: AbortSignal,
+  briefId?: string | null,
 ): Promise<WorkspaceBriefPayload> {
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, briefId);
   const [branchRes, repoRes] = await Promise.all([
     readBranchBriefSafe(paths),
     readRepoBaselineSafe(paths),
@@ -876,10 +1102,12 @@ export async function loadWorkspaceBrief(
 
   return {
     workspaceId,
+    briefId: paths.briefId,
     workspaceDir: paths.briefRoot,
     htmlPath: paths.htmlPath,
     htmlExists,
     parseError,
+    availableBriefs: [],
     subagents: [],
     branch,
     repo,
@@ -890,7 +1118,8 @@ export async function loadWorkspaceBrief(
 
 export async function archiveBranchBriefOnSwitch(paths: BriefPaths, oldBranch: string): Promise<string> {
   const safeBranch = oldBranch.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const archivePath = path.join(paths.branchDir, `branch.${safeBranch}.json`);
+  const baseName = paths.briefId === DEFAULT_BRIEF_ID ? "branch" : sanitizeBriefAgentId(paths.briefId);
+  const archivePath = path.join(paths.branchDir, `${baseName}.${safeBranch}.json`);
   const raw = await readFile(paths.branchJsonPath, "utf8");
   await atomicWrite(archivePath, raw);
   return archivePath;
@@ -900,12 +1129,13 @@ export async function saveBranchBrief(
   cwd: string,
   brief: BranchBrief,
   options?: {
+    briefId?: string | null;
     advanceVerifiedCommit?: boolean;
     preserveUpdatedAt?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<{ paths: BriefPaths; branch: BranchBrief; repo: RepoBaseline | null; git: GitBriefState }> {
-  const paths = await resolveBriefPaths(cwd, options?.signal);
+  const paths = await resolveBriefPaths(cwd, options?.signal, options?.briefId);
   await ensureGitExclude(paths.gitCommonDir);
 
   const verifiedCommit = options?.advanceVerifiedCommit

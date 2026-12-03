@@ -296,6 +296,8 @@ export const branchBriefSchema = z.object({
   lastVerifiedCommit: z.string().optional(),
   lastSeenByUserAt: z.string().optional(),
   updatedAt: z.string(),
+  ownerAgentId: z.string().optional(),
+  ownerAgentTitle: z.string().optional(),
   updatedByAgentId: z.string().optional(),
   updatedByAgentTitle: z.string().optional(),
 });

@@ -4,6 +4,7 @@ import type { OpenQuestion, QuestionCommand } from "../shared/schema";
 import {
   prependBriefUpdate,
   readBranchBriefSafe,
+  resolveAgentBriefId,
   resolveBriefPaths,
   saveBranchBrief,
   withFileLock,
@@ -34,7 +35,7 @@ const WAITING_PROSE_RE =
   /\b(waiting\s+(on|for)\s+(you|your\s+(word|approval|sign-?off|merge|ok|go-?ahead))|needs?\s+your\s+(approval|sign-?off|action|confirmation)|awaiting\s+your\s+(approval|sign-?off|go-?ahead)|when\s+you('?re|\s+are)\s+ready\s+to\s+(apply|run|deploy|merge)|for\s+when\s+you('?re|\s+are)\s+ready|once\s+you('?re|\s+are)\s+ready\s+to\s+(apply|run|deploy|merge)|ready\s+for\s+you\s+to\s+(run|apply|merge|deploy|approve))\b/i;
 
 const META_DESCRIPTION_RE =
-  /\b(never\s+write|auto-?captures?|detects?|renders?|surfaces?|inbox\s*[→>-]|shows?\s+in\s+brief|triggers?\s+on)\b/i;
+  /\b(never\s+write|auto-?captures?|detects?|renders?|surfaces?|surfaced|inbox\s*[→>-]|shows?\s+in\s+brief|triggers?\s+on|added\s+\S+\s+inside|grouped\s+every|now\s+groups?\s+every)\b/i;
 
 const SHELL_LANG_RE = /^(sh|bash|shell|zsh|console|terminal|cmd|fish)?$/i;
 
@@ -308,6 +309,7 @@ export function extractChatActionItems(assistantText: string): DetectedChatActio
   const proseOnly = trimmed
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`\n]+`/g, " ")
+    .replace(/\*\*[^*\n]{1,40}\*\*/g, " ")
     .replace(/"[^"\n]{1,80}"/g, " ")
     .replace(/'[^'\n]{1,80}'/g, " ")
     .replace(/→\s*Waiting\s+on\s+you/gi, " ");
@@ -388,8 +390,16 @@ export async function captureTurnActionItems(
     return { captured: false };
   }
 
-  // Only auto-capture for workspaces that already have a Shared Brief.
-  const paths = await resolveBriefPaths(agent.cwd, signal);
+  // Only auto-capture for workspaces that already have a Shared Brief for this agent.
+  const listedAgents = await paseo.agents.list().catch(() => ({ entries: [] }));
+  const resolvedSlot = await resolveAgentBriefId({
+    cwd: agent.cwd,
+    agentId: agent.id,
+    parentAgentId: agent.parentAgentId ?? null,
+    allAgents: listedAgents.entries.map((e) => e.agent),
+    signal,
+  });
+  const paths = await resolveBriefPaths(agent.cwd, signal, resolvedSlot.briefId);
   const initialRead = await readBranchBriefSafe(paths);
   if (initialRead.status !== "ok" || !initialRead.brief) {
     return { captured: false };
@@ -508,7 +518,7 @@ export async function captureTurnActionItems(
         updatedByAgentId: agent.id,
         updatedByAgentTitle: actor,
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
 
     return { captured: true, questionId };

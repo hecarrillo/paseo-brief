@@ -717,8 +717,15 @@ const EMPTY_BATCH_DRAFT: ProjectBatchDraft = {
   images: [],
 };
 
+function makeBriefKey(workspaceId: string, briefId?: string | null): string {
+  return `${workspaceId}::${briefId ?? "branch"}`;
+}
+
 interface WaitingProjectGroup {
+  briefKey: string;
   workspaceId: string;
+  briefId: string;
+  siblingBriefsCount: number;
   title: string;
   repoName: string;
   branchName: string;
@@ -873,6 +880,14 @@ function WaitingProjectGroupCard({
               >
                 {group.title}
               </Text>
+              {(group.siblingBriefsCount > 1 || group.briefId !== "branch") &&
+                group.primaryAgentTitle && (
+                  <Pill
+                    label={`Tab: ${truncateLabel(group.primaryAgentTitle, 20)}`}
+                    color={theme.colors.accent}
+                    backgroundColor={theme.colors.surface2}
+                  />
+                )}
               {group.readyGrills.length > 0 && (
                 <Pill label="Ready to lock" color={theme.colors.statusSuccess} />
               )}
@@ -1185,6 +1200,13 @@ function ProjectCard({
             >
               {project.title}
             </Text>
+            {project.siblingBriefsCount > 1 && project.primaryAgentTitle && (
+              <Pill
+                label={`Tab: ${truncateLabel(project.primaryAgentTitle, 18)}`}
+                color={theme.colors.accent}
+                backgroundColor={theme.colors.surface2}
+              />
+            )}
           </View>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingLeft: 15 }}>
             {project.repoName} / {project.branchName}
@@ -1605,7 +1627,9 @@ export function BriefInboxScreen({
   layout,
   navigation,
   openBriefForWorkspace,
-}: PluginScreenProps & { openBriefForWorkspace: (workspaceId: string) => void }) {
+}: PluginScreenProps & {
+  openBriefForWorkspace: (workspaceId: string, briefId?: string, agentId?: string) => void;
+}) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const getInbox = useRpc(getInboxRpc);
@@ -1618,8 +1642,8 @@ export function BriefInboxScreen({
 
   const [filter, setFilter] = useState<ProjectFilter>("all");
   const [compactBeforeSend, setCompactBeforeSend] = useState(false);
-  const [batchByWorkspace, setBatchByWorkspace] = useState<Record<string, ProjectBatchDraft>>({});
-  const [sendingBatchWorkspaceId, setSendingBatchWorkspaceId] = useState<string | null>(null);
+  const [batchByKey, setBatchByKey] = useState<Record<string, ProjectBatchDraft>>({});
+  const [sendingBatchKey, setSendingBatchKey] = useState<string | null>(null);
   const [sendingAllBatches, setSendingAllBatches] = useState(false);
 
   const inboxQuery = useQuery({
@@ -1636,6 +1660,7 @@ export function BriefInboxScreen({
   const answerMutation = useMutation({
     mutationFn: (payload: {
       workspaceId: string;
+      briefId?: string;
       questionId: string;
       optionId?: string;
       note?: string;
@@ -1646,15 +1671,18 @@ export function BriefInboxScreen({
       compactThresholdPercent?: number;
     }) => answerQuestion(payload),
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
-      setBatchByWorkspace((prev) => {
-        const draft = prev[variables.workspaceId];
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-brief", "workspace", variables.workspaceId],
+      });
+      const bKey = makeBriefKey(variables.workspaceId, variables.briefId);
+      setBatchByKey((prev) => {
+        const draft = prev[bKey];
         if (!draft || !draft.questions[variables.questionId]) return prev;
         const nextQuestions = { ...draft.questions };
         delete nextQuestions[variables.questionId];
         return {
           ...prev,
-          [variables.workspaceId]: { ...draft, questions: nextQuestions },
+          [bKey]: { ...draft, questions: nextQuestions },
         };
       });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
@@ -1669,18 +1697,25 @@ export function BriefInboxScreen({
   });
 
   const closeQuestionMutation = useMutation({
-    mutationFn: (payload: { workspaceId: string; questionId: string; reason: string }) =>
-      closeQuestion(payload),
+    mutationFn: (payload: {
+      workspaceId: string;
+      briefId?: string;
+      questionId: string;
+      reason: string;
+    }) => closeQuestion(payload),
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
-      setBatchByWorkspace((prev) => {
-        const draft = prev[variables.workspaceId];
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-brief", "workspace", variables.workspaceId],
+      });
+      const bKey = makeBriefKey(variables.workspaceId, variables.briefId);
+      setBatchByKey((prev) => {
+        const draft = prev[bKey];
         if (!draft || !draft.questions[variables.questionId]) return prev;
         const nextQuestions = { ...draft.questions };
         delete nextQuestions[variables.questionId];
         return {
           ...prev,
-          [variables.workspaceId]: { ...draft, questions: nextQuestions },
+          [bKey]: { ...draft, questions: nextQuestions },
         };
       });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
@@ -1693,10 +1728,12 @@ export function BriefInboxScreen({
   });
 
   const stageMutation = useMutation({
-    mutationFn: (payload: { workspaceId: string; stage: ProjectStage }) =>
+    mutationFn: (payload: { workspaceId: string; briefId?: string; stage: ProjectStage }) =>
       setProjectStage(payload),
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-brief", "workspace", variables.workspaceId],
+      });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       toast.show(result.note, { variant: "success" });
@@ -1709,21 +1746,25 @@ export function BriefInboxScreen({
   const decisionMutation = useMutation({
     mutationFn: (payload: {
       workspaceId: string;
+      briefId?: string;
       decisionId: string;
       status: DecisionStatus;
       message: string;
       notifyAgent: boolean;
     }) => updateDecisionStatus(payload),
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
-      setBatchByWorkspace((prev) => {
-        const draft = prev[variables.workspaceId];
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-brief", "workspace", variables.workspaceId],
+      });
+      const bKey = makeBriefKey(variables.workspaceId, variables.briefId);
+      setBatchByKey((prev) => {
+        const draft = prev[bKey];
         if (!draft || !draft.decisions[variables.decisionId]) return prev;
         const nextDecisions = { ...draft.decisions };
         delete nextDecisions[variables.decisionId];
         return {
           ...prev,
-          [variables.workspaceId]: { ...draft, decisions: nextDecisions },
+          [bKey]: { ...draft, decisions: nextDecisions },
         };
       });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
@@ -1738,6 +1779,7 @@ export function BriefInboxScreen({
   const completeGrillMutation = useMutation({
     mutationFn: (payload: {
       workspaceId: string;
+      briefId?: string;
       startBuilding: boolean;
       cancel?: boolean;
       note?: string;
@@ -1745,6 +1787,7 @@ export function BriefInboxScreen({
     }) =>
       completeGrill({
         workspaceId: payload.workspaceId,
+        briefId: payload.briefId,
         startBuilding: payload.startBuilding,
         cancel: Boolean(payload.cancel),
         note: payload.note,
@@ -1752,7 +1795,9 @@ export function BriefInboxScreen({
         compactThresholdPercent: 25,
       }),
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-brief", "workspace", variables.workspaceId],
+      });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       toast.show(result.message, { variant: result.sent ? "success" : "info" });
@@ -1764,15 +1809,18 @@ export function BriefInboxScreen({
 
   const batchMutation = useMutation({
     mutationFn: async (payload: {
+      briefKey: string;
       workspaceId: string;
+      briefId: string;
       draft: ProjectBatchDraft;
       sendToAgent: boolean;
       compactBeforeSend: boolean;
     }) => {
-      setSendingBatchWorkspaceId(payload.workspaceId);
+      setSendingBatchKey(payload.briefKey);
       try {
         return await submitBatch({
           workspaceId: payload.workspaceId,
+          briefId: payload.briefId,
           questionAnswers: Object.values(payload.draft.questions).map((q) => ({
             questionId: q.questionId,
             optionId: q.optionId,
@@ -1795,14 +1843,16 @@ export function BriefInboxScreen({
           compactThresholdPercent: 25,
         });
       } finally {
-        setSendingBatchWorkspaceId((curr) => (curr === payload.workspaceId ? null : curr));
+        setSendingBatchKey((curr) => (curr === payload.briefKey ? null : curr));
       }
     },
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", variables.workspaceId], result.brief);
-      setBatchByWorkspace((prev) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-brief", "workspace", variables.workspaceId],
+      });
+      setBatchByKey((prev) => {
         const next = { ...prev };
-        delete next[variables.workspaceId];
+        delete next[variables.briefKey];
         return next;
       });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
@@ -1825,30 +1875,36 @@ export function BriefInboxScreen({
 
   // Prune queued items if they are no longer open on the server.
   const openItemsKey = useMemo(() => {
-    const qKeys = openQuestions.map((q) => `${q.workspaceId}:${q.question.id}`);
-    const dKeys = needsCallDecisions.map((d) => `${d.workspaceId}:${d.decision.id}`);
+    const qKeys = openQuestions.map(
+      (q) => `${makeBriefKey(q.workspaceId, q.briefId)}:${q.question.id}`,
+    );
+    const dKeys = needsCallDecisions.map(
+      (d) => `${makeBriefKey(d.workspaceId, d.briefId)}:${d.decision.id}`,
+    );
     return `${qKeys.join(",")}|${dKeys.join(",")}`;
   }, [needsCallDecisions, openQuestions]);
 
   useEffect(() => {
-    const openQByWs = new Map<string, Set<string>>();
+    const openQByKey = new Map<string, Set<string>>();
     for (const item of openQuestions) {
-      const set = openQByWs.get(item.workspaceId) ?? new Set<string>();
+      const key = makeBriefKey(item.workspaceId, item.briefId);
+      const set = openQByKey.get(key) ?? new Set<string>();
       set.add(item.question.id);
-      openQByWs.set(item.workspaceId, set);
+      openQByKey.set(key, set);
     }
-    const openDByWs = new Map<string, Set<string>>();
+    const openDByKey = new Map<string, Set<string>>();
     for (const item of needsCallDecisions) {
-      const set = openDByWs.get(item.workspaceId) ?? new Set<string>();
+      const key = makeBriefKey(item.workspaceId, item.briefId);
+      const set = openDByKey.get(key) ?? new Set<string>();
       set.add(item.decision.id);
-      openDByWs.set(item.workspaceId, set);
+      openDByKey.set(key, set);
     }
-    setBatchByWorkspace((prev) => {
+    setBatchByKey((prev) => {
       let changed = false;
       const next: Record<string, ProjectBatchDraft> = {};
-      for (const [wsId, draft] of Object.entries(prev)) {
-        const validQs = openQByWs.get(wsId);
-        const validDs = openDByWs.get(wsId);
+      for (const [bKey, draft] of Object.entries(prev)) {
+        const validQs = openQByKey.get(bKey);
+        const validDs = openDByKey.get(bKey);
         const filteredQuestions: Record<string, QueuedQuestionAnswer> = {};
         for (const [qId, qVal] of Object.entries(draft.questions)) {
           if (validQs?.has(qId)) {
@@ -1871,7 +1927,7 @@ export function BriefInboxScreen({
           draft.generalNote.trim().length > 0 ||
           draft.images.length > 0
         ) {
-          next[wsId] = {
+          next[bKey] = {
             ...draft,
             questions: filteredQuestions,
             decisions: filteredDecisions,
@@ -1884,11 +1940,16 @@ export function BriefInboxScreen({
     });
   }, [openItemsKey]);
 
-  // Group all waiting items (ready-to-lock grills, open questions, needs_call decisions) per project.
+  // Group all waiting items (ready-to-lock grills, open questions, needs_call decisions) per project/brief.
   const waitingGroups = useMemo<WaitingProjectGroup[]>(() => {
+    const projectByKey = new Map<string, InboxProjectItem>();
     const projectByWsId = new Map<string, InboxProjectItem>();
     for (const p of projects) {
-      projectByWsId.set(p.workspaceId, p);
+      const pKey = makeBriefKey(p.workspaceId, p.briefId);
+      projectByKey.set(pKey, p);
+      if (!projectByWsId.has(p.workspaceId)) {
+        projectByWsId.set(p.workspaceId, p);
+      }
       for (const child of p.childWorkspaces) {
         if (!projectByWsId.has(child.workspaceId)) {
           projectByWsId.set(child.workspaceId, p);
@@ -1899,6 +1960,7 @@ export function BriefInboxScreen({
     const groupMap = new Map<string, WaitingProjectGroup>();
     const ensureGroup = (meta: {
       workspaceId: string;
+      briefId?: string;
       workspaceName: string;
       repoName: string;
       branchName: string;
@@ -1907,7 +1969,9 @@ export function BriefInboxScreen({
       agentTitle: string | null;
       agentContextPercent?: number | null;
     }): WaitingProjectGroup => {
-      const existing = groupMap.get(meta.workspaceId);
+      const briefId = meta.briefId ?? "branch";
+      const briefKey = makeBriefKey(meta.workspaceId, briefId);
+      const existing = groupMap.get(briefKey);
       if (existing) {
         if (
           existing.agentContextPercent === null &&
@@ -1922,10 +1986,14 @@ export function BriefInboxScreen({
         }
         return existing;
       }
-      const proj = projectByWsId.get(meta.workspaceId);
-      const isExactProj = proj?.workspaceId === meta.workspaceId;
+      const exactProj = projectByKey.get(briefKey);
+      const proj = exactProj ?? projectByWsId.get(meta.workspaceId);
+      const isExactProj = Boolean(exactProj);
       const created: WaitingProjectGroup = {
+        briefKey,
         workspaceId: meta.workspaceId,
+        briefId,
+        siblingBriefsCount: proj?.siblingBriefsCount ?? 1,
         title: (isExactProj ? proj?.title : meta.projectTitle) ?? meta.workspaceName,
         repoName: meta.repoName,
         branchName: meta.branchName,
@@ -1946,7 +2014,7 @@ export function BriefInboxScreen({
         needsCallDecisions: [],
         totalWaitingCount: 0,
       };
-      groupMap.set(meta.workspaceId, created);
+      groupMap.set(briefKey, created);
       return created;
     };
 
@@ -1968,7 +2036,6 @@ export function BriefInboxScreen({
 
     const list = Array.from(groupMap.values());
     list.sort((a, b) => {
-      // Ready-to-lock grills and projects with more waiting items float to the top cleanly.
       const readyDiff = (b.readyGrills.length > 0 ? 1 : 0) - (a.readyGrills.length > 0 ? 1 : 0);
       if (readyDiff !== 0) return readyDiff;
       const countDiff = b.totalWaitingCount - a.totalWaitingCount;
@@ -1980,43 +2047,46 @@ export function BriefInboxScreen({
 
   const queuedTotals = useMemo(() => {
     let totalItems = 0;
-    const workspaceIds: string[] = [];
-    for (const [wsId, draft] of Object.entries(batchByWorkspace)) {
+    const keys: string[] = [];
+    for (const [bKey, draft] of Object.entries(batchByKey)) {
       const count =
         Object.keys(draft.questions).length + Object.keys(draft.decisions).length;
       if (count > 0) {
         totalItems += count;
-        workspaceIds.push(wsId);
+        keys.push(bKey);
       }
     }
-    return { totalItems, workspaceIds };
-  }, [batchByWorkspace]);
+    return { totalItems, keys };
+  }, [batchByKey]);
 
   const updateProjectDraft = (
-    workspaceId: string,
+    briefKey: string,
     updater: (prev: ProjectBatchDraft) => ProjectBatchDraft,
   ) => {
-    setBatchByWorkspace((prev) => ({
+    setBatchByKey((prev) => ({
       ...prev,
-      [workspaceId]: updater(prev[workspaceId] ?? EMPTY_BATCH_DRAFT),
+      [briefKey]: updater(prev[briefKey] ?? EMPTY_BATCH_DRAFT),
     }));
   };
 
   const handleSendAllQueuedBatches = async () => {
-    if (queuedTotals.workspaceIds.length === 0 || sendingAllBatches) return;
+    if (queuedTotals.keys.length === 0 || sendingAllBatches) return;
     setSendingAllBatches(true);
     let sentProjects = 0;
     let failedProjects = 0;
+    const groupByKey = new Map(waitingGroups.map((g) => [g.briefKey, g]));
     try {
-      for (const wsId of queuedTotals.workspaceIds) {
-        const draft = batchByWorkspace[wsId];
-        if (!draft) continue;
+      for (const bKey of queuedTotals.keys) {
+        const draft = batchByKey[bKey];
+        const group = groupByKey.get(bKey);
+        if (!draft || !group) continue;
         const count =
           Object.keys(draft.questions).length + Object.keys(draft.decisions).length;
         if (count === 0) continue;
         try {
           const result = await submitBatch({
-            workspaceId: wsId,
+            workspaceId: group.workspaceId,
+            briefId: group.briefId,
             questionAnswers: Object.values(draft.questions).map((q) => ({
               questionId: q.questionId,
               optionId: q.optionId,
@@ -2038,10 +2108,12 @@ export function BriefInboxScreen({
             compactBeforeSend,
             compactThresholdPercent: 25,
           });
-          queryClient.setQueryData(["paseo-brief", "workspace", wsId], result.brief);
-          setBatchByWorkspace((prev) => {
+          void queryClient.invalidateQueries({
+            queryKey: ["paseo-brief", "workspace", group.workspaceId],
+          });
+          setBatchByKey((prev) => {
             const next = { ...prev };
-            delete next[wsId];
+            delete next[bKey];
             return next;
           });
           if (result.deliveryOk) {
@@ -2057,8 +2129,8 @@ export function BriefInboxScreen({
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       toast.show(
         failedProjects === 0
-          ? `Sent queued batches to ${sentProjects} project${sentProjects === 1 ? "" : "s"}.`
-          : `Sent to ${sentProjects} project(s), ${failedProjects} had delivery issues.`,
+          ? `Sent queued batches to ${sentProjects} brief${sentProjects === 1 ? "" : "s"}.`
+          : `Sent to ${sentProjects} brief(s), ${failedProjects} had delivery issues.`,
         { variant: failedProjects === 0 ? "success" : "warning" },
       );
     } finally {
@@ -2196,7 +2268,7 @@ export function BriefInboxScreen({
           </Text>
           {failedDeliveries.map((item) => (
             <QuestionCard
-              key={`${item.workspaceId}:${item.question.id}`}
+              key={`${makeBriefKey(item.workspaceId, item.briefId)}:${item.question.id}`}
               question={item.question}
               decisionsById={new Map(item.affectedDecisions.map((d) => [d.id, d]))}
               nodesById={new Map()}
@@ -2208,11 +2280,11 @@ export function BriefInboxScreen({
               workspaceHeader={`${item.repoName} / ${item.branchName}`}
               onSelectNode={() => {
                 navigation?.openWorkspace({ workspaceId: item.workspaceId });
-                openBriefForWorkspace(item.workspaceId);
+                openBriefForWorkspace(item.workspaceId, item.briefId, item.agentId ?? undefined);
               }}
               onOpenBrief={() => {
                 navigation?.openWorkspace({ workspaceId: item.workspaceId });
-                openBriefForWorkspace(item.workspaceId);
+                openBriefForWorkspace(item.workspaceId, item.briefId, item.agentId ?? undefined);
               }}
               onOpenAgent={
                 item.agentId && navigation?.openAgent
@@ -2224,7 +2296,11 @@ export function BriefInboxScreen({
               compactBeforeSend={compactBeforeSend}
               onToggleCompactBeforeSend={setCompactBeforeSend}
               onSubmitAnswer={(payload) =>
-                answerMutation.mutate({ workspaceId: item.workspaceId, ...payload })
+                answerMutation.mutate({
+                  workspaceId: item.workspaceId,
+                  briefId: item.briefId,
+                  ...payload,
+                })
               }
             />
           ))}
@@ -2249,7 +2325,7 @@ export function BriefInboxScreen({
                 {waitingGroups.length === 1 ? "" : "s"})
               </Text>
             </View>
-            {queuedTotals.workspaceIds.length >= 2 && (
+            {queuedTotals.keys.length >= 2 && (
               <Pressable
                 disabled={sendingAllBatches || batchMutation.isPending}
                 accessibilityRole="button"
@@ -2275,17 +2351,17 @@ export function BriefInboxScreen({
                 >
                   {sendingAllBatches
                     ? "Sending all queued..."
-                    : `Send all queued (${queuedTotals.totalItems} across ${queuedTotals.workspaceIds.length} projects)`}
+                    : `Send all queued (${queuedTotals.totalItems} across ${queuedTotals.keys.length} briefs)`}
                 </Text>
               </Pressable>
             )}
           </View>
 
           {waitingGroups.map((group, groupIdx) => {
-            const draft = batchByWorkspace[group.workspaceId] ?? EMPTY_BATCH_DRAFT;
+            const draft = batchByKey[group.briefKey] ?? EMPTY_BATCH_DRAFT;
             return (
               <WaitingProjectGroupCard
-                key={group.workspaceId}
+                key={group.briefKey}
                 group={group}
                 draft={draft}
                 defaultExpandFirstItem={groupIdx === 0}
@@ -2299,13 +2375,17 @@ export function BriefInboxScreen({
                 }
                 completingGrill={completeGrillMutation.isPending}
                 sendingBatch={
-                  sendingAllBatches || sendingBatchWorkspaceId === group.workspaceId
+                  sendingAllBatches || sendingBatchKey === group.briefKey
                 }
                 compactBeforeSend={compactBeforeSend}
                 onToggleCompactBeforeSend={setCompactBeforeSend}
                 onOpenBrief={() => {
                   navigation?.openWorkspace({ workspaceId: group.workspaceId });
-                  openBriefForWorkspace(group.workspaceId);
+                  openBriefForWorkspace(
+                    group.workspaceId,
+                    group.briefId,
+                    group.primaryAgentId ?? undefined,
+                  );
                 }}
                 onOpenAgent={
                   group.primaryAgentId && navigation?.openAgent
@@ -2317,7 +2397,7 @@ export function BriefInboxScreen({
                     : undefined
                 }
                 onQueueQuestion={(item) => {
-                  updateProjectDraft(group.workspaceId, (prev) => ({
+                  updateProjectDraft(group.briefKey, (prev) => ({
                     ...prev,
                     questions: { ...prev.questions, [item.questionId]: item },
                   }));
@@ -2326,7 +2406,7 @@ export function BriefInboxScreen({
                   });
                 }}
                 onRemoveQueuedQuestion={(questionId) => {
-                  updateProjectDraft(group.workspaceId, (prev) => {
+                  updateProjectDraft(group.briefKey, (prev) => {
                     const nextQuestions = { ...prev.questions };
                     delete nextQuestions[questionId];
                     return { ...prev, questions: nextQuestions };
@@ -2338,7 +2418,7 @@ export function BriefInboxScreen({
                       !draft.questions[item.question.id] && item.question.options.length > 0,
                   );
                   if (unqueued.length === 0) return;
-                  updateProjectDraft(group.workspaceId, (prev) => {
+                  updateProjectDraft(group.briefKey, (prev) => {
                     const nextQuestions = { ...prev.questions };
                     for (const item of unqueued) {
                       const opt =
@@ -2360,7 +2440,7 @@ export function BriefInboxScreen({
                   );
                 }}
                 onQueueDecision={(entry) => {
-                  updateProjectDraft(group.workspaceId, (prev) => ({
+                  updateProjectDraft(group.briefKey, (prev) => ({
                     ...prev,
                     decisions: { ...prev.decisions, [entry.decisionId]: entry },
                   }));
@@ -2369,53 +2449,63 @@ export function BriefInboxScreen({
                   });
                 }}
                 onRemoveQueuedDecision={(decisionId) => {
-                  updateProjectDraft(group.workspaceId, (prev) => {
+                  updateProjectDraft(group.briefKey, (prev) => {
                     const nextDecisions = { ...prev.decisions };
                     delete nextDecisions[decisionId];
                     return { ...prev, decisions: nextDecisions };
                   });
                 }}
                 onChangeGeneralNote={(text) => {
-                  updateProjectDraft(group.workspaceId, (prev) => ({
+                  updateProjectDraft(group.briefKey, (prev) => ({
                     ...prev,
                     generalNote: text,
                   }));
                 }}
                 onChangeBatchImages={(images) => {
-                  updateProjectDraft(group.workspaceId, (prev) => ({
+                  updateProjectDraft(group.briefKey, (prev) => ({
                     ...prev,
                     images,
                   }));
                 }}
                 onClearBatch={() => {
-                  setBatchByWorkspace((prev) => {
+                  setBatchByKey((prev) => {
                     const next = { ...prev };
-                    delete next[group.workspaceId];
+                    delete next[group.briefKey];
                     return next;
                   });
                 }}
                 onSendBatch={(sendToAgent) => {
                   batchMutation.mutate({
+                    briefKey: group.briefKey,
                     workspaceId: group.workspaceId,
+                    briefId: group.briefId,
                     draft,
                     sendToAgent,
                     compactBeforeSend,
                   });
                 }}
                 onSubmitAnswer={(payload) =>
-                  answerMutation.mutate({ workspaceId: group.workspaceId, ...payload })
+                  answerMutation.mutate({
+                    workspaceId: group.workspaceId,
+                    briefId: group.briefId,
+                    ...payload,
+                  })
                 }
                 onCloseQuestion={(questionId, reason) =>
                   closeQuestionMutation.mutate({
                     workspaceId: group.workspaceId,
+                    briefId: group.briefId,
                     questionId,
                     reason,
                   })
                 }
-                onSubmitDecisionAction={(payload) => decisionMutation.mutate(payload)}
+                onSubmitDecisionAction={(payload) =>
+                  decisionMutation.mutate({ ...payload, briefId: group.briefId })
+                }
                 onCompleteGrill={(options) =>
                   completeGrillMutation.mutate({
                     workspaceId: group.workspaceId,
+                    briefId: group.briefId,
                     ...options,
                   })
                 }
@@ -2433,7 +2523,7 @@ export function BriefInboxScreen({
           </Text>
           {driftedDecisions.map((item) => (
             <PendingDecisionCard
-              key={`${item.workspaceId}:${item.decision.id}`}
+              key={`${makeBriefKey(item.workspaceId, item.briefId)}:${item.decision.id}`}
               item={item}
               theme={theme}
               compact={layout.compact}
@@ -2441,14 +2531,16 @@ export function BriefInboxScreen({
               submitting={decisionMutation.isPending}
               onOpenBrief={() => {
                 navigation?.openWorkspace({ workspaceId: item.workspaceId });
-                openBriefForWorkspace(item.workspaceId);
+                openBriefForWorkspace(item.workspaceId, item.briefId, item.agentId ?? undefined);
               }}
               onOpenAgent={
                 item.agentId && navigation?.openAgent
                   ? () => navigation.openAgent({ agentId: item.agentId!, focusHost: true })
                   : undefined
               }
-              onSubmitAction={(payload) => decisionMutation.mutate(payload)}
+              onSubmitAction={(payload) =>
+                decisionMutation.mutate({ ...payload, briefId: item.briefId })
+              }
             />
           ))}
         </View>
@@ -2518,14 +2610,18 @@ export function BriefInboxScreen({
           <View style={{ gap: 8 }}>
             {filteredProjects.map((project) => (
               <ProjectCard
-                key={project.workspaceId}
+                key={makeBriefKey(project.workspaceId, project.briefId)}
                 project={project}
                 theme={theme}
                 compact={layout.compact}
                 updatingStage={stageMutation.isPending}
                 onOpen={() => {
                   navigation?.openWorkspace({ workspaceId: project.workspaceId });
-                  openBriefForWorkspace(project.workspaceId);
+                  openBriefForWorkspace(
+                    project.workspaceId,
+                    project.briefId,
+                    project.primaryAgentId ?? undefined,
+                  );
                 }}
                 onOpenWorkspace={(wsId) => {
                   navigation?.openWorkspace({ workspaceId: wsId });
@@ -2537,7 +2633,11 @@ export function BriefInboxScreen({
                     : undefined
                 }
                 onSetStage={(stage) =>
-                  stageMutation.mutate({ workspaceId: project.workspaceId, stage })
+                  stageMutation.mutate({
+                    workspaceId: project.workspaceId,
+                    briefId: project.briefId,
+                    stage,
+                  })
                 }
               />
             ))}

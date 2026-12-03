@@ -1,4 +1,6 @@
 import {
+  type PluginAgentPanelProps,
+  type PluginTab,
   type PluginWorkspacePanelProps,
   useRpc,
   useSubscription,
@@ -43,23 +45,41 @@ import {
   ProjectSubagentsStrip,
   QuestionCard,
   ResultCardGrid,
+  StatusDot,
 } from "./components";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
 import type { AttachedImageDraft } from "./web";
 
 const tabStateSchema = z.object({
   view: z.enum(["branch", "repo"]).default("branch"),
+  briefId: z.string().optional(),
 });
 
 type DecisionFilter = "all" | "needs_call" | "drifted" | "agreed" | "built";
 
-export function BriefPanel({
+export function BriefPanel(props: PluginWorkspacePanelProps) {
+  return <BriefPanelCore {...props} />;
+}
+
+export function AgentBriefPanel(props: PluginAgentPanelProps) {
+  return <BriefPanelCore {...props} pinnedAgentId={props.params?.agentId ?? props.agentId} />;
+}
+
+function BriefPanelCore({
   theme,
   layout,
   navigation,
   workspaceId,
   tab,
-}: PluginWorkspacePanelProps) {
+  pinnedAgentId,
+}: {
+  theme: PluginWorkspacePanelProps["theme"];
+  layout: PluginWorkspacePanelProps["layout"];
+  navigation?: PluginWorkspacePanelProps["navigation"];
+  workspaceId: string;
+  tab: PluginTab;
+  pinnedAgentId?: string;
+}) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const workspace = useWorkspace(workspaceId, (w) => ({
@@ -105,9 +125,20 @@ export function BriefPanel({
   const openHtml = useRpc(openHtmlRpc);
   const requestRefresh = useRpc(requestRefreshRpc);
 
+  const requestedBriefId = pinnedAgentId ? undefined : tabState.briefId;
+  const queryScopeKey = pinnedAgentId
+    ? `agent:${pinnedAgentId}`
+    : (requestedBriefId ?? "default");
+  const briefQueryKey = ["paseo-brief", "workspace", workspaceId, queryScopeKey] as const;
+
   const briefQuery = useQuery({
-    queryKey: ["paseo-brief", "workspace", workspaceId],
-    queryFn: () => getBrief({ workspaceId }),
+    queryKey: briefQueryKey,
+    queryFn: () =>
+      getBrief({
+        workspaceId,
+        briefId: requestedBriefId,
+        agentId: pinnedAgentId,
+      }),
   });
 
   useSubscription(watchBriefSubscription, { workspaceId }, () => {
@@ -117,6 +148,8 @@ export function BriefPanel({
   });
 
   const data = briefQuery.data;
+  const activeBriefId = data?.briefId ?? requestedBriefId;
+  const availableBriefs = data?.availableBriefs ?? [];
   const branch = data?.branch ?? null;
   const repo = data?.repo ?? null;
 
@@ -141,12 +174,12 @@ export function BriefPanel({
       setSyncPendingSince(null);
       toast.show("Shared Brief synced.", { variant: "success" });
     }
-    const marker = `${workspaceId}:${branch.updatedAt}`;
+    const marker = `${workspaceId}:${activeBriefId ?? "branch"}:${branch.updatedAt}`;
     if (markedSeenForRef.current !== marker) {
       markedSeenForRef.current = marker;
-      void markSeen({ workspaceId }).catch(() => {});
+      void markSeen({ workspaceId, briefId: activeBriefId }).catch(() => {});
     }
-  }, [branch, markSeen, syncPendingSince, toast, workspaceId]);
+  }, [activeBriefId, branch, markSeen, syncPendingSince, toast, workspaceId]);
 
   const answerMutation = useMutation({
     mutationFn: (payload: {
@@ -158,9 +191,9 @@ export function BriefPanel({
       retryDelivery?: boolean;
       compactBeforeSend?: boolean;
       compactThresholdPercent?: number;
-    }) => answerQuestion({ workspaceId, ...payload }),
+    }) => answerQuestion({ workspaceId, briefId: activeBriefId, ...payload }),
     onSuccess(result) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       toast.show(result.deliveryNote, {
@@ -174,9 +207,9 @@ export function BriefPanel({
 
   const closeQuestionMutation = useMutation({
     mutationFn: (payload: { questionId: string; reason: string }) =>
-      closeQuestion({ workspaceId, ...payload }),
+      closeQuestion({ workspaceId, briefId: activeBriefId, ...payload }),
     onSuccess(result) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       toast.show(result.note, { variant: "success" });
@@ -197,9 +230,17 @@ export function BriefPanel({
       status: DecisionStatus;
       message?: string;
       notifyAgent: boolean;
-    }) => updateDecisionStatus({ workspaceId, decisionId, status, message, notifyAgent }),
+    }) =>
+      updateDecisionStatus({
+        workspaceId,
+        briefId: activeBriefId,
+        decisionId,
+        status,
+        message,
+        notifyAgent,
+      }),
     onSuccess(result) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       toast.show(result.note, { variant: result.notifiedAgentId ? "success" : "info" });
@@ -210,9 +251,10 @@ export function BriefPanel({
   });
 
   const stageMutation = useMutation({
-    mutationFn: (stage: ProjectStage) => setProjectStage({ workspaceId, stage }),
+    mutationFn: (stage: ProjectStage) =>
+      setProjectStage({ workspaceId, briefId: activeBriefId, stage }),
     onSuccess(result) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       toast.show(result.note, { variant: "success" });
@@ -223,7 +265,7 @@ export function BriefPanel({
   });
 
   const openHtmlMutation = useMutation({
-    mutationFn: () => openHtml({ workspaceId }),
+    mutationFn: () => openHtml({ workspaceId, briefId: activeBriefId }),
     onSuccess(result) {
       toast.show(result.message, { variant: result.opened ? "info" : "warning" });
     },
@@ -234,7 +276,12 @@ export function BriefPanel({
 
   const refreshMutation = useMutation({
     mutationFn: (includeRepoBaseline: boolean) =>
-      requestRefresh({ workspaceId, includeRepoBaseline }),
+      requestRefresh({
+        workspaceId,
+        briefId: activeBriefId,
+        agentId: pinnedAgentId ?? data?.primaryAgentId ?? undefined,
+        includeRepoBaseline,
+      }),
     onSuccess(result) {
       if (result.sent) {
         setSyncPendingSince(branch?.updatedAt ?? new Date().toISOString());
@@ -247,14 +294,20 @@ export function BriefPanel({
   });
 
   const startGrillMutation = useMutation({
-    mutationFn: (goal?: string) => startGrill({ workspaceId, goal }),
+    mutationFn: (goal?: string) =>
+      startGrill({
+        workspaceId,
+        briefId: activeBriefId,
+        agentId: pinnedAgentId ?? data?.primaryAgentId ?? undefined,
+        goal,
+      }),
     onSuccess(result) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       setGrillDrawerOpen(false);
       setGrillGoalDraft("");
-      setTabState({ view: "branch" });
+      setTabState({ ...tabState, view: "branch" });
       toast.show(result.message, { variant: result.sent ? "success" : "warning" });
     },
     onError(error) {
@@ -266,12 +319,16 @@ export function BriefPanel({
     mutationFn: (options: { startBuilding: boolean; cancel?: boolean; note?: string }) =>
       completeGrill({
         workspaceId,
+        briefId: activeBriefId,
+        agentId: pinnedAgentId ?? data?.primaryAgentId ?? undefined,
         startBuilding: options.startBuilding,
         cancel: Boolean(options.cancel),
         note: options.note,
+        compactBeforeSend,
+        compactThresholdPercent: 25,
       }),
     onSuccess(result) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       toast.show(result.message, { variant: result.sent ? "success" : "info" });
@@ -300,6 +357,7 @@ export function BriefPanel({
     }) =>
       submitBatch({
         workspaceId,
+        briefId: activeBriefId,
         questionAnswers: payload.questionAnswers,
         decisionNotes: payload.decisionNotes,
         nodeNotes: payload.nodeNotes,
@@ -310,7 +368,7 @@ export function BriefPanel({
         compactThresholdPercent: payload.compactThresholdPercent ?? 25,
       }),
     onSuccess(result, variables) {
-      queryClient.setQueryData(["paseo-brief", "workspace", workspaceId], result.brief);
+      queryClient.setQueryData(briefQueryKey, result.brief);
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
       if (variables.clearBatchOnSuccess) {
@@ -589,7 +647,7 @@ export function BriefPanel({
                 key={mode}
                 accessibilityRole="button"
                 onPress={() => {
-                  setTabState({ view: mode });
+                  setTabState({ ...tabState, view: mode });
                   setExpandedNodeId(null);
                   setFilterNodeId(null);
                 }}
@@ -725,6 +783,148 @@ export function BriefPanel({
           </Pressable>
         </View>
       </View>
+
+      {/* Per-agent brief switcher when multiple agent tabs have briefs in this workspace */}
+      {tabState.view === "branch" && !pinnedAgentId && availableBriefs.length > 1 && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderRadius: 10,
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+            borderWidth: 1,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 11,
+              fontWeight: "700",
+              marginRight: 2,
+            }}
+          >
+            Agent briefs ({availableBriefs.length}):
+          </Text>
+          {availableBriefs.map((opt) => {
+            const isSelected = opt.briefId === activeBriefId;
+            const dotColor =
+              opt.openQuestions > 0 || opt.grillReadyToLock
+                ? theme.colors.statusWarning
+                : opt.isRunning
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted;
+            const shortTitle =
+              opt.title.length > 26 ? `${opt.title.slice(0, 25)}…` : opt.title;
+            return (
+              <Pressable
+                key={opt.briefId}
+                accessibilityRole="button"
+                onPress={() => {
+                  setTabState({ ...tabState, view: "branch", briefId: opt.briefId });
+                  setExpandedNodeId(null);
+                  setFilterNodeId(null);
+                  setQueuedQuestions({});
+                  setQueuedDecisions({});
+                  setQueuedNodes({});
+                  setBatchGeneralNote("");
+                  setBatchImages([]);
+                  priorSeenRef.current = null;
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  backgroundColor: isSelected ? theme.colors.accent : theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: isSelected
+                    ? theme.colors.accent
+                    : opt.openQuestions > 0 || opt.grillReadyToLock
+                      ? theme.colors.statusWarning
+                      : theme.colors.border,
+                }}
+              >
+                <StatusDot
+                  color={isSelected ? theme.colors.accentForeground : dotColor}
+                  size={6}
+                />
+                <Text
+                  style={{
+                    color: isSelected ? theme.colors.accentForeground : theme.colors.foreground,
+                    fontSize: 11,
+                    fontWeight: isSelected ? "700" : "600",
+                  }}
+                >
+                  {shortTitle}
+                </Text>
+                {opt.openQuestions > 0 && (
+                  <Text
+                    style={{
+                      color: isSelected
+                        ? theme.colors.accentForeground
+                        : theme.colors.statusWarning,
+                      fontSize: 10,
+                      fontWeight: "700",
+                    }}
+                  >
+                    · {opt.openQuestions} Q
+                  </Text>
+                )}
+                {opt.grillReadyToLock && (
+                  <Text
+                    style={{
+                      color: isSelected
+                        ? theme.colors.accentForeground
+                        : theme.colors.statusSuccess,
+                      fontSize: 10,
+                      fontWeight: "700",
+                    }}
+                  >
+                    · lock
+                  </Text>
+                )}
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
+      {/* Pinned agent indicator when opened as an agent-scoped panel */}
+      {pinnedAgentId && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+            borderWidth: 1,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+            <Icon name="Compass" size={12} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+              Agent brief{data?.primaryAgentTitle ? ` · ${data.primaryAgentTitle}` : ""}
+            </Text>
+          </View>
+          {availableBriefs.length > 1 && (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {availableBriefs.length} separate briefs in this workspace
+            </Text>
+          )}
+        </View>
+      )}
 
       {/* Start Grill-me inline composer */}
       {grillDrawerOpen && tabState.view === "branch" && !isGrillOpen && (

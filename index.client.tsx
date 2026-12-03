@@ -7,7 +7,7 @@ import {
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Text, View } from "react-native";
-import { BriefPanel } from "./client/brief-panel";
+import { AgentBriefPanel, BriefPanel } from "./client/brief-panel";
 import { BriefInboxScreen } from "./client/inbox-screen";
 import { BriefWorkspaceBadge } from "./client/workspace-badge";
 import { listBriefSummariesRpc } from "./shared/contracts";
@@ -71,10 +71,13 @@ function BriefInboxSidebarItem({
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
-  function openBriefForWorkspace(workspaceId: string) {
-    if (typeof client.openPanel === "function") {
-      client.openPanel("brief", { workspaceId });
+  function openBriefForWorkspace(workspaceId: string, briefId?: string, agentId?: string) {
+    if (typeof client.openPanel !== "function") return;
+    if (agentId && briefId && briefId !== "branch") {
+      client.openPanel("agent-brief", { workspaceId, agentId });
+      return;
     }
+    client.openPanel("brief", { workspaceId });
   }
 
   function BoundInboxScreen(props: PluginScreenProps) {
@@ -112,6 +115,18 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
+  if (typeof client.addAgentPanel === "function") {
+    cleanups.push(
+      client.addAgentPanel({
+        id: "agent-brief",
+        title: "Brief",
+        icon: "Compass",
+        locations: ["workspace", "explorer"],
+        Component: AgentBriefPanel,
+      }),
+    );
+  }
+
   if (typeof client.addWorkspaceRowBadgeItem === "function") {
     cleanups.push(
       client.addWorkspaceRowBadgeItem({
@@ -132,6 +147,19 @@ export default function contribute(client: PluginClientContext) {
       context: "workspace",
       onSelect({ openPanel }) {
         openPanel("brief");
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "open-agent-brief",
+      title: "Open Agent Brief",
+      icon: "Compass",
+      keywords: ["agent", "tab", "architecture", "decisions", "grill", "brief"],
+      context: "agent",
+      onSelect({ openPanel }) {
+        openPanel("agent-brief");
       },
     }),
   );

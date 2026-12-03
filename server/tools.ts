@@ -44,9 +44,11 @@ import {
 import {
   archiveBranchBriefOnSwitch,
   computeGitBriefState,
+  listBriefIdsInDirectory,
   prependBriefUpdate,
   readBranchBriefSafe,
   readRepoBaselineSafe,
+  resolveAgentBriefId,
   resolveBriefPaths,
   saveBranchBrief,
   saveRepoBaseline,
@@ -210,29 +212,97 @@ export interface BriefToolSet {
 }
 
 export function createBriefTools(server: PluginServerContext): BriefToolSet {
+  async function resolveToolBriefPaths(
+    agent: {
+      id: string;
+      cwd: string;
+      parentAgentId?: string | null;
+      title?: string | null;
+      provider: string;
+    },
+    paseo: { agents: { list: () => Promise<{ entries: Array<{ agent: { id: string; archivedAt?: string | null; parentAgentId?: string | null; labels?: Readonly<Record<string, string>> | null } }> }> } },
+    signal?: AbortSignal,
+    explicitBriefId?: string,
+  ) {
+    if (explicitBriefId) {
+      const paths = await resolveBriefPaths(agent.cwd, signal, explicitBriefId);
+      return { paths, briefId: paths.briefId, effectiveOwnerAgentId: agent.id };
+    }
+    const listed = await paseo.agents.list().catch(() => ({ entries: [] }));
+    const allAgents = listed.entries.map((e) => e.agent);
+    const resolved = await resolveAgentBriefId({
+      cwd: agent.cwd,
+      agentId: agent.id,
+      parentAgentId: agent.parentAgentId ?? null,
+      allAgents,
+      signal,
+    });
+    const paths = await resolveBriefPaths(agent.cwd, signal, resolved.briefId);
+    return {
+      paths,
+      briefId: paths.briefId,
+      effectiveOwnerAgentId: resolved.effectiveOwnerAgentId,
+    };
+  }
+
   const briefGet = defineAgentTool({
     name: "brief_get",
     title: "Read Shared Brief",
     description:
-      "Read this worktree's Shared Brief (diagram, locked decisions, open questions) and shared repo baseline. Treat the Shared Brief as the ONLY context the human holds for this worktree.",
-    input: z.object({}),
-    async execute(_input, { agent, signal }) {
-      const paths = await resolveBriefPaths(agent.cwd, signal);
-      const [branchRes, repoRes] = await Promise.all([
+      "Read this agent's Shared Brief (diagram, locked decisions, open questions) and shared repo baseline. When multiple agent tabs share a workspace, each tab gets its own isolated brief automatically.",
+    input: z.object({
+      briefId: z
+        .string()
+        .optional()
+        .describe("Optional explicit briefId (e.g. 'branch' or 'agent:<id>') to inspect a sibling brief in this workspace"),
+    }),
+    async execute(input, { agent, paseo, signal }) {
+      const { paths, briefId } = await resolveToolBriefPaths(agent, paseo, signal, input.briefId);
+      const [branchRes, repoRes, allBriefIds] = await Promise.all([
         readBranchBriefSafe(paths),
         readRepoBaselineSafe(paths),
+        listBriefIdsInDirectory(agent.cwd, signal),
       ]);
       const branch = branchRes.brief;
       const repo = repoRes.repo;
       const git = await computeGitBriefState(paths, branch, signal);
 
+      const siblingBriefs: Array<{
+        briefId: string;
+        title: string;
+        ownerAgentId: string | null;
+        ownerAgentTitle: string | null;
+        updatedAt: string;
+      }> = [];
+      for (const otherId of allBriefIds) {
+        if (otherId === briefId) continue;
+        try {
+          const otherPaths = await resolveBriefPaths(agent.cwd, signal, otherId);
+          const otherRes = await readBranchBriefSafe(otherPaths);
+          if (otherRes.status === "ok" && otherRes.brief) {
+            siblingBriefs.push({
+              briefId: otherId,
+              title: otherRes.brief.title,
+              ownerAgentId: otherRes.brief.ownerAgentId ?? otherRes.brief.updatedByAgentId ?? null,
+              ownerAgentTitle:
+                otherRes.brief.ownerAgentTitle ?? otherRes.brief.updatedByAgentTitle ?? null,
+              updatedAt: otherRes.brief.updatedAt,
+            });
+          }
+        } catch {
+          // Ignore unreadable sibling briefs.
+        }
+      }
+
       const payload = {
         cwd: paths.cwd,
+        briefId,
         briefRoot: paths.briefRoot,
         htmlPath: paths.htmlPath,
         branchJsonPath: paths.branchJsonPath,
         repoJsonPath: paths.repoJsonPath,
         parseError: branchRes.error ?? repoRes.error,
+        siblingBriefs,
         git,
         branch,
         repo,
@@ -246,7 +316,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         const activeDecisions = branch.decisions.filter((d) => d.status !== "superseded");
         const built = activeDecisions.filter((d) => d.status === "built").length;
         lines.push(
-          `Branch brief: "${branch.title}" (${branch.repoName}/${branch.branch}) — ${built}/${activeDecisions.length} built, ${openQs} open questions.`,
+          `Shared brief [${briefId}]: "${branch.title}" (${branch.repoName}/${branch.branch}) — ${built}/${activeDecisions.length} built, ${openQs} open questions.`,
         );
         if (git.branchMismatch) {
           lines.push(
@@ -259,7 +329,15 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           );
         }
       } else {
-        lines.push(`No branch brief yet for ${paths.repoName}/${paths.branchName}.`);
+        lines.push(
+          `No brief yet for slot [${briefId}] in ${paths.repoName}/${paths.branchName}.`,
+        );
+      }
+
+      if (siblingBriefs.length > 0) {
+        lines.push(
+          `Isolated per-agent brief: ${siblingBriefs.length} other brief(s) exist in this workspace (${siblingBriefs.map((s) => `"${s.title}" [${s.briefId}]`).join(", ")}). Your writes stay scoped to [${briefId}] so tabs never overwrite each other.`,
+        );
       }
 
       if (repoRes.status === "invalid") {
@@ -351,8 +429,12 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .default(false)
         .describe("Only for non-git directories when the user explicitly requests a directory brief"),
     }),
-    async execute(input, { agent, signal }) {
-      const paths = await resolveBriefPaths(agent.cwd, signal);
+    async execute(input, { agent, paseo, signal }) {
+      const { paths, briefId, effectiveOwnerAgentId } = await resolveToolBriefPaths(
+        agent,
+        paseo,
+        signal,
+      );
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
           isError: true,
@@ -737,11 +819,14 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           lastVerifiedCommit: existing?.lastVerifiedCommit,
           lastSeenByUserAt: existing?.lastSeenByUserAt,
           updatedAt: now,
+          ownerAgentId: existing?.ownerAgentId ?? effectiveOwnerAgentId,
+          ownerAgentTitle: existing?.ownerAgentTitle ?? actor,
           updatedByAgentId: agent.id,
           updatedByAgentTitle: actor,
         };
 
         const saved = await saveBranchBrief(agent.cwd, nextBrief, {
+          briefId,
           advanceVerifiedCommit: input.verifyHead || isInitialCreate || !existing,
           signal,
         });
@@ -812,8 +897,8 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
       appendProof: z.array(decisionProofSchema).optional(),
       driftNote: z.string().nullable().optional(),
     }),
-    async execute(input, { agent, signal }) {
-      const paths = await resolveBriefPaths(agent.cwd, signal);
+    async execute(input, { agent, paseo, signal }) {
+      const { paths, briefId } = await resolveToolBriefPaths(agent, paseo, signal);
 
       return withFileLock(paths.branchJsonPath, async () => {
         const readRes = await readBranchBriefSafe(paths);
@@ -966,7 +1051,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             updatedByAgentId: agent.id,
             updatedByAgentTitle: actor,
           },
-          { advanceVerifiedCommit: false, signal },
+          { briefId, advanceVerifiedCommit: false, signal },
         );
 
         const updated = saved.branch.decisions.find((d) => d.id === input.id);
@@ -1019,8 +1104,12 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .describe("Mark affected decisions as needs_call until resolved (defaults to true for kind=decision, false for approval/action)"),
       allowNonGit: z.boolean().default(false),
     }),
-    async execute(input, { agent, signal }) {
-      const paths = await resolveBriefPaths(agent.cwd, signal);
+    async execute(input, { agent, paseo, signal }) {
+      const { paths, briefId, effectiveOwnerAgentId } = await resolveToolBriefPaths(
+        agent,
+        paseo,
+        signal,
+      );
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
           isError: true,
@@ -1146,10 +1235,12 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
               targetNodeIds: question.affectedNodeIds,
             }),
             updatedAt: now,
+            ownerAgentId: baseBrief.ownerAgentId ?? effectiveOwnerAgentId,
+            ownerAgentTitle: baseBrief.ownerAgentTitle ?? actor,
             updatedByAgentId: agent.id,
             updatedByAgentTitle: actor,
           },
-          { advanceVerifiedCommit: false, signal },
+          { briefId, advanceVerifiedCommit: false, signal },
         );
 
         return { question, saved };
@@ -1201,8 +1292,8 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .default(false)
         .describe("Keep affected decisions in needs_call instead of restoring their prior status"),
     }),
-    async execute(input, { agent, signal }) {
-      const paths = await resolveBriefPaths(agent.cwd, signal);
+    async execute(input, { agent, paseo, signal }) {
+      const { paths, briefId } = await resolveToolBriefPaths(agent, paseo, signal);
 
       return withFileLock(paths.branchJsonPath, async () => {
         const readRes = await readBranchBriefSafe(paths);
@@ -1289,7 +1380,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             updatedByAgentId: agent.id,
             updatedByAgentTitle: actor,
           },
-          { advanceVerifiedCommit: false, signal },
+          { briefId, advanceVerifiedCommit: false, signal },
         );
 
         return {
@@ -1318,8 +1409,12 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
       glossary: z.array(glossaryEntrySchema).optional(),
       allowNonGit: z.boolean().default(false),
     }),
-    async execute(input, { agent, signal }) {
-      const paths = await resolveBriefPaths(agent.cwd, signal);
+    async execute(input, { agent, paseo, signal }) {
+      const { paths, briefId, effectiveOwnerAgentId } = await resolveToolBriefPaths(
+        agent,
+        paseo,
+        signal,
+      );
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
           isError: true,

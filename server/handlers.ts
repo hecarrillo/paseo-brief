@@ -7,6 +7,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   answerQuestionRpc,
   AttachedImageInput,
+  BriefTabOption,
   closeQuestionRpc,
   completeGrillRpc,
   getBriefRpc,
@@ -36,15 +37,20 @@ import { renderBriefHtml } from "./html";
 import {
   buildProofDataUrlMap,
   computeGitBriefState,
+  DEFAULT_BRIEF_ID,
   getCachedSummary,
   getCachedWorkspaceBrief,
   getTrackedSubagentRunsForWorkspace,
+  listBriefIdsInDirectory,
   loadWorkspaceBrief,
+  normalizeBriefId,
   onBriefChange,
+  parseAgentIdFromBriefId,
   prependBriefUpdate,
   readBranchBriefSafe,
   readRepoBaseline,
   readVerifiedProofImage,
+  resolveAgentBriefId,
   resolveBriefPaths,
   saveBranchBrief,
   watchBriefDirectory,
@@ -430,22 +436,129 @@ async function pickWorkspaceBuilderAgentId(
   return picked?.id ?? null;
 }
 
+function getBriefOwnerAgentId(
+  brief?: { ownerAgentId?: string; updatedByAgentId?: string } | null,
+  briefId?: string | null,
+): string | null {
+  return brief?.ownerAgentId ?? parseAgentIdFromBriefId(briefId) ?? brief?.updatedByAgentId ?? null;
+}
+
 async function loadWorkspaceBriefWithAgent(
   paseo: PaseoServerApi,
   workspaceId: string,
   cwd: string,
   signal?: AbortSignal,
+  options?: { briefId?: string; agentId?: string },
 ): Promise<RpcOutput<typeof getBriefRpc>> {
-  const [payload, listedAgents, listedWorkspaces] = await Promise.all([
-    loadWorkspaceBrief(workspaceId, cwd, signal),
+  const [listedAgents, listedWorkspaces, existingBriefIds] = await Promise.all([
     paseo.agents.list().catch(() => ({ entries: [] as ListedAgentEntry[] })),
     paseo.workspaces.list().catch(() => ({ entries: [] })),
+    listBriefIdsInDirectory(cwd, signal),
   ]);
 
   const allAgents = listedAgents.entries;
   const allWorkspaces = listedWorkspaces.entries;
-  const resolvedCwd = path.resolve(cwd);
+  const allAgentsById = new Map(allAgents.map((e) => [e.agent.id, e.agent]));
 
+  // Determine which briefId to load.
+  let targetBriefId: string;
+  if (options?.briefId) {
+    targetBriefId = normalizeBriefId(options.briefId);
+  } else if (options?.agentId) {
+    const requestedAgent = allAgentsById.get(options.agentId);
+    const resolved = await resolveAgentBriefId({
+      cwd,
+      agentId: options.agentId,
+      parentAgentId: getParentAgentId(requestedAgent?.labels),
+      allAgents: allAgents.map((e) => e.agent),
+      signal,
+    });
+    targetBriefId = resolved.briefId;
+  } else if (existingBriefIds.length > 0) {
+    // Prefer an active (non-archived owner) brief, falling back to DEFAULT_BRIEF_ID or first brief.
+    targetBriefId = existingBriefIds.includes(DEFAULT_BRIEF_ID)
+      ? DEFAULT_BRIEF_ID
+      : existingBriefIds[0];
+  } else {
+    targetBriefId = DEFAULT_BRIEF_ID;
+  }
+
+  // Load target brief + sibling brief options in parallel.
+  const briefIdsToInspect = Array.from(new Set([...existingBriefIds, targetBriefId]));
+  const loadedSlots = await Promise.all(
+    briefIdsToInspect.map(async (slotId) => ({
+      slotId,
+      payload: await loadWorkspaceBrief(workspaceId, cwd, signal, slotId),
+    })),
+  );
+
+  const slotMap = new Map(loadedSlots.map((s) => [s.slotId, s.payload]));
+  let payload = slotMap.get(targetBriefId)!;
+
+  // Build switcher options for all existing briefs (plus target slot if pinned to an agent without a brief yet).
+  const rawOptions: Array<{ opt: BriefTabOption; isArchivedOwner: boolean }> = [];
+  for (const { slotId, payload: slotPayload } of loadedSlots) {
+    const hasFile = existingBriefIds.includes(slotId);
+    if (!hasFile && slotId !== targetBriefId) continue;
+    const ownerId =
+      getBriefOwnerAgentId(slotPayload.branch, slotId) ??
+      (slotId === targetBriefId && options?.agentId ? options.agentId : null);
+    const ownerAgent = ownerId ? allAgentsById.get(ownerId) : undefined;
+    const isArchivedOwner = Boolean(ownerAgent?.archivedAt);
+    const ownerTitle =
+      ownerAgent?.title?.trim() ||
+      ownerAgent?.provider ||
+      slotPayload.branch?.ownerAgentTitle ||
+      slotPayload.branch?.updatedByAgentTitle ||
+      null;
+    const isRunning = Boolean(
+      ownerAgent &&
+        !ownerAgent.archivedAt &&
+        (ownerAgent.status === "running" || ownerAgent.status === "initializing"),
+    );
+    rawOptions.push({
+      isArchivedOwner,
+      opt: {
+        briefId: slotId,
+        title: slotPayload.branch?.title ?? ownerTitle ?? (slotId === DEFAULT_BRIEF_ID ? "Workspace brief" : "Agent brief"),
+        ownerAgentId: ownerId,
+        ownerAgentTitle: ownerTitle,
+        isRunning,
+        openQuestions: slotPayload.summary.openQuestions,
+        grillReadyToLock: Boolean(slotPayload.summary.grillReadyToLock),
+        completionPercent: slotPayload.summary.completionPercent ?? null,
+        updatedAt: slotPayload.summary.updatedAt,
+      },
+    });
+  }
+
+  const hasNonArchivedOption = rawOptions.some((r) => !r.isArchivedOwner);
+  const filteredOptions = rawOptions
+    .filter((r) => !hasNonArchivedOption || !r.isArchivedOwner || r.opt.briefId === targetBriefId)
+    .map((r) => r.opt);
+
+  // If no explicit briefId/agentId was requested and default brief belonged to an archived agent while
+  // an active brief exists, switch automatically to the active brief.
+  if (!options?.briefId && !options?.agentId && filteredOptions.length > 0) {
+    const targetEntry = rawOptions.find((r) => r.opt.briefId === targetBriefId);
+    if (targetEntry?.isArchivedOwner && hasNonArchivedOption) {
+      const firstActive = filteredOptions[0];
+      if (firstActive && slotMap.has(firstActive.briefId)) {
+        targetBriefId = firstActive.briefId;
+        payload = slotMap.get(targetBriefId)!;
+      }
+    }
+  }
+
+  filteredOptions.sort((a, b) => {
+    const waitA = a.openQuestions + (a.grillReadyToLock ? 1 : 0);
+    const waitB = b.openQuestions + (b.grillReadyToLock ? 1 : 0);
+    if (waitA !== waitB) return waitB - waitA;
+    if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
+    return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+  });
+
+  const resolvedCwd = path.resolve(cwd);
   const currentWs = allWorkspaces.find((w) => w.id === workspaceId);
   const currentProjectId = currentWs?.projectId ?? null;
   const workspaceProjectIdById = new Map<string, string>();
@@ -510,10 +623,21 @@ async function loadWorkspaceBriefWithAgent(
       a.agent.lastUserMessageAt ?? a.agent.updatedAt,
     );
   });
-  const topMain = mainCandidates[0]?.agent ?? null;
-  const projectMainAgentIds = new Set<string>(mainCandidates.map((e) => e.agent.id));
+
+  // Prefer the brief's own owning agent (or explicitly requested agentId) when not archived.
+  const briefOwnerId =
+    options?.agentId ?? getBriefOwnerAgentId(payload.branch, targetBriefId);
+  const briefOwnerAgent = briefOwnerId ? allAgentsById.get(briefOwnerId) : undefined;
+  const topMain =
+    briefOwnerAgent && !briefOwnerAgent.archivedAt
+      ? briefOwnerAgent
+      : mainCandidates[0]?.agent ?? null;
+
+  const projectMainAgentIds =
+    filteredOptions.length > 1 && topMain
+      ? new Set<string>([topMain.id])
+      : new Set<string>(mainCandidates.map((e) => e.agent.id));
   const trackedSubagents = getTrackedSubagentRunsForWorkspace(workspaceId, cwd);
-  const allAgentsById = new Map(allAgents.map((e) => [e.agent.id, e.agent]));
   const primaryAgentContextPercent = getAgentContextPercent(topMain);
 
   const questionAgentContextPercents: Record<string, number | null> = {};
@@ -529,17 +653,22 @@ async function loadWorkspaceBriefWithAgent(
 
   const subagents = collectProjectSubagents({
     allAgents,
-    projectWorkspaceIds,
+    projectWorkspaceIds: filteredOptions.length > 1 ? new Set<string>() : projectWorkspaceIds,
     projectMainAgentIds,
     projectId: currentProjectId,
     workspaceProjectIdById,
     rootBranchName: payload.git.branch ?? payload.branch?.branch ?? "",
     workspaceBranchById,
-    trackedSubagents,
+    trackedSubagents:
+      filteredOptions.length > 1 && topMain
+        ? trackedSubagents.filter((r) => r.parentAgentId === topMain.id)
+        : trackedSubagents,
   });
 
   return {
     ...payload,
+    briefId: targetBriefId,
+    availableBriefs: filteredOptions,
     primaryAgentId: topMain?.id ?? null,
     primaryAgentTitle: topMain ? (topMain.title?.trim() || topMain.provider) : null,
     primaryAgentContextPercent,
@@ -549,12 +678,12 @@ async function loadWorkspaceBriefWithAgent(
 }
 
 export async function handleGetBrief(
-  { workspaceId }: RpcInput<typeof getBriefRpc>,
+  { workspaceId, briefId, agentId }: RpcInput<typeof getBriefRpc>,
   paseo: PaseoServerApi,
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof getBriefRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
-  return loadWorkspaceBriefWithAgent(paseo, workspaceId, cwd, signal);
+  return loadWorkspaceBriefWithAgent(paseo, workspaceId, cwd, signal, { briefId, agentId });
 }
 
 export async function handleListSummaries(
@@ -562,7 +691,11 @@ export async function handleListSummaries(
   paseo: PaseoServerApi,
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof listBriefSummariesRpc>> {
-  const { entries } = await paseo.workspaces.list();
+  const [{ entries }, { entries: allAgents }] = await Promise.all([
+    paseo.workspaces.list(),
+    paseo.agents.list().catch(() => ({ entries: [] as ListedAgentEntry[] })),
+  ]);
+  const agentsById = new Map(allAgents.map((e) => [e.agent.id, e.agent]));
   const summaries: Record<string, BriefSummary> = {};
   const waitingByDir = new Map<string, number>();
 
@@ -570,20 +703,102 @@ export async function handleListSummaries(
     entries.map(async (workspace) => {
       if (!workspace.workspaceDirectory || workspace.archivingAt) return;
       try {
-        const summary = await getCachedSummary(
-          workspace.id,
-          workspace.workspaceDirectory,
-          signal,
+        const briefIds = await listBriefIdsInDirectory(workspace.workspaceDirectory, signal);
+        if (briefIds.length <= 1) {
+          const singleBriefId = briefIds[0] ?? DEFAULT_BRIEF_ID;
+          const payload = await getCachedWorkspaceBrief(
+            workspace.id,
+            workspace.workspaceDirectory,
+            signal,
+            singleBriefId,
+          );
+          const summary = payload.summary;
+          if (summary.hasBrief || summary.hasRepoBaseline || summary.parseError) {
+            summaries[workspace.id] = summary;
+            if (!workspace.internal && !workspace.background) {
+              const dirKey = path.resolve(workspace.workspaceDirectory);
+              const waiting =
+                Math.max(summary.openQuestions, summary.needsCallDecisions) +
+                summary.failedDeliveries +
+                (summary.grillReadyToLock ? 1 : 0);
+              waitingByDir.set(dirKey, Math.max(waitingByDir.get(dirKey) ?? 0, waiting));
+            }
+          }
+          return;
+        }
+
+        // Multiple per-agent briefs in this directory: aggregate across all active briefs.
+        const loaded = await Promise.all(
+          briefIds.map((bId) =>
+            getCachedWorkspaceBrief(workspace.id, workspace.workspaceDirectory!, signal, bId),
+          ),
         );
-        if (summary.hasBrief || summary.hasRepoBaseline || summary.parseError) {
-          summaries[workspace.id] = summary;
+        const nonArchived = loaded.filter((p) => {
+          const ownerId = getBriefOwnerAgentId(p.branch, p.briefId);
+          const owner = ownerId ? agentsById.get(ownerId) : undefined;
+          return !owner?.archivedAt;
+        });
+        const activePayloads = nonArchived.length > 0 ? nonArchived : loaded.slice(0, 1);
+
+        let openQuestions = 0;
+        let failedDeliveries = 0;
+        let needsCallDecisions = 0;
+        let driftedDecisions = 0;
+        let builtDecisions = 0;
+        let totalActiveDecisions = 0;
+        let grillReadyToLock = false;
+        let hasBrief = false;
+        let hasRepoBaseline = false;
+        let isStale = false;
+        let hasUnseenChanges = false;
+        let parseError: string | null = null;
+        let latestUpdatedAt: string | null = null;
+        let dirWaiting = 0;
+
+        for (const p of activePayloads) {
+          const s = p.summary;
+          if (s.hasBrief) hasBrief = true;
+          if (s.hasRepoBaseline) hasRepoBaseline = true;
+          if (s.parseError && !parseError) parseError = s.parseError;
+          openQuestions += s.openQuestions;
+          failedDeliveries += s.failedDeliveries;
+          needsCallDecisions += s.needsCallDecisions;
+          driftedDecisions += s.driftedDecisions;
+          builtDecisions += s.builtDecisions;
+          totalActiveDecisions += s.totalActiveDecisions;
+          if (s.grillReadyToLock) grillReadyToLock = true;
+          if (s.isStale) isStale = true;
+          if (s.hasUnseenChanges) hasUnseenChanges = true;
+          if (s.updatedAt && (!latestUpdatedAt || s.updatedAt > latestUpdatedAt)) {
+            latestUpdatedAt = s.updatedAt;
+          }
+          dirWaiting +=
+            Math.max(s.openQuestions, s.needsCallDecisions) +
+            s.failedDeliveries +
+            (s.grillReadyToLock ? 1 : 0);
+        }
+
+        const first = activePayloads[0]?.summary;
+        if (first && (hasBrief || hasRepoBaseline || parseError)) {
+          summaries[workspace.id] = {
+            ...first,
+            hasBrief,
+            hasRepoBaseline,
+            parseError,
+            openQuestions,
+            failedDeliveries,
+            needsCallDecisions,
+            driftedDecisions,
+            grillReadyToLock,
+            builtDecisions,
+            totalActiveDecisions,
+            isStale,
+            hasUnseenChanges,
+            updatedAt: latestUpdatedAt,
+          };
           if (!workspace.internal && !workspace.background) {
             const dirKey = path.resolve(workspace.workspaceDirectory);
-            const waiting =
-              Math.max(summary.openQuestions, summary.needsCallDecisions) +
-              summary.failedDeliveries +
-              (summary.grillReadyToLock ? 1 : 0);
-            waitingByDir.set(dirKey, Math.max(waitingByDir.get(dirKey) ?? 0, waiting));
+            waitingByDir.set(dirKey, Math.max(waitingByDir.get(dirKey) ?? 0, dirWaiting));
           }
         }
       } catch {
@@ -650,8 +865,13 @@ export async function handleGetInbox(
 
   // Step 1: Load each unique workspace directory's cached brief once, then deduplicate workspaces
   // that share the exact same briefRoot (e.g. multiple local workspaces pointing at ~/ra).
+  // If a directory holds multiple active per-agent briefs (different tabs in the same workspace),
+  // emit one independent unit per active brief so each tab gets its own Inbox card & batch queue.
   type WorkspaceEntry = (typeof visibleWorkspaces)[number];
   type LoadedUnit = {
+    unitKey: string;
+    briefId: string;
+    siblingBriefsCount: number;
     canonicalWorkspace: WorkspaceEntry;
     mergedWorkspaces: WorkspaceEntry[];
     briefRoot: string;
@@ -679,7 +899,9 @@ export async function handleGetInbox(
     activityAt: string | null;
   };
 
-  // Deduplicate brief reads per resolved workspaceDirectory.
+  const allAgentsById = new Map(agentEntries.map((e) => [e.agent.id, e.agent]));
+
+  // Deduplicate initial brief reads per resolved workspaceDirectory.
   const payloadByDir = new Map<string, Promise<Awaited<ReturnType<typeof getCachedWorkspaceBrief>> | null>>();
   const loadForWorkspace = (ws: WorkspaceEntry) => {
     const dirKey = path.resolve(ws.workspaceDirectory!);
@@ -723,7 +945,7 @@ export async function handleGetInbox(
 
   for (const [briefRoot, group] of groupsByBriefRoot.entries()) {
     const samplePayload = group[0].payload;
-    const branch = samplePayload.branch;
+    const sampleBranch = samplePayload.branch;
 
     // Pick canonical workspace for this directory:
     // 1) Root (no parentWorkspaceId), 2) Owns branch.updatedByAgentId, 3) Running, 4) Latest activityAt.
@@ -733,16 +955,16 @@ export async function handleGetInbox(
       if (rootA !== rootB) return rootB - rootA;
 
       const authorA =
-        branch?.updatedByAgentId &&
+        sampleBranch?.updatedByAgentId &&
         (agentsByWorkspaceId.get(a.ws.id) ?? []).some(
-          (e) => e.agent.id === branch.updatedByAgentId,
+          (e) => e.agent.id === sampleBranch.updatedByAgentId,
         )
           ? 1
           : 0;
       const authorB =
-        branch?.updatedByAgentId &&
+        sampleBranch?.updatedByAgentId &&
         (agentsByWorkspaceId.get(b.ws.id) ?? []).some(
-          (e) => e.agent.id === branch.updatedByAgentId,
+          (e) => e.agent.id === sampleBranch.updatedByAgentId,
         )
           ? 1
           : 0;
@@ -757,19 +979,41 @@ export async function handleGetInbox(
 
     const canonical = sortedGroup[0];
     const workspace = canonical.ws;
-    const payload = { ...canonical.payload, workspaceId: workspace.id };
 
-    for (const member of group) {
-      aliasToCanonicalId.set(member.ws.id, workspace.id);
+    // Discover all brief files in this directory (default branch.json + .brief/agents/*.json).
+    const discoveredBriefIds = await listBriefIdsInDirectory(workspace.workspaceDirectory!, signal);
+    let slotPayloads: Array<Awaited<ReturnType<typeof getCachedWorkspaceBrief>>>;
+    if (discoveredBriefIds.length === 0) {
+      slotPayloads = [{ ...canonical.payload, workspaceId: workspace.id, briefId: DEFAULT_BRIEF_ID }];
+    } else if (discoveredBriefIds.length === 1 && discoveredBriefIds[0] === DEFAULT_BRIEF_ID) {
+      slotPayloads = [{ ...canonical.payload, workspaceId: workspace.id, briefId: DEFAULT_BRIEF_ID }];
+    } else {
+      const loadedAll = await Promise.all(
+        discoveredBriefIds.map((bId) =>
+          bId === DEFAULT_BRIEF_ID
+            ? Promise.resolve({ ...canonical.payload, workspaceId: workspace.id, briefId: DEFAULT_BRIEF_ID })
+            : getCachedWorkspaceBrief(workspace.id, workspace.workspaceDirectory!, signal, bId),
+        ),
+      );
+      const nonArchived = loadedAll.filter((p) => {
+        const ownerId = getBriefOwnerAgentId(p.branch, p.briefId);
+        const owner = ownerId ? allAgentsById.get(ownerId) : undefined;
+        return !owner?.archivedAt;
+      });
+      slotPayloads = nonArchived.length > 0 ? nonArchived : loadedAll.slice(0, 1);
     }
 
-    const workspaceName = workspace.title ?? workspace.name;
-    const repoName = branch?.repoName ?? workspace.projectDisplayName;
-    const branchName = payload.git.branch ?? branch?.branch ?? workspace.name;
+    const isMultiBrief = slotPayloads.length > 1;
+    const primaryUnitKey = isMultiBrief
+      ? `${workspace.id}::${slotPayloads[0].briefId}`
+      : workspace.id;
+    for (const member of group) {
+      aliasToCanonicalId.set(member.ws.id, primaryUnitKey);
+    }
 
     // Merge all live agents & tracked subagents across all workspaces sharing this briefRoot.
     const seenAgentIds = new Set<string>();
-    const wsAgents: typeof agentEntries = [];
+    const allGroupAgents: typeof agentEntries = [];
     for (const member of group) {
       for (const entry of [
         ...(agentsByWorkspaceId.get(member.ws.id) ?? []),
@@ -777,12 +1021,12 @@ export async function handleGetInbox(
       ]) {
         if (seenAgentIds.has(entry.agent.id)) continue;
         seenAgentIds.add(entry.agent.id);
-        wsAgents.push(entry);
+        allGroupAgents.push(entry);
       }
     }
 
     const seenTracked = new Set<string>();
-    const trackedSubagents: ReturnType<typeof getTrackedSubagentRunsForWorkspace> = [];
+    const allGroupTrackedSubagents: ReturnType<typeof getTrackedSubagentRunsForWorkspace> = [];
     for (const member of group) {
       for (const run of getTrackedSubagentRunsForWorkspace(
         member.ws.id,
@@ -790,279 +1034,333 @@ export async function handleGetInbox(
       )) {
         if (seenTracked.has(run.agentId)) continue;
         seenTracked.add(run.agentId);
-        trackedSubagents.push(run);
+        allGroupTrackedSubagents.push(run);
       }
     }
 
-    let runningAgentsCount = 0;
-    let runningSubagentsCount = 0;
-    let pendingPermissionsCount = 0;
-    let errorAgentsCount = 0;
-    const activeAgentTitles: string[] = [];
-    const trackedIds = new Set(trackedSubagents.map((r) => r.agentId));
+    for (let slotIdx = 0; slotIdx < slotPayloads.length; slotIdx += 1) {
+      const payload = slotPayloads[slotIdx];
+      const briefId = payload.briefId ?? DEFAULT_BRIEF_ID;
+      const branch = payload.branch;
+      const unitKey = isMultiBrief ? `${workspace.id}::${briefId}` : workspace.id;
 
-    for (const { agent } of wsAgents) {
-      pendingPermissionsCount += agent.pendingPermissions?.length ?? 0;
-      if (agent.status === "error") {
-        errorAgentsCount += 1;
-      }
-      const bgRunning = agent.backgroundWork?.runningCount ?? 0;
-      if (bgRunning > 0) {
-        runningSubagentsCount += bgRunning;
-      }
-      const isRunning = agent.status === "running" || agent.status === "initializing";
-      if (isRunning) {
-        runningAgentsCount += 1;
-        const title = agent.title?.trim() || agent.provider;
-        if (title && activeAgentTitles.length < 3) {
-          activeAgentTitles.push(title);
+      const workspaceName = workspace.title ?? workspace.name;
+      const repoName = branch?.repoName ?? workspace.projectDisplayName;
+      const branchName = payload.git.branch ?? branch?.branch ?? workspace.name;
+
+      // When multiple active briefs coexist in the same directory, scope live agents & status
+      // to each brief's owning agent (and its subagents) so tabs never bleed into each other.
+      const briefOwnerId = getBriefOwnerAgentId(branch, briefId);
+      const wsAgents =
+        isMultiBrief && briefOwnerId
+          ? allGroupAgents.filter((entry) => {
+              if (entry.agent.id === briefOwnerId) return true;
+              const pId = getParentAgentId(entry.agent.labels);
+              return pId === briefOwnerId;
+            })
+          : allGroupAgents;
+      const trackedSubagents =
+        isMultiBrief && briefOwnerId
+          ? allGroupTrackedSubagents.filter((r) => r.parentAgentId === briefOwnerId)
+          : allGroupTrackedSubagents;
+      const slotSeenIds = new Set(wsAgents.map((e) => e.agent.id));
+
+      let runningAgentsCount = 0;
+      let runningSubagentsCount = 0;
+      let pendingPermissionsCount = 0;
+      let errorAgentsCount = 0;
+      const activeAgentTitles: string[] = [];
+      const trackedIds = new Set(trackedSubagents.map((r) => r.agentId));
+
+      for (const { agent } of wsAgents) {
+        pendingPermissionsCount += agent.pendingPermissions?.length ?? 0;
+        if (agent.status === "error") {
+          errorAgentsCount += 1;
         }
-        const looksLikeSubagent =
-          Boolean(agent.background) ||
-          trackedIds.has(agent.id) ||
-          isDelegatedSubagent(agent.labels) ||
-          Boolean(agent.title && SUBAGENT_TITLE_RE.test(agent.title));
-        if (looksLikeSubagent && bgRunning === 0) {
+        const bgRunning = agent.backgroundWork?.runningCount ?? 0;
+        if (bgRunning > 0) {
+          runningSubagentsCount += bgRunning;
+        }
+        const isRunning = agent.status === "running" || agent.status === "initializing";
+        if (isRunning) {
+          runningAgentsCount += 1;
+          const title = agent.title?.trim() || agent.provider;
+          if (title && activeAgentTitles.length < 3) {
+            activeAgentTitles.push(title);
+          }
+          const looksLikeSubagent =
+            Boolean(agent.background) ||
+            trackedIds.has(agent.id) ||
+            isDelegatedSubagent(agent.labels) ||
+            Boolean(agent.title && SUBAGENT_TITLE_RE.test(agent.title));
+          if (looksLikeSubagent && bgRunning === 0) {
+            runningSubagentsCount += 1;
+          }
+        }
+      }
+
+      for (const run of trackedSubagents) {
+        if (!slotSeenIds.has(run.agentId)) {
           runningSubagentsCount += 1;
+          runningAgentsCount += 1;
+          const title = run.title?.trim() || run.provider;
+          if (title && activeAgentTitles.length < 3) {
+            activeAgentTitles.push(title);
+          }
         }
       }
-    }
 
-    for (const run of trackedSubagents) {
-      if (!seenAgentIds.has(run.agentId)) {
-        runningSubagentsCount += 1;
-        runningAgentsCount += 1;
-        const title = run.title?.trim() || run.provider;
-        if (title && activeAgentTitles.length < 3) {
-          activeAgentTitles.push(title);
-        }
-      }
-    }
+      const anyRunningStatus = !isMultiBrief && group.some((m) => m.ws.status === "running");
+      const anyNeedsInputStatus = !isMultiBrief && group.some((m) => m.ws.status === "needs_input");
+      const anyFailedStatus = !isMultiBrief && group.some((m) => m.ws.status === "failed");
 
-    const anyRunningStatus = group.some((m) => m.ws.status === "running");
-    const anyNeedsInputStatus = group.some((m) => m.ws.status === "needs_input");
-    const anyFailedStatus = group.some((m) => m.ws.status === "failed");
+      const isSubagentDriven = runningSubagentsCount > 0 || runningAgentsCount >= 2;
+      const isLiveRunning = runningAgentsCount > 0 || runningSubagentsCount > 0 || anyRunningStatus;
 
-    const isSubagentDriven = runningSubagentsCount > 0 || runningAgentsCount >= 2;
-    const isLiveRunning = runningAgentsCount > 0 || runningSubagentsCount > 0 || anyRunningStatus;
-
-    // Track ONLY main agents (exclude background helpers and delegated subagents spun up by a main agent).
-    const visibleWorkspaceAgents = wsAgents
-      .filter((entry) => !entry.agent.background && !isDelegatedSubagent(entry.agent.labels))
-      .slice()
-      .sort((a, b) => {
-        const rank = (entry: (typeof wsAgents)[number]) => {
-          const isRun = entry.agent.status === "running" || entry.agent.status === "initializing";
-          const isAdv =
-            Boolean(entry.agent.title?.startsWith("[Advisor]")) ||
-            entry.agent.labels?.["brief/readonly"] === "true";
-          const isOpen = entry.agent.status !== "closed";
-          const isBriefAuthor = Boolean(
-            branch?.updatedByAgentId && entry.agent.id === branch.updatedByAgentId,
+      // Track ONLY main agents (exclude background helpers and delegated subagents spun up by a main agent).
+      const visibleWorkspaceAgents = wsAgents
+        .filter((entry) => !entry.agent.background && !isDelegatedSubagent(entry.agent.labels))
+        .slice()
+        .sort((a, b) => {
+          const rank = (entry: (typeof wsAgents)[number]) => {
+            const isOwner = Boolean(briefOwnerId && entry.agent.id === briefOwnerId);
+            const isRun = entry.agent.status === "running" || entry.agent.status === "initializing";
+            const isAdv =
+              Boolean(entry.agent.title?.startsWith("[Advisor]")) ||
+              entry.agent.labels?.["brief/readonly"] === "true";
+            const isOpen = entry.agent.status !== "closed";
+            const isBriefAuthor = Boolean(
+              branch?.updatedByAgentId && entry.agent.id === branch.updatedByAgentId,
+            );
+            return (
+              (isOwner ? 16 : 0) +
+              (isRun ? 8 : 0) +
+              (isOpen ? 4 : 0) +
+              (isBriefAuthor ? 2 : 0) +
+              (isAdv ? 0 : 1)
+            );
+          };
+          const diff = rank(b) - rank(a);
+          if (diff !== 0) return diff;
+          return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
+            a.agent.lastUserMessageAt ?? a.agent.updatedAt,
           );
-          return (isRun ? 8 : 0) + (isOpen ? 4 : 0) + (isBriefAuthor ? 2 : 0) + (isAdv ? 0 : 1);
-        };
-        const diff = rank(b) - rank(a);
-        if (diff !== 0) return diff;
-        return (b.agent.lastUserMessageAt ?? b.agent.updatedAt).localeCompare(
-          a.agent.lastUserMessageAt ?? a.agent.updatedAt,
-        );
-      });
-
-    const wsAgentsById = new Map(wsAgents.map((entry) => [entry.agent.id, entry.agent]));
-    const inboxAgents: InboxAgentRef[] = visibleWorkspaceAgents.slice(0, 6).map(({ agent }) => ({
-      id: agent.id,
-      title: agent.title?.trim() || agent.provider,
-      provider: agent.provider,
-      status: agent.status,
-      isRunning: agent.status === "running" || agent.status === "initializing",
-    }));
-    const primaryAgent = inboxAgents[0] ?? null;
-
-    let screenshotProofCount = 0;
-    let pendingItemSummary: string | null = null;
-    let openWaitingApprovals = 0;
-
-    if (branch) {
-      for (const node of branch.architecture.nodes) {
-        screenshotProofCount += node.proof.filter(isScreenshotProof).length;
-      }
-      for (const dec of branch.decisions) {
-        screenshotProofCount += dec.proof.filter(isScreenshotProof).length;
-      }
-
-      const decById = new Map(branch.decisions.map((d) => [d.id, d]));
-      const nodeLabels: Record<string, string> = {};
-      for (const n of branch.architecture.nodes) {
-        nodeLabels[n.id] = n.label;
-      }
-      const coveredByOpenQuestion = new Set<string>();
-      for (const q of branch.questions) {
-        const affectedDecisions = q.affectedDecisionIds
-          .map((id) => decById.get(id))
-          .filter((d): d is NonNullable<typeof d> => Boolean(d));
-        const askingAgent = q.askedByAgentId ? wsAgentsById.get(q.askedByAgentId) : undefined;
-        const fallbackWorkspaceAgent = primaryAgent
-          ? wsAgentsById.get(primaryAgent.id)
-          : wsAgents.find(
-              (e) =>
-                !e.agent.background &&
-                !(e.agent.title?.startsWith("[Advisor]") ?? false) &&
-                e.agent.labels?.["brief/readonly"] !== "true",
-            )?.agent;
-        const resolvedAgentObj = askingAgent ?? fallbackWorkspaceAgent;
-        const resolvedAgentId = resolvedAgentObj?.id ?? primaryAgent?.id ?? null;
-        const resolvedAgentTitle =
-          resolvedAgentObj?.title?.trim() ?? q.askedByAgentTitle ?? primaryAgent?.title ?? null;
-        const resolvedAgentContextPercent = getAgentContextPercent(resolvedAgentObj);
-
-        if (q.status === "open") {
-          if (q.kind === "approval" || q.kind === "action") {
-            openWaitingApprovals += 1;
-          }
-          for (const decId of q.affectedDecisionIds) {
-            coveredByOpenQuestion.add(decId);
-          }
-          if (!pendingItemSummary) {
-            pendingItemSummary = `${q.id}: ${q.title}`;
-          }
-          openQuestions.push({
-            workspaceId: workspace.id,
-            workspaceName,
-            repoName,
-            branchName,
-            agentId: resolvedAgentId,
-            agentTitle: resolvedAgentTitle,
-            agentContextPercent: resolvedAgentContextPercent,
-            nodeLabels,
-            question: q,
-            affectedDecisions,
-          });
-        } else if (q.status === "answered" && q.deliveryStatus === "failed") {
-          failedDeliveries.push({
-            workspaceId: workspace.id,
-            workspaceName,
-            repoName,
-            branchName,
-            agentId: resolvedAgentId,
-            agentTitle: resolvedAgentTitle,
-            agentContextPercent: resolvedAgentContextPercent,
-            nodeLabels,
-            question: q,
-            affectedDecisions,
-          });
-        }
-      }
-
-      for (const dec of branch.decisions) {
-        if (dec.status === "needs_call" && !coveredByOpenQuestion.has(dec.id)) {
-          const decAgent = dec.updatedByAgentId ? wsAgentsById.get(dec.updatedByAgentId) : undefined;
-          pendingDecisions.push({
-            workspaceId: workspace.id,
-            workspaceName,
-            repoName,
-            branchName,
-            agentId: decAgent?.id ?? primaryAgent?.id ?? null,
-            agentTitle:
-              decAgent?.title?.trim() ?? dec.updatedByAgentTitle ?? primaryAgent?.title ?? null,
-            decision: dec,
-          });
-          if (!pendingItemSummary) {
-            pendingItemSummary = `Needs call (${dec.id}): ${dec.title}`;
-          }
-        } else if (dec.status === "drifted") {
-          const decAgent = dec.updatedByAgentId ? wsAgentsById.get(dec.updatedByAgentId) : undefined;
-          pendingDecisions.push({
-            workspaceId: workspace.id,
-            workspaceName,
-            repoName,
-            branchName,
-            agentId: decAgent?.id ?? primaryAgent?.id ?? null,
-            agentTitle:
-              decAgent?.title?.trim() ?? dec.updatedByAgentTitle ?? primaryAgent?.title ?? null,
-            decision: dec,
-          });
-          if (!pendingItemSummary) {
-            pendingItemSummary = `Drifted (${dec.id}): ${dec.title}`;
-          }
-        }
-      }
-
-      if (branch.grillSession?.status === "ready_to_lock") {
-        const grill = branch.grillSession;
-        const grillAgent = grill.startedByAgentId
-          ? wsAgentsById.get(grill.startedByAgentId)
-          : undefined;
-        const fallbackAgent = primaryAgent
-          ? wsAgentsById.get(primaryAgent.id)
-          : wsAgents.find(
-              (e) =>
-                !e.agent.background &&
-                !(e.agent.title?.startsWith("[Advisor]") ?? false) &&
-                e.agent.labels?.["brief/readonly"] !== "true",
-            )?.agent;
-        const resolvedGrillAgent = grillAgent ?? fallbackAgent;
-        const settledDecisionsCount = branch.decisions.filter(
-          (d) => d.status === "agreed" || d.status === "built",
-        ).length;
-        readyGrills.push({
-          workspaceId: workspace.id,
-          workspaceName,
-          repoName,
-          branchName,
-          projectTitle: branch.title,
-          agentId: resolvedGrillAgent?.id ?? primaryAgent?.id ?? null,
-          agentTitle:
-            resolvedGrillAgent?.title?.trim() ??
-            grill.startedByAgentTitle ??
-            primaryAgent?.title ??
-            null,
-          agentContextPercent: getAgentContextPercent(resolvedGrillAgent),
-          grill,
-          settledDecisionsCount,
-          nodesCount: branch.architecture.nodes.length,
-          results: branch.results ?? [],
         });
-        if (!pendingItemSummary) {
-          pendingItemSummary = `Grill Round ${grill.round} ready to lock`;
+
+      const wsAgentsById = new Map(wsAgents.map((entry) => [entry.agent.id, entry.agent]));
+      const inboxAgents: InboxAgentRef[] = visibleWorkspaceAgents.slice(0, 6).map(({ agent }) => ({
+        id: agent.id,
+        title: agent.title?.trim() || agent.provider,
+        provider: agent.provider,
+        status: agent.status,
+        isRunning: agent.status === "running" || agent.status === "initializing",
+      }));
+      const primaryAgent = inboxAgents[0] ?? null;
+
+      let screenshotProofCount = 0;
+      let pendingItemSummary: string | null = null;
+      let openWaitingApprovals = 0;
+
+      if (branch) {
+        for (const node of branch.architecture.nodes) {
+          screenshotProofCount += node.proof.filter(isScreenshotProof).length;
+        }
+        for (const dec of branch.decisions) {
+          screenshotProofCount += dec.proof.filter(isScreenshotProof).length;
+        }
+
+        const decById = new Map(branch.decisions.map((d) => [d.id, d]));
+        const nodeLabels: Record<string, string> = {};
+        for (const n of branch.architecture.nodes) {
+          nodeLabels[n.id] = n.label;
+        }
+        const coveredByOpenQuestion = new Set<string>();
+        for (const q of branch.questions) {
+          const affectedDecisions = q.affectedDecisionIds
+            .map((id) => decById.get(id))
+            .filter((d): d is NonNullable<typeof d> => Boolean(d));
+          const askingAgent = q.askedByAgentId
+            ? wsAgentsById.get(q.askedByAgentId) ?? allAgentsById.get(q.askedByAgentId)
+            : undefined;
+          const fallbackWorkspaceAgent = primaryAgent
+            ? wsAgentsById.get(primaryAgent.id)
+            : wsAgents.find(
+                (e) =>
+                  !e.agent.background &&
+                  !(e.agent.title?.startsWith("[Advisor]") ?? false) &&
+                  e.agent.labels?.["brief/readonly"] !== "true",
+              )?.agent;
+          const resolvedAgentObj =
+            askingAgent && !askingAgent.archivedAt ? askingAgent : fallbackWorkspaceAgent;
+          const resolvedAgentId = resolvedAgentObj?.id ?? primaryAgent?.id ?? null;
+          const resolvedAgentTitle =
+            resolvedAgentObj?.title?.trim() ?? q.askedByAgentTitle ?? primaryAgent?.title ?? null;
+          const resolvedAgentContextPercent = getAgentContextPercent(resolvedAgentObj);
+
+          if (q.status === "open") {
+            if (q.kind === "approval" || q.kind === "action") {
+              openWaitingApprovals += 1;
+            }
+            for (const decId of q.affectedDecisionIds) {
+              coveredByOpenQuestion.add(decId);
+            }
+            if (!pendingItemSummary) {
+              pendingItemSummary = `${q.id}: ${q.title}`;
+            }
+            openQuestions.push({
+              workspaceId: workspace.id,
+              briefId,
+              workspaceName,
+              repoName,
+              branchName,
+              agentId: resolvedAgentId,
+              agentTitle: resolvedAgentTitle,
+              agentContextPercent: resolvedAgentContextPercent,
+              nodeLabels,
+              question: q,
+              affectedDecisions,
+            });
+          } else if (q.status === "answered" && q.deliveryStatus === "failed") {
+            failedDeliveries.push({
+              workspaceId: workspace.id,
+              briefId,
+              workspaceName,
+              repoName,
+              branchName,
+              agentId: resolvedAgentId,
+              agentTitle: resolvedAgentTitle,
+              agentContextPercent: resolvedAgentContextPercent,
+              nodeLabels,
+              question: q,
+              affectedDecisions,
+            });
+          }
+        }
+
+        for (const dec of branch.decisions) {
+          if (dec.status === "needs_call" && !coveredByOpenQuestion.has(dec.id)) {
+            const decAgent = dec.updatedByAgentId ? wsAgentsById.get(dec.updatedByAgentId) : undefined;
+            pendingDecisions.push({
+              workspaceId: workspace.id,
+              briefId,
+              workspaceName,
+              repoName,
+              branchName,
+              agentId: decAgent?.id ?? primaryAgent?.id ?? null,
+              agentTitle:
+                decAgent?.title?.trim() ?? dec.updatedByAgentTitle ?? primaryAgent?.title ?? null,
+              decision: dec,
+            });
+            if (!pendingItemSummary) {
+              pendingItemSummary = `Needs call (${dec.id}): ${dec.title}`;
+            }
+          } else if (dec.status === "drifted") {
+            const decAgent = dec.updatedByAgentId ? wsAgentsById.get(dec.updatedByAgentId) : undefined;
+            pendingDecisions.push({
+              workspaceId: workspace.id,
+              briefId,
+              workspaceName,
+              repoName,
+              branchName,
+              agentId: decAgent?.id ?? primaryAgent?.id ?? null,
+              agentTitle:
+                decAgent?.title?.trim() ?? dec.updatedByAgentTitle ?? primaryAgent?.title ?? null,
+              decision: dec,
+            });
+            if (!pendingItemSummary) {
+              pendingItemSummary = `Drifted (${dec.id}): ${dec.title}`;
+            }
+          }
+        }
+
+        if (branch.grillSession?.status === "ready_to_lock") {
+          const grill = branch.grillSession;
+          const grillAgent = grill.startedByAgentId
+            ? wsAgentsById.get(grill.startedByAgentId) ?? allAgentsById.get(grill.startedByAgentId)
+            : undefined;
+          const fallbackAgent = primaryAgent
+            ? wsAgentsById.get(primaryAgent.id)
+            : wsAgents.find(
+                (e) =>
+                  !e.agent.background &&
+                  !(e.agent.title?.startsWith("[Advisor]") ?? false) &&
+                  e.agent.labels?.["brief/readonly"] !== "true",
+              )?.agent;
+          const resolvedGrillAgent =
+            grillAgent && !grillAgent.archivedAt ? grillAgent : fallbackAgent;
+          const settledDecisionsCount = branch.decisions.filter(
+            (d) => d.status === "agreed" || d.status === "built",
+          ).length;
+          readyGrills.push({
+            workspaceId: workspace.id,
+            briefId,
+            workspaceName,
+            repoName,
+            branchName,
+            projectTitle: branch.title,
+            agentId: resolvedGrillAgent?.id ?? primaryAgent?.id ?? null,
+            agentTitle:
+              resolvedGrillAgent?.title?.trim() ??
+              grill.startedByAgentTitle ??
+              primaryAgent?.title ??
+              null,
+            agentContextPercent: getAgentContextPercent(resolvedGrillAgent),
+            grill,
+            settledDecisionsCount,
+            nodesCount: branch.architecture.nodes.length,
+            results: branch.results ?? [],
+          });
+          if (!pendingItemSummary) {
+            pendingItemSummary = `Grill Round ${grill.round} ready to lock`;
+          }
         }
       }
+
+      const latestGroupActivity = isMultiBrief
+        ? branch?.updatedAt ??
+          wsAgents
+            .slice()
+            .sort((a, b) => b.agent.updatedAt.localeCompare(a.agent.updatedAt))[0]
+            ?.agent.updatedAt ??
+          null
+        : group.reduce<string | null>((acc, m) => {
+            const candidate = m.ws.activityAt ?? null;
+            if (!candidate) return acc;
+            if (!acc || candidate > acc) return candidate;
+            return acc;
+          }, branch?.updatedAt ?? null);
+
+      canonicalUnits.set(unitKey, {
+        unitKey,
+        briefId,
+        siblingBriefsCount: slotPayloads.length,
+        canonicalWorkspace: workspace,
+        mergedWorkspaces: group.map((g) => g.ws),
+        briefRoot,
+        payload,
+        wsAgents,
+        trackedSubagents,
+        workspaceName,
+        repoName,
+        branchName,
+        runningAgentsCount,
+        runningSubagentsCount,
+        pendingPermissionsCount,
+        errorAgentsCount,
+        activeAgentTitles,
+        isSubagentDriven,
+        isLiveRunning,
+        anyNeedsInputStatus,
+        anyFailedStatus,
+        inboxAgents,
+        primaryAgent,
+        screenshotProofCount,
+        pendingItemSummary,
+        openWaitingApprovals,
+        parentWorkspaceId: slotIdx === 0 ? workspace.parentWorkspaceId : undefined,
+        activityAt: latestGroupActivity,
+      });
     }
-
-    const latestGroupActivity = group.reduce<string | null>((acc, m) => {
-      const candidate = m.ws.activityAt ?? null;
-      if (!candidate) return acc;
-      if (!acc || candidate > acc) return candidate;
-      return acc;
-    }, branch?.updatedAt ?? null);
-
-    canonicalUnits.set(workspace.id, {
-      canonicalWorkspace: workspace,
-      mergedWorkspaces: group.map((g) => g.ws),
-      briefRoot,
-      payload,
-      wsAgents,
-      trackedSubagents,
-      workspaceName,
-      repoName,
-      branchName,
-      runningAgentsCount,
-      runningSubagentsCount,
-      pendingPermissionsCount,
-      errorAgentsCount,
-      activeAgentTitles,
-      isSubagentDriven,
-      isLiveRunning,
-      anyNeedsInputStatus,
-      anyFailedStatus,
-      inboxAgents,
-      primaryAgent,
-      screenshotProofCount,
-      pendingItemSummary,
-      openWaitingApprovals,
-      parentWorkspaceId: workspace.parentWorkspaceId,
-      activityAt: latestGroupActivity,
-    });
   }
 
   // Step 2: Roll up same-repo delegated child workspaces (parentWorkspaceId pointing to an active
@@ -1108,8 +1406,8 @@ export async function handleGetInbox(
   const rootUnits: LoadedUnit[] = [];
 
   for (const unit of canonicalUnits.values()) {
-    const rootId = resolveRootId(unit.canonicalWorkspace.id);
-    if (rootId === unit.canonicalWorkspace.id) {
+    const rootId = resolveRootId(unit.unitKey);
+    if (rootId === unit.unitKey) {
       rootUnits.push(unit);
     } else {
       const list = childrenByRootId.get(rootId) ?? [];
@@ -1136,9 +1434,9 @@ export async function handleGetInbox(
     }
   }
 
-  // Step 3: Build strictly one InboxProjectItem per root project, aggregating all children.
+  // Step 3: Build strictly one InboxProjectItem per root brief/project, aggregating any children.
   for (const root of rootUnits) {
-    const children = childrenByRootId.get(root.canonicalWorkspace.id) ?? [];
+    const children = childrenByRootId.get(root.unitKey) ?? [];
     const branch = root.payload.branch;
     const baseSummary = root.payload.summary;
 
@@ -1375,7 +1673,7 @@ export async function handleGetInbox(
     }
     const projectSubagents = collectProjectSubagents({
       allAgents: agentEntries,
-      projectWorkspaceIds,
+      projectWorkspaceIds: root.siblingBriefsCount > 1 ? new Set<string>() : projectWorkspaceIds,
       projectMainAgentIds,
       projectId: root.canonicalWorkspace.projectId ?? null,
       workspaceProjectIdById,
@@ -1386,6 +1684,7 @@ export async function handleGetInbox(
 
     projects.push({
       workspaceId: root.canonicalWorkspace.id,
+      briefId: root.briefId,
       workspaceName: root.workspaceName,
       repoName: root.repoName,
       branchName: root.branchName,
@@ -1401,6 +1700,7 @@ export async function handleGetInbox(
       primaryAgentId: primaryAgent?.id ?? null,
       primaryAgentTitle: primaryAgent?.title ?? null,
       primaryAgentContextPercent,
+      siblingBriefsCount: root.siblingBriefsCount,
       agents: mergedAgents,
       subagents: projectSubagents,
       childWorkspaces,
@@ -1477,7 +1777,7 @@ export async function handleSetProjectStage(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof setProjectStageRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
 
   await withFileLock(paths.branchJsonPath, async () => {
     const readRes = await readBranchBriefSafe(paths);
@@ -1515,11 +1815,13 @@ export async function handleSetProjectStage(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
   });
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   return {
     brief,
     stage: input.stage,
@@ -1528,12 +1830,12 @@ export async function handleSetProjectStage(
 }
 
 export async function handleMarkSeen(
-  { workspaceId }: RpcInput<typeof markSeenRpc>,
+  { workspaceId, briefId }: RpcInput<typeof markSeenRpc>,
   paseo: PaseoServerApi,
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof markSeenRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, briefId);
   const seenAt = new Date().toISOString();
 
   await withFileLock(paths.branchJsonPath, async () => {
@@ -1545,7 +1847,7 @@ export async function handleMarkSeen(
         ...readRes.brief,
         lastSeenByUserAt: seenAt,
       },
-      { advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
     );
   });
 
@@ -1558,7 +1860,7 @@ export async function handleAnswerQuestion(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof answerQuestionRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
 
   // Step 1 (under lock): validate and persist the user's answer + updated decision text immediately.
   const prepared = await withFileLock(paths.branchJsonPath, async () => {
@@ -1714,13 +2016,14 @@ export async function handleAnswerQuestion(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
 
     const activeGrillRound =
       existing.grillSession?.status === "active" ? existing.grillSession.round : null;
     const remainingOpenQuestions = nextQuestions.filter((q) => q.status === "open").length;
-    return { question, answerSummary, activeGrillRound, remainingOpenQuestions };
+    const ownerAgentId = getBriefOwnerAgentId(existing, paths.briefId) ?? undefined;
+    return { question, answerSummary, activeGrillRound, remainingOpenQuestions, ownerAgentId };
   });
 
   // Step 2 (OUTSIDE the file lock): deliver reply to the asking agent via Paseo.
@@ -1732,7 +2035,7 @@ export async function handleAnswerQuestion(
   let compacted = false;
 
   if (input.sendToAgent) {
-    const preferredId = input.targetAgentId ?? prepared.question.askedByAgentId;
+    const preferredId = input.targetAgentId ?? prepared.question.askedByAgentId ?? prepared.ownerAgentId;
     const target = await resolveTargetAgentForReply(paseo, input.workspaceId, cwd, preferredId);
 
     if (!target.id) {
@@ -1822,12 +2125,14 @@ export async function handleAnswerQuestion(
           ...latest.brief,
           questions: updatedQuestions,
         },
-        { advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+        { briefId: paths.briefId, advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
       );
     });
   }
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   return {
     brief,
     deliveryOk,
@@ -1843,7 +2148,7 @@ export async function handleCloseQuestion(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof closeQuestionRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
 
   const closedTitle = await withFileLock(paths.branchJsonPath, async () => {
     const readRes = await readBranchBriefSafe(paths);
@@ -1902,13 +2207,15 @@ export async function handleCloseQuestion(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
 
     return `${target.id} closed.`;
   });
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   return {
     brief,
     note: closedTitle,
@@ -1921,7 +2228,7 @@ export async function handleUpdateDecisionStatus(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof updateDecisionStatusRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
 
   const savedDecision = await withFileLock(paths.branchJsonPath, async () => {
     const readRes = await readBranchBriefSafe(paths);
@@ -1988,10 +2295,11 @@ export async function handleUpdateDecisionStatus(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
 
-    return { prev, customMessage };
+    const ownerAgentId = getBriefOwnerAgentId(existing, paths.briefId) ?? undefined;
+    return { prev, customMessage, ownerAgentId };
   });
 
   // Notify outside the file lock.
@@ -1999,7 +2307,13 @@ export async function handleUpdateDecisionStatus(
   let note = `Saved "${savedDecision.prev.id}" as ${input.status} (local only, no agent notified).`;
 
   if (input.notifyAgent) {
-    const targetId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId);
+    const resolvedTarget = await resolveTargetAgentForReply(
+      paseo,
+      input.workspaceId,
+      cwd,
+      savedDecision.ownerAgentId,
+    );
+    const targetId = resolvedTarget.id;
     if (targetId) {
       const promptLines = [
         `Shared Brief note on ${savedDecision.prev.id} ("${savedDecision.prev.title}") [status: ${input.status}]:`,
@@ -2023,17 +2337,19 @@ export async function handleUpdateDecisionStatus(
     }
   }
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   return { brief, notifiedAgentId, note };
 }
 
 export async function handleOpenHtml(
-  { workspaceId }: RpcInput<typeof openHtmlRpc>,
+  { workspaceId, briefId }: RpcInput<typeof openHtmlRpc>,
   paseo: PaseoServerApi,
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof openHtmlRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, briefId);
   const [branchRes, repo] = await Promise.all([
     readBranchBriefSafe(paths),
     readRepoBaseline(paths),
@@ -2089,7 +2405,7 @@ export async function handleSubmitBatch(
   }
 
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
 
   interface PreparedQuestion {
     questionId: string;
@@ -2344,7 +2660,7 @@ export async function handleSubmitBatch(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
 
     const activeGrillRound =
@@ -2352,12 +2668,14 @@ export async function handleSubmitBatch(
         ? existing.grillSession.round
         : null;
     const remainingOpenQuestions = nextQuestions.filter((q) => q.status === "open").length;
+    const ownerAgentId = getBriefOwnerAgentId(existing, paths.briefId) ?? undefined;
     return {
       preparedQuestions,
       preparedDecisions,
       preparedNodes,
       activeGrillRound,
       remainingOpenQuestions,
+      ownerAgentId,
     };
   });
 
@@ -2373,7 +2691,9 @@ export async function handleSubmitBatch(
   let compactedCount = 0;
 
   if (input.sendToAgent) {
-    const defaultAgentId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId);
+    const defaultAgentId = (
+      await resolveTargetAgentForReply(paseo, input.workspaceId, cwd, prepared.ownerAgentId)
+    ).id;
 
     // Group questions by their asking agent (fall back to default workspace agent only if unrecorded).
     const buckets = new Map<
@@ -2545,13 +2865,15 @@ export async function handleSubmitBatch(
         await saveBranchBrief(
           cwd,
           { ...latest.brief, questions: updatedQuestions },
-          { advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+          { briefId: paths.briefId, advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
         );
       });
     }
   }
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   const compactSuffix =
     compactedCount > 0
       ? ` (compacted ${compactedCount} agent${compactedCount === 1 ? "" : "s"} first)`
@@ -2578,7 +2900,7 @@ export async function handleReadProofImage(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof readProofImageRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
   const [branchRes, repo] = await Promise.all([
     readBranchBriefSafe(paths),
     readRepoBaseline(paths),
@@ -2590,7 +2912,18 @@ export async function handleRequestRefresh(
   input: RpcInput<typeof requestRefreshRpc>,
   paseo: PaseoServerApi,
 ): Promise<RpcOutput<typeof requestRefreshRpc>> {
-  const targetId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId, input.agentId);
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, undefined, input.briefId);
+  const existing = (await readBranchBriefSafe(paths)).brief;
+  const preferredAgentId =
+    input.agentId ?? getBriefOwnerAgentId(existing, paths.briefId) ?? undefined;
+  const resolved = await resolveTargetAgentForReply(
+    paseo,
+    input.workspaceId,
+    cwd,
+    preferredAgentId,
+  );
+  const targetId = resolved.id;
   if (!targetId) {
     return {
       sent: false,
@@ -2617,8 +2950,9 @@ export async function handleStartGrill(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof startGrillRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
-  const target = await pickWorkspaceBuilderAgent(paseo, input.workspaceId, input.agentId);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
+  const preferredAgentId = input.agentId ?? parseAgentIdFromBriefId(paths.briefId) ?? undefined;
+  const target = await pickWorkspaceBuilderAgent(paseo, input.workspaceId, preferredAgentId);
   const goal = input.goal?.trim() || undefined;
   const now = new Date().toISOString();
 
@@ -2685,10 +3019,16 @@ export async function handleStartGrill(
           }),
           lastSeenByUserAt: now,
           updatedAt: now,
+          ownerAgentId: target?.id,
+          ownerAgentTitle: target?.title,
           updatedByAgentTitle: "User",
         };
 
-    await saveBranchBrief(cwd, nextBrief, { advanceVerifiedCommit: false, signal });
+    await saveBranchBrief(cwd, nextBrief, {
+      briefId: paths.briefId,
+      advanceVerifiedCommit: false,
+      signal,
+    });
   });
 
   let sent = false;
@@ -2717,7 +3057,9 @@ export async function handleStartGrill(
     }
   }
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   return {
     brief,
     sent,
@@ -2732,7 +3074,7 @@ export async function handleCompleteGrill(
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof completeGrillRpc>> {
   const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
-  const paths = await resolveBriefPaths(cwd, signal);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
   const note = input.note?.trim() || undefined;
   const now = new Date().toISOString();
 
@@ -2784,12 +3126,16 @@ export async function handleCompleteGrill(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
     );
 
     return {
       round,
-      preferredAgentId: input.agentId ?? prevGrill?.startedByAgentId,
+      preferredAgentId:
+        input.agentId ??
+        prevGrill?.startedByAgentId ??
+        getBriefOwnerAgentId(existing, paths.briefId) ??
+        undefined,
     };
   });
 
@@ -2869,7 +3215,9 @@ export async function handleCompleteGrill(
     }
   }
 
-  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal);
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
   return {
     brief,
     sent,

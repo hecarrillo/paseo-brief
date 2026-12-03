@@ -37,8 +37,22 @@ export const projectSubagentRefSchema = z.object({
 });
 export type ProjectSubagentRef = z.infer<typeof projectSubagentRefSchema>;
 
+export const briefTabOptionSchema = z.object({
+  briefId: z.string(),
+  title: z.string(),
+  ownerAgentId: z.string().nullable(),
+  ownerAgentTitle: z.string().nullable(),
+  isRunning: z.boolean(),
+  openQuestions: z.number().int().nonnegative(),
+  grillReadyToLock: z.boolean().default(false),
+  completionPercent: z.number().int().min(0).max(100).nullable().optional(),
+  updatedAt: z.string().nullable(),
+});
+export type BriefTabOption = z.infer<typeof briefTabOptionSchema>;
+
 export const workspaceBriefPayloadSchema = z.object({
   workspaceId: z.string(),
+  briefId: z.string().default("branch"),
   workspaceDir: z.string(),
   htmlPath: z.string(),
   htmlExists: z.boolean(),
@@ -49,6 +63,7 @@ export const workspaceBriefPayloadSchema = z.object({
   questionAgentContextPercents: z
     .record(z.string(), z.number().int().min(0).max(100).nullable())
     .optional(),
+  availableBriefs: z.array(briefTabOptionSchema).default([]),
   subagents: z.array(projectSubagentRefSchema).default([]),
   branch: branchBriefSchema.nullable(),
   repo: repoBaselineSchema.nullable(),
@@ -73,6 +88,7 @@ export type InboxChildWorkspace = z.infer<typeof inboxChildWorkspaceSchema>;
 
 export const inboxQuestionItemSchema = z.object({
   workspaceId: z.string(),
+  briefId: z.string().default("branch"),
   workspaceName: z.string(),
   repoName: z.string(),
   branchName: z.string(),
@@ -87,6 +103,7 @@ export type InboxQuestionItem = z.infer<typeof inboxQuestionItemSchema>;
 
 export const inboxPendingDecisionSchema = z.object({
   workspaceId: z.string(),
+  briefId: z.string().default("branch"),
   workspaceName: z.string(),
   repoName: z.string(),
   branchName: z.string(),
@@ -98,6 +115,7 @@ export type InboxPendingDecision = z.infer<typeof inboxPendingDecisionSchema>;
 
 export const inboxReadyGrillSchema = z.object({
   workspaceId: z.string(),
+  briefId: z.string().default("branch"),
   workspaceName: z.string(),
   repoName: z.string(),
   branchName: z.string(),
@@ -125,6 +143,7 @@ export type ProjectDeliveryStatus = z.infer<typeof projectDeliveryStatusSchema>;
 
 export const inboxProjectItemSchema = z.object({
   workspaceId: z.string(),
+  briefId: z.string().default("branch"),
   workspaceName: z.string(),
   repoName: z.string(),
   branchName: z.string(),
@@ -140,6 +159,7 @@ export const inboxProjectItemSchema = z.object({
   primaryAgentId: z.string().nullable(),
   primaryAgentTitle: z.string().nullable(),
   primaryAgentContextPercent: z.number().int().min(0).max(100).nullable().optional(),
+  siblingBriefsCount: z.number().int().min(1).default(1),
   agents: z.array(inboxAgentRefSchema),
   subagents: z.array(projectSubagentRefSchema).default([]),
   childWorkspaces: z.array(inboxChildWorkspaceSchema).default([]),
@@ -170,6 +190,8 @@ export const getBriefRpc = defineRpc({
   name: "brief.get",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
+    agentId: z.string().optional(),
   }),
   output: workspaceBriefPayloadSchema,
 });
@@ -200,6 +222,7 @@ export const setProjectStageRpc = defineRpc({
   name: "brief.set-project-stage",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     stage: projectStageSchema,
   }),
   output: z.object({
@@ -213,6 +236,7 @@ export const markSeenRpc = defineRpc({
   name: "brief.mark-seen",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
   }),
   output: z.object({
     seenAt: z.string(),
@@ -230,6 +254,7 @@ export const answerQuestionRpc = defineRpc({
   name: "brief.answer-question",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     questionId: z.string().min(1),
     optionId: z.string().optional(),
     note: z.string().optional(),
@@ -253,6 +278,7 @@ export const closeQuestionRpc = defineRpc({
   name: "brief.close-question",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     questionId: z.string().min(1),
     reason: z.string().min(1).default("Completed by user"),
   }),
@@ -266,6 +292,7 @@ export const updateDecisionStatusRpc = defineRpc({
   name: "brief.update-decision-status",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     decisionId: z.string().min(1),
     status: decisionStatusSchema,
     driftNote: z.string().optional(),
@@ -283,6 +310,7 @@ export const openHtmlRpc = defineRpc({
   name: "brief.open-html",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
   }),
   output: z.object({
     opened: z.boolean(),
@@ -295,6 +323,7 @@ export const requestRefreshRpc = defineRpc({
   name: "brief.request-refresh",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     agentId: z.string().optional(),
     includeRepoBaseline: z.boolean().default(false),
   }),
@@ -309,6 +338,7 @@ export const readProofImageRpc = defineRpc({
   name: "brief.read-proof-image",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     imagePath: z.string().min(1),
   }),
   output: z.object({
@@ -341,6 +371,7 @@ export const submitBatchRpc = defineRpc({
   name: "brief.submit-batch",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     questionAnswers: z.array(batchQuestionAnswerInputSchema).default([]),
     decisionNotes: z.array(batchDecisionNoteInputSchema).default([]),
     nodeNotes: z.array(batchNodeNoteInputSchema).default([]),
@@ -364,6 +395,7 @@ export const startGrillRpc = defineRpc({
   name: "brief.start-grill",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     goal: z.string().optional(),
     agentId: z.string().optional(),
   }),
@@ -379,6 +411,7 @@ export const completeGrillRpc = defineRpc({
   name: "brief.complete-grill",
   input: z.object({
     workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
     startBuilding: z.boolean().default(true),
     cancel: z.boolean().default(false),
     note: z.string().optional(),
