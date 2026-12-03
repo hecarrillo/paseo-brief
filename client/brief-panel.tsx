@@ -8,10 +8,10 @@ import {
   useTabState,
   useWorkspace,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { z } from "zod";
 import {
   answerQuestionRpc,
@@ -30,6 +30,7 @@ import {
   type WorkspaceBriefPayload,
 } from "../shared/contracts";
 import { deriveMapVisualFromArchitecture, resolveBriefVisuals } from "../shared/diagram";
+import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import {
   computeBriefProgress,
   computeNodeProgress,
@@ -51,6 +52,7 @@ import {
   PartRow,
   QuestionCard,
   ResultList,
+  ShareBlurbCard,
 } from "./components";
 import {
   ActionButton,
@@ -58,11 +60,17 @@ import {
   SectionHeader,
   StatusDot,
   SurfaceCard,
-  ThinProgressBar,
 } from "./primitives";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
 import { useCompanionAgentId } from "./split-controller";
-import { RADIUS, SPACE, stageLabel, TYPE } from "./tokens";
+import {
+  questionKindColor,
+  questionKindLabel,
+  RADIUS,
+  SPACE,
+  stageLabel,
+  TYPE,
+} from "./tokens";
 import { VisualSection, type PartVisualMeta } from "./visuals";
 import type { AttachedImageDraft } from "./web";
 
@@ -118,19 +126,26 @@ function BriefPanelCore({
   const [tabState, setTabState] = useTabState(tab, tabStateSchema, { view: "branch" });
   const [panelWidth, setPanelWidth] = useState(layout.compact ? 360 : 540);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const [grillPromptOpen, setGrillPromptOpen] = useState(false);
   const [grillGoalDraft, setGrillGoalDraft] = useState("");
 
-  // Shared selection linking visuals <-> parts list.
+  // Shared selection linking visuals <-> parts detail.
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [expandedPartId, setExpandedPartId] = useState<string | null>(null);
   const [expandedDecisionId, setExpandedDecisionId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ProofLightboxImage | null>(null);
 
-  // Collapsed-by-default secondary sections.
-  const [showResults, setShowResults] = useState(false);
-  const [showDecisions, setShowDecisions] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
+  // Active expanded item in "Needs you" (first waiting item by default).
+  const [activeWaitingKey, setActiveWaitingKey] = useState<string | null>(null);
+
+  // Collapsed-by-default bottom drawer row (Parts, Results, Decisions, History, Blurb).
+  const [openDrawer, setOpenDrawer] = useState<
+    "parts" | "results" | "decisions" | "history" | "blurb" | null
+  >(null);
+
+  const scrollRef = useRef<NativeScrollView | null>(null);
+  const needsYouYRef = useRef<number>(0);
 
   // Batch queue state.
   const [queuedQuestions, setQueuedQuestions] = useState<Record<string, QueuedQuestionAnswer>>({});
@@ -479,10 +494,21 @@ function BriefPanelCore({
   }, [branch?.decisions, openQuestions]);
 
   const progress = useMemo(() => (branch ? computeBriefProgress(branch) : null), [branch]);
+  const purposeSentence = useMemo(() => (branch ? resolveBriefPurpose(branch) : ""), [branch]);
+  const shareCopy = useMemo(() => (branch ? buildProjectShareCopy(branch) : null), [branch]);
 
   const handleSelectPart = (partId: string) => {
     setSelectedPartId((prev) => (prev === partId ? null : partId));
     setExpandedPartId(partId);
+  };
+
+  const handleCopyShare = async (text: string, label: string) => {
+    try {
+      await copyText(text);
+      toast.show(`Copied ${label}`, { variant: "success" });
+    } catch {
+      toast.error(`Could not copy ${label}`);
+    }
   };
 
   if (briefQuery.isLoading && !payload) {
@@ -499,6 +525,77 @@ function BriefPanelCore({
     (branch?.grillSession?.status === "ready_to_lock" ? 1 : 0);
   const hasNeedsYouSection = needsYouCount > 0 || hasGrillNeedingAttention;
 
+  type WaitingItem =
+    | { key: string; kind: "grill"; label: string; title: string; age: string; color: string }
+    | {
+        key: string;
+        kind: "question";
+        label: string;
+        title: string;
+        age: string;
+        color: string;
+        question: (typeof openQuestions)[number];
+      }
+    | {
+        key: string;
+        kind: "decision";
+        label: string;
+        title: string;
+        age: string;
+        color: string;
+        decision: (typeof driftedOrCallDecisions)[number];
+      };
+
+  const waitingItems: WaitingItem[] = [];
+  if (branch?.grillSession && branch.grillSession.status !== "completed") {
+    waitingItems.push({
+      key: "grill",
+      kind: "grill",
+      label: branch.grillSession.status === "ready_to_lock" ? "Lock plan" : "Grill-me",
+      title: branch.grillSession.goal || `Round ${branch.grillSession.round}`,
+      age: formatShortTime(branch.grillSession.startedAt),
+      color:
+        branch.grillSession.status === "ready_to_lock"
+          ? theme.colors.statusSuccess
+          : theme.colors.accent,
+    });
+  }
+  for (const q of openQuestions) {
+    waitingItems.push({
+      key: `q:${q.id}`,
+      kind: "question",
+      label: questionKindLabel(q.kind),
+      title: q.title,
+      age: formatShortTime(q.askedAt),
+      color: questionKindColor(q.kind, theme),
+      question: q,
+    });
+  }
+  for (const dec of driftedOrCallDecisions) {
+    waitingItems.push({
+      key: `d:${dec.id}`,
+      kind: "decision",
+      label: dec.status === "needs_call" ? "Needs call" : "Drifted",
+      title: dec.title,
+      age: formatShortTime(dec.updatedAt),
+      color:
+        dec.status === "needs_call" ? theme.colors.statusDanger : theme.colors.statusWarning,
+      decision: dec,
+    });
+  }
+
+  const resolvedWaitingKey =
+    waitingItems.find((item) => item.key === activeWaitingKey)?.key ??
+    waitingItems[0]?.key ??
+    null;
+
+  const selectedNode =
+    selectedPartId && branch
+      ? branch.architecture.nodes.find((n) => n.id === selectedPartId) ?? null
+      : null;
+
+  const isTwoColumn = panelWidth >= 900 && hasNeedsYouSection;
+
   return (
     <View
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
@@ -510,10 +607,11 @@ function BriefPanelCore({
       }}
     >
       <ScrollView
+        ref={scrollRef}
         style={{ flex: 1 }}
         contentContainerStyle={{
           padding: SPACE.lg,
-          gap: SPACE.xl,
+          gap: SPACE.lg,
           paddingBottom: 48,
         }}
       >
@@ -602,6 +700,7 @@ function BriefPanelCore({
                     <VisualSection
                       visuals={[repoVisual]}
                       panelWidth={panelWidth}
+                      dense
                       theme={theme}
                     />
                   ) : null;
@@ -730,10 +829,10 @@ function BriefPanelCore({
             ) : null}
           </View>
         ) : (
-          /* Active Brief — calm single scroll */
+          /* Active Brief — purpose + diagram first, Needs you right below, collapsed drawers at bottom */
           <>
-            {/* 1. Header: title, 1-line summary, 1 status line, 1 thin progress bar */}
-            <View style={{ gap: SPACE.sm }}>
+            {/* 1. Header: Title, foreground purpose sentence, single status line (+ waiting jump link) */}
+            <View style={{ gap: SPACE.xs }}>
               <View
                 style={{
                   flexDirection: "row",
@@ -752,24 +851,53 @@ function BriefPanelCore({
                 >
                   {branch.title}
                 </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Brief actions"
-                  onPress={() => setMenuOpen((v) => !v)}
-                  style={({ pressed }) => ({
-                    padding: SPACE.xs,
-                    borderRadius: RADIUS.sm,
-                    backgroundColor: menuOpen ? theme.colors.surface1 : "transparent",
-                    opacity: pressed ? 0.7 : 1,
-                  })}
-                >
-                  <Icon name="MoreHorizontal" size={18} color={theme.colors.foregroundMuted} />
-                </Pressable>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                  {shareCopy ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Share blurb and one-liner"
+                      onPress={() => {
+                        setShareOpen((v) => !v);
+                        setMenuOpen(false);
+                      }}
+                      style={({ pressed }) => ({
+                        padding: SPACE.xs,
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: shareOpen ? theme.colors.surface1 : "transparent",
+                        opacity: pressed ? 0.7 : 1,
+                      })}
+                    >
+                      <Icon
+                        name="Share2"
+                        size={16}
+                        color={shareOpen ? theme.colors.accent : theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Brief actions"
+                    onPress={() => {
+                      setMenuOpen((v) => !v);
+                      setShareOpen(false);
+                    }}
+                    style={({ pressed }) => ({
+                      padding: SPACE.xs,
+                      borderRadius: RADIUS.sm,
+                      backgroundColor: menuOpen ? theme.colors.surface1 : "transparent",
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <Icon name="MoreHorizontal" size={18} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                </View>
               </View>
 
-              <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
-                {branch.impactSummary || branch.summary}
-              </Text>
+              {purposeSentence ? (
+                <Text style={{ fontSize: TYPE.body, color: theme.colors.foreground }}>
+                  {purposeSentence}
+                </Text>
+              ) : null}
 
               <View
                 style={{
@@ -777,16 +905,17 @@ function BriefPanelCore({
                   flexWrap: "wrap",
                   alignItems: "center",
                   gap: SPACE.sm,
+                  paddingTop: 2,
                 }}
               >
                 <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                  {stageLabel(branch.stage)}
                   {progress && progress.completionPercent !== null
-                    ? `${progress.completionPercent}%`
-                    : "0%"}
+                    ? ` · ${progress.completionPercent}%`
+                    : " · 0%"}
                   {progress && progress.totalActivePartsCount > 0
                     ? ` · ${progress.provenPartsCount}/${progress.totalActivePartsCount} proven`
                     : ""}
-                  {` · ${stageLabel(branch.stage)}`}
                   {branch.updatedAt ? ` · ${formatShortTime(branch.updatedAt)}` : ""}
                 </Text>
                 {payload?.git?.commitsSinceUpdate ? (
@@ -795,473 +924,817 @@ function BriefPanelCore({
                     {payload.git.commitsSinceUpdate === 1 ? "" : "s"}
                   </Text>
                 ) : null}
+                {needsYouCount > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      if (!isTwoColumn && needsYouYRef.current > 0) {
+                        scrollRef.current?.scrollTo({
+                          y: Math.max(0, needsYouYRef.current - 12),
+                          animated: true,
+                        });
+                      }
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <StatusDot color={theme.colors.statusWarning} />
+                    <Text
+                      style={{
+                        fontSize: TYPE.meta,
+                        fontWeight: "600",
+                        color: theme.colors.statusWarning,
+                      }}
+                    >
+                      {needsYouCount} need{needsYouCount === 1 ? "s" : ""} you{isTwoColumn ? "" : " ↓"}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
 
-              <ThinProgressBar percent={progress?.completionPercent ?? 0} theme={theme} />
+              {/* Inline Share & Release Blurb card */}
+              {shareOpen && shareCopy ? (
+                <View style={{ paddingTop: SPACE.xs }}>
+                  <ShareBlurbCard
+                    copy={shareCopy}
+                    theme={theme}
+                    onClose={() => setShareOpen(false)}
+                  />
+                </View>
+              ) : null}
 
-              {/* Compact overflow menu for secondary chrome (Sync, Grill, Mark done, Repo, HTML) */}
+              {/* Compact overflow menu for secondary chrome */}
               {menuOpen ? (
-                <SurfaceCard theme={theme}>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.sm }}>
-                    <ActionButton
-                      label="Sync brief"
-                      icon="RefreshCw"
-                      variant="text"
-                      theme={theme}
-                      disabled={refreshMutation.isPending}
-                      onPress={() => {
-                        setMenuOpen(false);
-                        refreshMutation.mutate({ workspaceId, briefId: activeBriefId });
-                      }}
-                    />
-                    <ActionButton
-                      label="Start grill-me"
-                      icon="Flame"
-                      variant="text"
-                      theme={theme}
-                      onPress={() => {
-                        setMenuOpen(false);
-                        setGrillPromptOpen(true);
-                      }}
-                    />
-                    <ActionButton
-                      label={branch.stage === "done" ? "Reopen" : "Mark done"}
-                      icon="CheckCircle2"
-                      variant="text"
-                      theme={theme}
-                      onPress={() => {
-                        setMenuOpen(false);
-                        const nextStage: ProjectStage =
-                          branch.stage === "done" ? "building" : "done";
-                        stageMutation.mutate({
-                          workspaceId,
-                          briefId: activeBriefId,
-                          stage: nextStage,
-                        });
-                      }}
-                    />
-                    <ActionButton
-                      label="Repo baseline"
-                      icon="BookOpen"
-                      variant="text"
-                      theme={theme}
-                      onPress={() => {
-                        setMenuOpen(false);
-                        setTabState({ ...tabState, view: "repo" });
-                      }}
-                    />
-                    <ActionButton
-                      label="HTML board"
-                      icon="ExternalLink"
-                      variant="text"
-                      theme={theme}
-                      onPress={() => {
-                        setMenuOpen(false);
-                        openHtmlMutation.mutate({ workspaceId, briefId: activeBriefId });
-                      }}
-                    />
-                  </View>
-                </SurfaceCard>
-              ) : null}
-
-              {grillPromptOpen ? (
-                <SurfaceCard theme={theme}>
-                  <TextInput
-                    value={grillGoalDraft}
-                    onChangeText={setGrillGoalDraft}
-                    placeholder="What should we grill and design? (optional)"
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: TYPE.body,
-                      backgroundColor: theme.colors.surface0,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      borderRadius: RADIUS.sm,
-                      paddingHorizontal: SPACE.sm,
-                      paddingVertical: 7,
-                    }}
-                  />
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
-                    <ActionButton
-                      label="Start grill-me"
-                      variant="primary"
-                      theme={theme}
-                      disabled={startGrillMutation.isPending}
-                      onPress={() =>
-                        startGrillMutation.mutate({
-                          workspaceId,
-                          briefId: activeBriefId,
-                          goal: grillGoalDraft.trim() || undefined,
-                        })
-                      }
-                    />
-                    <ActionButton
-                      label="Cancel"
-                      variant="text"
-                      theme={theme}
-                      onPress={() => setGrillPromptOpen(false)}
-                    />
-                  </View>
-                </SurfaceCard>
-              ) : null}
-            </View>
-
-            {/* 2. Needs you (hidden completely when nothing awaits the user) */}
-            {hasNeedsYouSection ? (
-              <View style={{ gap: SPACE.md }}>
-                <SectionHeader
-                  title="Needs you"
-                  count={needsYouCount > 0 ? needsYouCount : undefined}
-                  theme={theme}
-                />
-
-                {branch.grillSession && branch.grillSession.status !== "completed" ? (
-                  <GrillBanner
-                    session={branch.grillSession}
-                    settledDecisionCount={branch.decisions.filter((d) => d.status !== "superseded").length}
-                    partCount={branch.architecture.nodes.length}
-                    theme={theme}
-                    busy={completeGrillMutation.isPending}
-                    onComplete={(action, finalNote) =>
-                      completeGrillMutation.mutate({
-                        workspaceId,
-                        briefId: activeBriefId,
-                        startBuilding: action === "lock_and_build",
-                        cancel: action === "cancel",
-                        note: finalNote,
-                        compactBeforeSend,
-                      })
-                    }
-                  />
-                ) : null}
-
-                {openQuestions.map((q) => (
-                  <QuestionCard
-                    key={q.id}
-                    question={q}
-                    theme={theme}
-                    panelWidth={panelWidth}
-                    partsById={partsById}
-                    nodeLabelById={nodeLabelById}
-                    onSelectNode={handleSelectPart}
-                    submitting={answerMutation.isPending}
-                    queuedAnswer={queuedQuestions[q.id]}
-                    onSubmit={(ans) =>
-                      answerMutation.mutate({
-                        workspaceId,
-                        briefId: activeBriefId,
-                        questionId: q.id,
-                        optionId: ans.optionId,
-                        note: ans.note,
-                        images: toImageInputs(ans.images),
-                        sendToAgent: ans.sendToAgent,
-                        compactBeforeSend,
-                      })
-                    }
-                    onQueueAnswer={(ans) =>
-                      setQueuedQuestions((prev) => ({
-                        ...prev,
-                        [q.id]: {
-                          questionId: q.id,
-                          questionTitle: q.title,
-                          optionId: ans.optionId,
-                          optionLabel: ans.optionLabel,
-                          note: ans.note,
-                          images: ans.images,
-                        },
-                      }))
-                    }
-                    onRemoveQueuedAnswer={() =>
-                      setQueuedQuestions((prev) => {
-                        const next = { ...prev };
-                        delete next[q.id];
-                        return next;
-                      })
-                    }
-                    onDismiss={() =>
-                      dismissMutation.mutate({
-                        workspaceId,
-                        briefId: activeBriefId,
-                        questionId: q.id,
-                        reason: "Dismissed from Shared Brief.",
-                      })
-                    }
-                  />
-                ))}
-
-                {driftedOrCallDecisions.map((dec) => (
-                  <SurfaceCard key={dec.id} theme={theme}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
-                      <StatusDot
-                        color={
-                          dec.status === "needs_call"
-                            ? theme.colors.statusDanger
-                            : theme.colors.statusWarning
-                        }
-                      />
-                      <Text
-                        style={{
-                          fontSize: TYPE.body,
-                          fontWeight: "600",
-                          color: theme.colors.foreground,
-                          flex: 1,
-                        }}
-                      >
-                        {dec.title}
-                      </Text>
-                    </View>
-                    <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
-                      {dec.driftNote || dec.decision}
-                    </Text>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+                <View style={{ paddingTop: SPACE.xs }}>
+                  <SurfaceCard theme={theme}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.sm }}>
+                      {shareCopy ? (
+                        <>
+                          <ActionButton
+                            label="Copy 1-liner"
+                            icon="Copy"
+                            variant="text"
+                            theme={theme}
+                            onPress={() => {
+                              setMenuOpen(false);
+                              void handleCopyShare(shareCopy.oneLiner, "1-liner");
+                            }}
+                          />
+                          <ActionButton
+                            label="Copy blurb"
+                            icon="Share2"
+                            variant="text"
+                            theme={theme}
+                            onPress={() => {
+                              setMenuOpen(false);
+                              void handleCopyShare(shareCopy.releaseBlurb, "release blurb");
+                            }}
+                          />
+                        </>
+                      ) : null}
                       <ActionButton
-                        label={dec.status === "needs_call" ? "Approve decision" : "Confirm built"}
-                        variant="primary"
+                        label="Sync brief"
+                        icon="RefreshCw"
+                        variant="text"
                         theme={theme}
-                        onPress={() =>
-                          decisionStatusMutation.mutate({
+                        disabled={refreshMutation.isPending}
+                        onPress={() => {
+                          setMenuOpen(false);
+                          refreshMutation.mutate({ workspaceId, briefId: activeBriefId });
+                        }}
+                      />
+                      <ActionButton
+                        label="Start grill-me"
+                        icon="Flame"
+                        variant="text"
+                        theme={theme}
+                        onPress={() => {
+                          setMenuOpen(false);
+                          setGrillPromptOpen(true);
+                        }}
+                      />
+                      <ActionButton
+                        label={branch.stage === "done" ? "Reopen" : "Mark done"}
+                        icon="CheckCircle2"
+                        variant="text"
+                        theme={theme}
+                        onPress={() => {
+                          setMenuOpen(false);
+                          const nextStage: ProjectStage =
+                            branch.stage === "done" ? "building" : "done";
+                          stageMutation.mutate({
                             workspaceId,
                             briefId: activeBriefId,
-                            decisionId: dec.id,
-                            status: dec.status === "needs_call" ? "agreed" : "built",
-                          })
-                        }
+                            stage: nextStage,
+                          });
+                        }}
+                      />
+                      <ActionButton
+                        label="Repo baseline"
+                        icon="BookOpen"
+                        variant="text"
+                        theme={theme}
+                        onPress={() => {
+                          setMenuOpen(false);
+                          setTabState({ ...tabState, view: "repo" });
+                        }}
+                      />
+                      <ActionButton
+                        label="HTML board"
+                        icon="ExternalLink"
+                        variant="text"
+                        theme={theme}
+                        onPress={() => {
+                          setMenuOpen(false);
+                          openHtmlMutation.mutate({ workspaceId, briefId: activeBriefId });
+                        }}
                       />
                     </View>
                   </SurfaceCard>
-                ))}
-              </View>
-            ) : null}
+                </View>
+              ) : null}
 
-            {/* Active Batch Send Bar */}
-            <BatchSendBar
-              theme={theme}
-              queuedQuestions={Object.values(queuedQuestions)}
-              queuedDecisions={Object.values(queuedDecisions)}
-              queuedNodes={Object.values(queuedNodes)}
-              generalNote={batchGeneralNote}
-              onChangeGeneralNote={setBatchGeneralNote}
-              batchImages={batchImages}
-              onChangeBatchImages={setBatchImages}
-              sending={batchMutation.isPending}
-              onRemoveQuestion={(id) =>
-                setQueuedQuestions((prev) => {
-                  const next = { ...prev };
-                  delete next[id];
-                  return next;
-                })
-              }
-              onRemoveDecision={(id) =>
-                setQueuedDecisions((prev) => {
-                  const next = { ...prev };
-                  delete next[id];
-                  return next;
-                })
-              }
-              onRemoveNode={(id) =>
-                setQueuedNodes((prev) => {
-                  const next = { ...prev };
-                  delete next[id];
-                  return next;
-                })
-              }
-              onClearAll={() => {
-                setQueuedQuestions({});
-                setQueuedDecisions({});
-                setQueuedNodes({});
-                setBatchGeneralNote("");
-                setBatchImages([]);
-              }}
-              onSend={(sendToAgent) => {
-                const allImages = [
-                  ...Object.values(queuedQuestions).flatMap((q) => q.images ?? []),
-                  ...batchImages,
-                ];
-                batchMutation.mutate({
-                  workspaceId,
-                  briefId: activeBriefId,
-                  sendToAgent,
-                  compactBeforeSend,
-                  questionAnswers: Object.values(queuedQuestions).map((q) => ({
-                    questionId: q.questionId,
-                    optionId: q.optionId,
-                    note: q.note,
-                    images: toImageInputs(q.images),
-                  })),
-                  decisionNotes: Object.values(queuedDecisions).map((d) => ({
-                    decisionId: d.decisionId,
-                    status: d.approveCall ? "agreed" : "drifted",
-                    message: d.note,
-                  })),
-                  nodeNotes: Object.values(queuedNodes).map((n) => ({
-                    nodeId: n.nodeId,
-                    message: n.note,
-                  })),
-                  generalNote: batchGeneralNote.trim() || undefined,
-                  images: toImageInputs(allImages.length > 0 ? allImages : undefined),
-                });
-              }}
-            />
+              {grillPromptOpen ? (
+                <View style={{ paddingTop: SPACE.xs }}>
+                  <SurfaceCard theme={theme}>
+                    <TextInput
+                      value={grillGoalDraft}
+                      onChangeText={setGrillGoalDraft}
+                      placeholder="What should we grill and design? (optional)"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: TYPE.body,
+                        backgroundColor: theme.colors.surface0,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        borderRadius: RADIUS.sm,
+                        paddingHorizontal: SPACE.sm,
+                        paddingVertical: 7,
+                      }}
+                    />
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+                      <ActionButton
+                        label="Start grill-me"
+                        variant="primary"
+                        theme={theme}
+                        disabled={startGrillMutation.isPending}
+                        onPress={() =>
+                          startGrillMutation.mutate({
+                            workspaceId,
+                            briefId: activeBriefId,
+                            goal: grillGoalDraft.trim() || undefined,
+                          })
+                        }
+                      />
+                      <ActionButton
+                        label="Cancel"
+                        variant="text"
+                        theme={theme}
+                        onPress={() => setGrillPromptOpen(false)}
+                      />
+                    </View>
+                  </SurfaceCard>
+                </View>
+              ) : null}
+            </View>
 
-            {/* 3. Visual (native map/steps/tree/table or generated Mermaid) */}
-            {visuals.length > 0 ? (
-              <VisualSection
-                visuals={visuals}
-                partsById={partsById}
-                selectedPartId={selectedPartId}
-                onSelectPart={handleSelectPart}
-                panelWidth={panelWidth}
-                theme={theme}
-              />
-            ) : null}
+            {/* 2 & 3. Diagram first + Needs you right below (or side-by-side at >= 900px) */}
+            {(() => {
+              const diagramBlock = (
+                <View style={{ gap: SPACE.md }}>
+                  {visuals.length > 0 ? (
+                    <VisualSection
+                      visuals={visuals}
+                      partsById={partsById}
+                      selectedPartId={selectedPartId}
+                      highlightedPartIds={questionNodeIds}
+                      onSelectPart={handleSelectPart}
+                      panelWidth={isTwoColumn ? Math.floor(panelWidth * 0.52) : panelWidth}
+                      dense={!isTwoColumn && hasNeedsYouSection}
+                      theme={theme}
+                    />
+                  ) : null}
 
-            {/* 4. Parts list (flat two-line rows with hairline dividers) */}
-            {branch.architecture.nodes.length > 0 ? (
-              <View style={{ gap: SPACE.xs }}>
-                <SectionHeader
-                  title="Parts"
-                  count={branch.architecture.nodes.length}
-                  theme={theme}
-                />
-                <View style={{ gap: 0 }}>
-                  {branch.architecture.nodes.map((node, idx) => (
-                    <View key={node.id}>
+                  {/* Selected part detail right under the diagram (replaces duplicate Parts list) */}
+                  {selectedNode ? (
+                    <View
+                      style={{
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: theme.colors.surface1,
+                        padding: SPACE.xs,
+                      }}
+                    >
                       <PartRow
-                        node={node}
+                        node={selectedNode}
                         workspaceId={workspaceId}
                         theme={theme}
-                        selected={selectedPartId === node.id}
-                        expanded={expandedPartId === node.id}
-                        hasOpenQuestion={questionNodeIds.has(node.id)}
-                        queuedNote={queuedNodes[node.id]?.note}
-                        onSelect={() =>
-                          setSelectedPartId((prev) => (prev === node.id ? null : node.id))
-                        }
-                        onToggleExpand={() =>
-                          setExpandedPartId((prev) => (prev === node.id ? null : node.id))
-                        }
+                        selected={false}
+                        expanded
+                        hasOpenQuestion={questionNodeIds.has(selectedNode.id)}
+                        queuedNote={queuedNodes[selectedNode.id]?.note}
+                        onSelect={() => setSelectedPartId(null)}
+                        onToggleExpand={() => setSelectedPartId(null)}
                         onQueueNote={(note) =>
                           setQueuedNodes((prev) => ({
                             ...prev,
-                            [node.id]: { nodeId: node.id, nodeLabel: node.label, note },
+                            [selectedNode.id]: {
+                              nodeId: selectedNode.id,
+                              nodeLabel: selectedNode.label,
+                              note,
+                            },
                           }))
                         }
                         onClearQueuedNote={() =>
                           setQueuedNodes((prev) => {
                             const next = { ...prev };
-                            delete next[node.id];
+                            delete next[selectedNode.id];
                             return next;
                           })
                         }
                         onOpenLightbox={setLightboxImage}
                       />
-                      {idx < branch.architecture.nodes.length - 1 ? (
-                        <HairlineDivider theme={theme} />
-                      ) : null}
                     </View>
-                  ))}
+                  ) : null}
                 </View>
-              </View>
-            ) : null}
+              );
 
-            {/* 5. Results & Decisions (collapsed count rows by default) */}
-            {branch.results.length > 0 ? (
-              <View style={{ gap: SPACE.sm }}>
-                <SectionHeader
-                  title="Results"
-                  count={branch.results.length}
-                  theme={theme}
-                  collapsible
-                  expanded={showResults}
-                  onToggle={() => setShowResults((v) => !v)}
-                />
-                {showResults ? (
-                  <ResultList
-                    cards={branch.results}
+              const activeWaiting =
+                waitingItems.find((item) => item.key === resolvedWaitingKey) ?? null;
+              const collapsedWaiting = waitingItems.filter(
+                (item) => item.key !== resolvedWaitingKey,
+              );
+
+              const needsYouBlock = hasNeedsYouSection ? (
+                <View
+                  style={{ gap: SPACE.md }}
+                  onLayout={(e) => {
+                    needsYouYRef.current = e.nativeEvent.layout.y;
+                  }}
+                >
+                  <SectionHeader
+                    title="Needs you"
+                    count={needsYouCount > 0 ? needsYouCount : undefined}
                     theme={theme}
-                    panelWidth={panelWidth}
-                    nodeLabelById={nodeLabelById}
-                    onSelectNode={handleSelectPart}
                   />
-                ) : null}
-              </View>
-            ) : null}
 
-            {branch.decisions.length > 0 ? (
-              <View style={{ gap: SPACE.xs }}>
-                <SectionHeader
-                  title="Decisions"
-                  count={branch.decisions.length}
+                  {activeWaiting ? (
+                    activeWaiting.kind === "grill" && branch.grillSession ? (
+                      <GrillBanner
+                        session={branch.grillSession}
+                        settledDecisionCount={
+                          branch.decisions.filter((d) => d.status !== "superseded").length
+                        }
+                        partCount={branch.architecture.nodes.length}
+                        theme={theme}
+                        busy={completeGrillMutation.isPending}
+                        onComplete={(action, finalNote) =>
+                          completeGrillMutation.mutate({
+                            workspaceId,
+                            briefId: activeBriefId,
+                            startBuilding: action === "lock_and_build",
+                            cancel: action === "cancel",
+                            note: finalNote,
+                            compactBeforeSend,
+                          })
+                        }
+                      />
+                    ) : activeWaiting.kind === "question" ? (
+                      <QuestionCard
+                        key={activeWaiting.question.id}
+                        question={activeWaiting.question}
+                        theme={theme}
+                        panelWidth={isTwoColumn ? Math.floor(panelWidth * 0.44) : panelWidth}
+                        partsById={partsById}
+                        nodeLabelById={nodeLabelById}
+                        onSelectNode={handleSelectPart}
+                        submitting={answerMutation.isPending}
+                        queuedAnswer={queuedQuestions[activeWaiting.question.id]}
+                        onSubmit={(ans) =>
+                          answerMutation.mutate({
+                            workspaceId,
+                            briefId: activeBriefId,
+                            questionId: activeWaiting.question.id,
+                            optionId: ans.optionId,
+                            note: ans.note,
+                            images: toImageInputs(ans.images),
+                            sendToAgent: ans.sendToAgent,
+                            compactBeforeSend,
+                          })
+                        }
+                        onQueueAnswer={(ans) =>
+                          setQueuedQuestions((prev) => ({
+                            ...prev,
+                            [activeWaiting.question.id]: {
+                              questionId: activeWaiting.question.id,
+                              questionTitle: activeWaiting.question.title,
+                              optionId: ans.optionId,
+                              optionLabel: ans.optionLabel,
+                              note: ans.note,
+                              images: ans.images,
+                            },
+                          }))
+                        }
+                        onRemoveQueuedAnswer={() =>
+                          setQueuedQuestions((prev) => {
+                            const next = { ...prev };
+                            delete next[activeWaiting.question.id];
+                            return next;
+                          })
+                        }
+                        onDismiss={() =>
+                          dismissMutation.mutate({
+                            workspaceId,
+                            briefId: activeBriefId,
+                            questionId: activeWaiting.question.id,
+                            reason: "Dismissed from Shared Brief.",
+                          })
+                        }
+                      />
+                    ) : activeWaiting.kind === "decision" ? (
+                      <SurfaceCard key={activeWaiting.decision.id} theme={theme}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+                          <StatusDot color={activeWaiting.color} />
+                          <Text
+                            style={{
+                              fontSize: TYPE.body,
+                              fontWeight: "600",
+                              color: theme.colors.foreground,
+                              flex: 1,
+                            }}
+                          >
+                            {activeWaiting.decision.title}
+                          </Text>
+                        </View>
+                        <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
+                          {activeWaiting.decision.driftNote || activeWaiting.decision.decision}
+                        </Text>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+                          <ActionButton
+                            label={
+                              activeWaiting.decision.status === "needs_call"
+                                ? "Approve decision"
+                                : "Confirm built"
+                            }
+                            variant="primary"
+                            theme={theme}
+                            onPress={() =>
+                              decisionStatusMutation.mutate({
+                                workspaceId,
+                                briefId: activeBriefId,
+                                decisionId: activeWaiting.decision.id,
+                                status:
+                                  activeWaiting.decision.status === "needs_call"
+                                    ? "agreed"
+                                    : "built",
+                              })
+                            }
+                          />
+                        </View>
+                      </SurfaceCard>
+                    ) : null
+                  ) : null}
+
+                  {/* Additional waiting items as compact 40px rows */}
+                  {collapsedWaiting.length > 0 ? (
+                    <View style={{ gap: 0 }}>
+                      {collapsedWaiting.map((item, idx) => {
+                        const isQueued =
+                          item.kind === "question"
+                            ? Boolean(queuedQuestions[item.question.id])
+                            : item.kind === "decision"
+                              ? Boolean(queuedDecisions[item.decision.id])
+                              : false;
+                        return (
+                          <View key={item.key}>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => setActiveWaitingKey(item.key)}
+                              style={({ pressed }) => ({
+                                minHeight: 40,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: SPACE.sm,
+                                paddingVertical: SPACE.xs,
+                                opacity: pressed ? 0.72 : 1,
+                              })}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: SPACE.sm,
+                                  flex: 1,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <StatusDot color={isQueued ? theme.colors.accent : item.color} />
+                                <Text
+                                  style={{
+                                    fontSize: TYPE.meta,
+                                    fontWeight: "600",
+                                    color: isQueued ? theme.colors.accent : item.color,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {isQueued ? "Queued" : item.label}
+                                </Text>
+                                <Text
+                                  style={{
+                                    fontSize: TYPE.body,
+                                    color: theme.colors.foreground,
+                                    flex: 1,
+                                    minWidth: 0,
+                                  }}
+                                  numberOfLines={1}
+                                >
+                                  {item.title}
+                                </Text>
+                              </View>
+                              {item.age ? (
+                                <Text
+                                  style={{
+                                    fontSize: TYPE.meta,
+                                    color: theme.colors.foregroundMuted,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {item.age}
+                                </Text>
+                              ) : null}
+                            </Pressable>
+                            {idx < collapsedWaiting.length - 1 ? (
+                              <HairlineDivider theme={theme} />
+                            ) : null}
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+
+                  <BatchSendBar
+                    theme={theme}
+                    queuedQuestions={Object.values(queuedQuestions)}
+                    queuedDecisions={Object.values(queuedDecisions)}
+                    queuedNodes={Object.values(queuedNodes)}
+                    generalNote={batchGeneralNote}
+                    onChangeGeneralNote={setBatchGeneralNote}
+                    batchImages={batchImages}
+                    onChangeBatchImages={setBatchImages}
+                    sending={batchMutation.isPending}
+                    onRemoveQuestion={(id) =>
+                      setQueuedQuestions((prev) => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      })
+                    }
+                    onRemoveDecision={(id) =>
+                      setQueuedDecisions((prev) => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      })
+                    }
+                    onRemoveNode={(id) =>
+                      setQueuedNodes((prev) => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      })
+                    }
+                    onClearAll={() => {
+                      setQueuedQuestions({});
+                      setQueuedDecisions({});
+                      setQueuedNodes({});
+                      setBatchGeneralNote("");
+                      setBatchImages([]);
+                    }}
+                    onSend={(sendToAgent) => {
+                      const allImages = [
+                        ...Object.values(queuedQuestions).flatMap((q) => q.images ?? []),
+                        ...batchImages,
+                      ];
+                      batchMutation.mutate({
+                        workspaceId,
+                        briefId: activeBriefId,
+                        sendToAgent,
+                        compactBeforeSend,
+                        questionAnswers: Object.values(queuedQuestions).map((q) => ({
+                          questionId: q.questionId,
+                          optionId: q.optionId,
+                          note: q.note,
+                          images: toImageInputs(q.images),
+                        })),
+                        decisionNotes: Object.values(queuedDecisions).map((d) => ({
+                          decisionId: d.decisionId,
+                          status: d.approveCall ? "agreed" : "drifted",
+                          message: d.note,
+                        })),
+                        nodeNotes: Object.values(queuedNodes).map((n) => ({
+                          nodeId: n.nodeId,
+                          message: n.note,
+                        })),
+                        generalNote: batchGeneralNote.trim() || undefined,
+                        images: toImageInputs(allImages.length > 0 ? allImages : undefined),
+                      });
+                    }}
+                  />
+                </View>
+              ) : (
+                /* Batch bar still renders if user queued part/decision notes with 0 open questions */
+                <BatchSendBar
                   theme={theme}
-                  collapsible
-                  expanded={showDecisions}
-                  onToggle={() => setShowDecisions((v) => !v)}
+                  queuedQuestions={Object.values(queuedQuestions)}
+                  queuedDecisions={Object.values(queuedDecisions)}
+                  queuedNodes={Object.values(queuedNodes)}
+                  generalNote={batchGeneralNote}
+                  onChangeGeneralNote={setBatchGeneralNote}
+                  batchImages={batchImages}
+                  onChangeBatchImages={setBatchImages}
+                  sending={batchMutation.isPending}
+                  onRemoveQuestion={(id) =>
+                    setQueuedQuestions((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    })
+                  }
+                  onRemoveDecision={(id) =>
+                    setQueuedDecisions((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    })
+                  }
+                  onRemoveNode={(id) =>
+                    setQueuedNodes((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    })
+                  }
+                  onClearAll={() => {
+                    setQueuedQuestions({});
+                    setQueuedDecisions({});
+                    setQueuedNodes({});
+                    setBatchGeneralNote("");
+                    setBatchImages([]);
+                  }}
+                  onSend={(sendToAgent) => {
+                    const allImages = [
+                      ...Object.values(queuedQuestions).flatMap((q) => q.images ?? []),
+                      ...batchImages,
+                    ];
+                    batchMutation.mutate({
+                      workspaceId,
+                      briefId: activeBriefId,
+                      sendToAgent,
+                      compactBeforeSend,
+                      questionAnswers: Object.values(queuedQuestions).map((q) => ({
+                        questionId: q.questionId,
+                        optionId: q.optionId,
+                        note: q.note,
+                        images: toImageInputs(q.images),
+                      })),
+                      decisionNotes: Object.values(queuedDecisions).map((d) => ({
+                        decisionId: d.decisionId,
+                        status: d.approveCall ? "agreed" : "drifted",
+                        message: d.note,
+                      })),
+                      nodeNotes: Object.values(queuedNodes).map((n) => ({
+                        nodeId: n.nodeId,
+                        message: n.note,
+                      })),
+                      generalNote: batchGeneralNote.trim() || undefined,
+                      images: toImageInputs(allImages.length > 0 ? allImages : undefined),
+                    });
+                  }}
                 />
-                {showDecisions ? (
-                  <View style={{ gap: 0 }}>
-                    {branch.decisions.map((dec, idx) => (
-                      <View key={dec.id}>
-                        <DecisionRow
-                          decision={dec}
-                          workspaceId={workspaceId}
-                          theme={theme}
-                          expanded={expandedDecisionId === dec.id}
-                          queuedNote={queuedDecisions[dec.id]?.note}
-                          onToggleExpand={() =>
-                            setExpandedDecisionId((prev) => (prev === dec.id ? null : dec.id))
-                          }
-                          onUpdateStatus={(status: DecisionStatus) =>
-                            decisionStatusMutation.mutate({
-                              workspaceId,
-                              briefId: activeBriefId,
-                              decisionId: dec.id,
-                              status,
-                            })
-                          }
-                          onQueueNote={(note) =>
-                            setQueuedDecisions((prev) => ({
-                              ...prev,
-                              [dec.id]: {
-                                decisionId: dec.id,
-                                decisionTitle: dec.title,
-                                note,
-                              },
-                            }))
-                          }
-                          onClearQueuedNote={() =>
-                            setQueuedDecisions((prev) => {
-                              const next = { ...prev };
-                              delete next[dec.id];
-                              return next;
-                            })
-                          }
-                          onOpenLightbox={setLightboxImage}
-                        />
-                        {idx < branch.decisions.length - 1 ? (
-                          <HairlineDivider theme={theme} />
-                        ) : null}
-                      </View>
-                    ))}
+              );
+
+              if (isTwoColumn) {
+                return (
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: SPACE.xl }}>
+                    <View style={{ flex: 1.15, minWidth: 0 }}>{diagramBlock}</View>
+                    <View style={{ flex: 1, minWidth: 0 }}>{needsYouBlock}</View>
                   </View>
-                ) : null}
-              </View>
-            ) : null}
+                );
+              }
 
-            {/* 6. History (collapsed drawer at the bottom — replaces top Latest updates feed) */}
-            {branch.updates.length > 0 ? (
-              <View style={{ gap: SPACE.sm }}>
-                <SectionHeader
-                  title="History"
-                  count={branch.updates.length}
-                  theme={theme}
-                  collapsible
-                  expanded={showHistory}
-                  onToggle={() => setShowHistory((v) => !v)}
-                />
-                {showHistory ? <HistoryList updates={branch.updates} theme={theme} /> : null}
-              </View>
-            ) : null}
+              return (
+                <>
+                  {diagramBlock}
+                  {needsYouBlock}
+                </>
+              );
+            })()}
+
+            {/* 4. Collapsed bottom drawer row: Parts, Results, Decisions, History, Blurb */}
+            {(() => {
+              const autoShowParts = branch.architecture.nodes.length === 1;
+              const drawerItems: Array<{
+                id: "parts" | "results" | "decisions" | "history" | "blurb";
+                label: string;
+                count?: number;
+              }> = [];
+              if (branch.architecture.nodes.length > 0) {
+                drawerItems.push({
+                  id: "parts",
+                  label: "Parts",
+                  count: branch.architecture.nodes.length,
+                });
+              }
+              if (branch.results.length > 0) {
+                drawerItems.push({
+                  id: "results",
+                  label: "Results",
+                  count: branch.results.length,
+                });
+              }
+              if (branch.decisions.length > 0) {
+                drawerItems.push({
+                  id: "decisions",
+                  label: "Decisions",
+                  count: branch.decisions.length,
+                });
+              }
+              if (branch.updates.length > 0) {
+                drawerItems.push({
+                  id: "history",
+                  label: "History",
+                  count: branch.updates.length,
+                });
+              }
+              if (shareCopy) {
+                drawerItems.push({ id: "blurb", label: "Blurb" });
+              }
+
+              const effectiveDrawer =
+                openDrawer ?? (autoShowParts ? "parts" : null);
+
+              return (
+                <View style={{ gap: SPACE.md, paddingTop: SPACE.xs }}>
+                  <HairlineDivider theme={theme} />
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: SPACE.lg,
+                    }}
+                  >
+                    {drawerItems.map((item) => {
+                      const active = effectiveDrawer === item.id;
+                      return (
+                        <Pressable
+                          key={item.id}
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setOpenDrawer((prev) => (prev === item.id ? null : item.id))
+                          }
+                          style={({ pressed }) => ({
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingVertical: 2,
+                            opacity: pressed ? 0.72 : 1,
+                          })}
+                        >
+                          <Icon
+                            name={active ? "ChevronDown" : "ChevronRight"}
+                            size={13}
+                            color={
+                              active ? theme.colors.accent : theme.colors.foregroundMuted
+                            }
+                          />
+                          <Text
+                            style={{
+                              fontSize: TYPE.body,
+                              fontWeight: active ? "600" : "500",
+                              color: active
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {item.label}
+                          </Text>
+                          {typeof item.count === "number" ? (
+                            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                              {item.count}
+                            </Text>
+                          ) : null}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {effectiveDrawer === "parts" ? (
+                    <View style={{ gap: 0 }}>
+                      {branch.architecture.nodes.map((node, idx) => (
+                        <View key={node.id}>
+                          <PartRow
+                            node={node}
+                            workspaceId={workspaceId}
+                            theme={theme}
+                            selected={selectedPartId === node.id}
+                            expanded={expandedPartId === node.id || autoShowParts}
+                            hasOpenQuestion={questionNodeIds.has(node.id)}
+                            queuedNote={queuedNodes[node.id]?.note}
+                            onSelect={() =>
+                              setSelectedPartId((prev) => (prev === node.id ? null : node.id))
+                            }
+                            onToggleExpand={() =>
+                              setExpandedPartId((prev) => (prev === node.id ? null : node.id))
+                            }
+                            onQueueNote={(note) =>
+                              setQueuedNodes((prev) => ({
+                                ...prev,
+                                [node.id]: { nodeId: node.id, nodeLabel: node.label, note },
+                              }))
+                            }
+                            onClearQueuedNote={() =>
+                              setQueuedNodes((prev) => {
+                                const next = { ...prev };
+                                delete next[node.id];
+                                return next;
+                              })
+                            }
+                            onOpenLightbox={setLightboxImage}
+                          />
+                          {idx < branch.architecture.nodes.length - 1 ? (
+                            <HairlineDivider theme={theme} />
+                          ) : null}
+                        </View>
+                      ))}
+                    </View>
+                  ) : effectiveDrawer === "results" ? (
+                    <ResultList
+                      cards={branch.results}
+                      theme={theme}
+                      panelWidth={panelWidth}
+                      nodeLabelById={nodeLabelById}
+                      onSelectNode={handleSelectPart}
+                    />
+                  ) : effectiveDrawer === "decisions" ? (
+                    <View style={{ gap: 0 }}>
+                      {branch.decisions.map((dec, idx) => (
+                        <View key={dec.id}>
+                          <DecisionRow
+                            decision={dec}
+                            workspaceId={workspaceId}
+                            theme={theme}
+                            expanded={expandedDecisionId === dec.id}
+                            queuedNote={queuedDecisions[dec.id]?.note}
+                            onToggleExpand={() =>
+                              setExpandedDecisionId((prev) => (prev === dec.id ? null : dec.id))
+                            }
+                            onUpdateStatus={(status: DecisionStatus) =>
+                              decisionStatusMutation.mutate({
+                                workspaceId,
+                                briefId: activeBriefId,
+                                decisionId: dec.id,
+                                status,
+                              })
+                            }
+                            onQueueNote={(note) =>
+                              setQueuedDecisions((prev) => ({
+                                ...prev,
+                                [dec.id]: {
+                                  decisionId: dec.id,
+                                  decisionTitle: dec.title,
+                                  note,
+                                },
+                              }))
+                            }
+                            onClearQueuedNote={() =>
+                              setQueuedDecisions((prev) => {
+                                const next = { ...prev };
+                                delete next[dec.id];
+                                return next;
+                              })
+                            }
+                            onOpenLightbox={setLightboxImage}
+                          />
+                          {idx < branch.decisions.length - 1 ? (
+                            <HairlineDivider theme={theme} />
+                          ) : null}
+                        </View>
+                      ))}
+                    </View>
+                  ) : effectiveDrawer === "history" ? (
+                    <HistoryList updates={branch.updates} theme={theme} />
+                  ) : effectiveDrawer === "blurb" && shareCopy ? (
+                    <ShareBlurbCard copy={shareCopy} theme={theme} />
+                  ) : null}
+                </View>
+              );
+            })()}
           </>
         )}
       </ScrollView>

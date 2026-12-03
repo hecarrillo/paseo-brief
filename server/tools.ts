@@ -33,6 +33,7 @@ import {
   type RepoBaseline,
 } from "../shared/schema";
 import { sanitizeMermaidSource } from "../shared/diagram";
+import { isPlaceholderSummary } from "../shared/share-copy";
 import {
   STE_LIMITS,
   validateArchitecture,
@@ -62,6 +63,8 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- Treat the workspace Shared Brief (`brief_get`) as the ONLY context the human holds for this worktree. It sits in a 50/50 companion pane beside your chat, so keep it calm, scannable, and free of chat narration.",
   "- Never assume the human read earlier chat updates or recalls details across worktrees.",
   "- Update the Shared Brief (`brief_update_branch`, `brief_update_decision`, `brief_update_repo_baseline`) so tracked work parts (`architecture.nodes`), visuals (`visuals[]`), per-part completion %, proof, results cards, impact summary, and stage (`planning` | `building` | `ready_to_test` | `done`) stay true.",
+  "- The first screen is the purpose `summary` plus the parts diagram. Use 3–9 parts, connect every part with one or more edges (1–3 word verb labels from the source part's view), and list nodes in flow order.",
+  "- Keep `oneLiner` (one crisp sentence telling teammates what you are doing) and `releaseBlurb` (ready-to-paste product/team pitch of what users notice, before vs now, and any user action needed — plain words, no file paths or code jargon, never claim more than shipped) updated on `brief_update_branch`.",
   "- Choose the right visual kind in `visuals[]` (on `brief_update_branch`) and `visual` (on `brief_ask_question`) instead of forcing everything into a flowchart: `map` (components exchanging data across groups; never linear chains), `steps` (rollouts, migrations, pipelines, UI journeys), `tree` (root-cause trees, breakdowns), `table` (option comparisons, schema fields), `sequence` (calls over time), `states` (state machines), `entities` (data models), or `mermaid` (other allowlisted diagram types). Link elements back to tracked work parts with `partId`.",
   "- On every changed/added architecture part (`architecture.upsertNodes`), set `deliveryStage` (`planned`=0% | `implementing`=25% | `implemented`=50% | `tested_dev`=75% | `prod_gated`=90% | `shipped_prod`=100%), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). NEVER report 100% unless live in prod and working for real users with no gates (implementation done = 50%, tested in dev = 75%). Use `results[]` cards for benchmark scores, eval findings, or concrete bug examples.",
   "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
@@ -369,12 +372,28 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
       "Create or update this worktree's Shared Brief and regenerate `.brief/board.html`. Upserts nodes, edges, and decisions. Protects locked decision text, requires proof for `built`, enforces ASD-STE100 limits and ID checks, and only advances lastVerifiedCommit when verifyHead is true (or on initial creation).",
     input: z.object({
       title: z.string().min(1).optional().describe("Short title (max 10 words)"),
-      summary: z.string().min(1).optional().describe("STE summary (max 2 sentences, 20 words each)"),
+      summary: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("What this work is, for a reader who has never seen it. No status. (max 2 sentences, 20 words each)"),
       impactSummary: z
         .string()
         .min(1)
         .optional()
         .describe("Short STE summary of user or system impact shown in Brief Inbox (max 2 sentences, 20 words each)"),
+      oneLiner: z
+        .string()
+        .min(1)
+        .max(240)
+        .optional()
+        .describe("One crisp plain-English sentence to tell teammates what you are doing (no file paths or code jargon)."),
+      releaseBlurb: z
+        .string()
+        .min(1)
+        .max(2400)
+        .optional()
+        .describe("Ready-to-paste release blurb selling the feature for teammates (plain language, what users notice, before vs now, and any user action needed; no file paths or code jargon; never claim more than shipped)."),
       stage: projectStageSchema
         .optional()
         .describe("Delivery stage shown in Brief Inbox: planning | building | ready_to_test | done"),
@@ -816,6 +835,8 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           title: nextTitle,
           summary: nextSummary,
           impactSummary: input.impactSummary ?? existing?.impactSummary,
+          oneLiner: input.oneLiner ?? existing?.oneLiner,
+          releaseBlurb: input.releaseBlurb ?? existing?.releaseBlurb,
           stage: input.stage ?? existing?.stage,
           grillSession: nextGrillSession,
           nonGoals: input.nonGoals ?? existing?.nonGoals ?? [],
@@ -876,6 +897,39 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         } else if (input.stage === "ready_to_test" && openQuestions.length === 0) {
           reminderParts.push(
             `NOTE: Stage is ready_to_test with 0 open cards. If any manual follow-up step, backfill/migration --apply command, deploy, flag toggle, or PR merge remains for the user, call brief_ask_question (kind: "action" or "approval", attaching runnable commands[]) before finishing your turn.`,
+          );
+        }
+
+        // Non-blocking first-glance structure hints (never break existing briefs).
+        const savedNodes = saved.branch.architecture.nodes;
+        const savedEdges = saved.branch.architecture.edges;
+        if (isPlaceholderSummary(saved.branch.summary)) {
+          reminderParts.push(
+            `TIP: Replace the placeholder summary with 1-2 sentences explaining what this work is for a reader who has never seen it.`,
+          );
+        }
+        if (savedNodes.length >= 3 && savedEdges.length === 0) {
+          reminderParts.push(
+            `TIP: ${savedNodes.length} parts have 0 edges. Add labeled architecture.upsertEdges (1-3 word verb phrases) so the parts diagram shows how they connect.`,
+          );
+        } else if (savedNodes.length >= 2 && savedEdges.length > 0) {
+          const connected = new Set<string>();
+          for (const e of savedEdges) {
+            connected.add(e.from);
+            connected.add(e.to);
+          }
+          const orphanLabels = savedNodes
+            .filter((n) => !connected.has(n.id))
+            .map((n) => n.label);
+          if (orphanLabels.length > 0) {
+            reminderParts.push(
+              `TIP: Part(s) without an edge: ${orphanLabels.slice(0, 4).join(", ")}. Connect each part so the first-glance diagram shows how it fits.`,
+            );
+          }
+        }
+        if (savedNodes.length > 9) {
+          reminderParts.push(
+            `TIP: ${savedNodes.length} parts is dense for a first-glance diagram. Aim for 3-9 clear parts when possible.`,
           );
         }
         const reminder = reminderParts.length > 0 ? `\n\n${reminderParts.join("\n")}` : "";

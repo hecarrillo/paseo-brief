@@ -3,7 +3,7 @@ import {
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -30,7 +30,9 @@ import {
   formatShortTime,
   GrillBanner,
   QuestionCard,
+  ShareBlurbCard,
 } from "./components";
+import { FlowDiagram } from "./flow-diagram";
 import {
   ActionButton,
   BadgePill,
@@ -100,6 +102,7 @@ interface WaitingGroup {
   projectTitle: string;
   repoBranch: string;
   agentId: string | null;
+  project: InboxProjectItem | null;
   entries: WaitingEntry[];
 }
 
@@ -157,6 +160,7 @@ export function BriefInboxScreen({
   const [screenWidth, setScreenWidth] = useState(layout.compact ? 420 : 1080);
   const [segment, setSegment] = useState<InboxSegment>("waiting");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [compactShowPartsKey, setCompactShowPartsKey] = useState<string | null>(null);
   const [queuesByGroup, setQueuesByGroup] = useState<Record<string, ProjectQueueState>>({});
   const [sendingAll, setSendingAll] = useState(false);
 
@@ -396,6 +400,7 @@ export function BriefInboxScreen({
           projectTitle: proj?.title || fallbackName,
           repoBranch: `${repoName}/${branchName}`,
           agentId: agentId ?? proj?.primaryAgentId ?? null,
+          project: proj ?? null,
           entries: [],
         };
         groupMap.set(gk, g);
@@ -613,56 +618,139 @@ export function BriefInboxScreen({
   const renderDetail = (entry: WaitingEntry, detailWidth: number) => {
     const groupQueue = queuesByGroup[entry.groupKey] ?? EMPTY_QUEUE;
     const group = groups.find((g) => g.groupKey === entry.groupKey);
+    const projectSummary =
+      group?.project?.summaryText?.trim() || group?.project?.impactSummary?.trim() || "";
+    const projectOverview = group?.project?.overview;
+    const affectedPartIds = new Set<string>(
+      entry.type === "question"
+        ? entry.item.question.affectedNodeIds
+        : entry.type === "decision"
+          ? entry.item.decision.affectsNodes
+          : [],
+    );
+    const showCompactParts = !isMasterDetail && compactShowPartsKey === entry.key;
 
     return (
       <View style={{ gap: SPACE.md }}>
         {/* Context bar for the selected item */}
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: SPACE.sm,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text
-              style={{ fontSize: TYPE.body, fontWeight: "600", color: theme.colors.foreground }}
-              numberOfLines={1}
-            >
-              {group?.projectTitle}
-            </Text>
-            <Text
-              style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
-              numberOfLines={1}
-            >
-              {group?.repoBranch}
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs }}>
-            <ActionButton
-              label="Open brief"
-              icon="Compass"
-              variant="text"
-              theme={theme}
-              onPress={() => {
-                navigation?.openWorkspace({ workspaceId: entry.workspaceId, focusHost: true });
-                openBriefForWorkspace(entry.workspaceId, entry.briefId, group?.agentId ?? undefined);
-              }}
-            />
-            {group?.agentId && navigation?.openAgent ? (
+        <View style={{ gap: SPACE.xs }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              gap: SPACE.sm,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text
+                style={{ fontSize: TYPE.heading, fontWeight: "600", color: theme.colors.foreground }}
+                numberOfLines={1}
+              >
+                {group?.projectTitle}
+              </Text>
+              <Text
+                style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
+                numberOfLines={1}
+              >
+                {group?.repoBranch}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs }}>
+              {group?.project?.releaseBlurb ? (
+                <ActionButton
+                  label="Blurb"
+                  icon="Copy"
+                  variant="text"
+                  theme={theme}
+                  onPress={async () => {
+                    try {
+                      await copyText(group.project!.releaseBlurb!);
+                      toast.show("Copied release blurb", { variant: "success" });
+                    } catch {
+                      toast.error("Could not copy release blurb");
+                    }
+                  }}
+                />
+              ) : null}
               <ActionButton
-                label="Agent"
-                icon="MessageSquare"
+                label="Open brief"
+                icon="Compass"
                 variant="text"
                 theme={theme}
-                onPress={() =>
-                  navigation.openAgent({ agentId: group.agentId!, focusHost: true })
-                }
+                onPress={() => {
+                  navigation?.openWorkspace({ workspaceId: entry.workspaceId, focusHost: true });
+                  openBriefForWorkspace(entry.workspaceId, entry.briefId, group?.agentId ?? undefined);
+                }}
               />
-            ) : null}
+              {group?.agentId && navigation?.openAgent ? (
+                <ActionButton
+                  label="Agent"
+                  icon="MessageSquare"
+                  variant="text"
+                  theme={theme}
+                  onPress={() =>
+                    navigation.openAgent({ agentId: group.agentId!, focusHost: true })
+                  }
+                />
+              ) : null}
+            </View>
           </View>
+
+          {projectSummary ? (
+            <Text style={{ fontSize: TYPE.body, color: theme.colors.foreground }}>
+              {projectSummary}
+            </Text>
+          ) : null}
         </View>
+
+        {/* Compact project parts diagram above the card (always on master-detail, toggled on compact) */}
+        {projectOverview ? (
+          isMasterDetail ? (
+            <FlowDiagram
+              visual={projectOverview}
+              highlightedPartIds={affectedPartIds}
+              panelWidth={detailWidth}
+              dense
+              theme={theme}
+            />
+          ) : (
+            <View style={{ gap: SPACE.sm }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() =>
+                  setCompactShowPartsKey((prev) => (prev === entry.key ? null : entry.key))
+                }
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <Icon
+                  name={showCompactParts ? "ChevronDown" : "ChevronRight"}
+                  size={12}
+                  color={theme.colors.accent}
+                />
+                <Text style={{ fontSize: TYPE.meta, fontWeight: "500", color: theme.colors.accent }}>
+                  {showCompactParts
+                    ? "Hide parts"
+                    : `Show parts (${group?.project?.partLabels.length || ""})`}
+                </Text>
+              </Pressable>
+              {showCompactParts ? (
+                <FlowDiagram
+                  visual={projectOverview}
+                  highlightedPartIds={affectedPartIds}
+                  panelWidth={detailWidth}
+                  dense
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+          )
+        ) : null}
 
         {entry.type === "question" ? (
           <QuestionCard
@@ -1209,6 +1297,9 @@ function ProjectDenseRow({
   onOpenBrief: () => void;
   onOpenAgent?: () => void;
 }) {
+  const toast = useToast();
+  const [showBlurb, setShowBlurb] = useState(false);
+
   const waiting =
     project.summary.openQuestions +
     project.summary.needsCallDecisions +
@@ -1223,17 +1314,25 @@ function ProjectDenseRow({
           : theme.colors.foregroundMuted;
   const pct = project.summary.completionPercent ?? 0;
 
+  const oneLinerText = project.oneLiner?.trim() || project.impactSummary?.trim() || "";
+  const blurbText = project.releaseBlurb?.trim() || "";
+  const partsPreview =
+    project.partLabels.length > 0
+      ? `${project.partLabels.length} part${project.partLabels.length === 1 ? "" : "s"}: ${project.partLabels.slice(0, 5).join(" · ")}${project.partLabels.length > 5 ? " · …" : ""}`
+      : "";
+
+  const handleCopy = async (text: string, label: string) => {
+    try {
+      await copyText(text);
+      toast.show(`Copied ${label}`, { variant: "success" });
+    } catch {
+      toast.error(`Could not copy ${label}`);
+    }
+  };
+
   return (
     <View>
-      <Pressable
-        accessibilityRole="button"
-        onPress={onOpenBrief}
-        style={({ pressed }) => ({
-          paddingVertical: SPACE.md,
-          gap: SPACE.xs,
-          opacity: pressed ? 0.78 : 1,
-        })}
-      >
+      <View style={{ paddingVertical: SPACE.md, gap: SPACE.xs }}>
         <View
           style={{
             flexDirection: "row",
@@ -1242,7 +1341,18 @@ function ProjectDenseRow({
             gap: SPACE.sm,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm, flex: 1, minWidth: 0 }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={onOpenBrief}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: SPACE.sm,
+              flex: 1,
+              minWidth: 0,
+              opacity: pressed ? 0.78 : 1,
+            })}
+          >
             <StatusDot color={dotColor} />
             <Text
               style={{
@@ -1261,13 +1371,31 @@ function ProjectDenseRow({
             >
               {project.repoName}/{project.branchName}
             </Text>
-          </View>
+          </Pressable>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexShrink: 0 }}>
             <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
               {pct}% · {project.statusLabel || stageLabel(project.explicitStage ?? undefined)}
               {waiting > 0 ? ` · ${waiting} waiting` : ""}
             </Text>
+            {oneLinerText ? (
+              <ActionButton
+                label="1-liner"
+                icon="Copy"
+                variant="text"
+                theme={theme}
+                onPress={() => void handleCopy(oneLinerText, "1-liner")}
+              />
+            ) : null}
+            {blurbText ? (
+              <ActionButton
+                label="Blurb"
+                icon="Share2"
+                variant="text"
+                theme={theme}
+                onPress={() => setShowBlurb((v) => !v)}
+              />
+            ) : null}
             {onOpenAgent ? (
               <ActionButton
                 label="Agent"
@@ -1279,23 +1407,53 @@ function ProjectDenseRow({
           </View>
         </View>
 
-        {project.impactSummary ? (
+        {oneLinerText ? (
+          <Pressable onPress={onOpenBrief} style={({ pressed }) => ({ opacity: pressed ? 0.8 : 1 })}>
+            <Text
+              style={{
+                fontSize: TYPE.body,
+                color: theme.colors.foreground,
+                paddingLeft: 14,
+              }}
+              numberOfLines={2}
+            >
+              {oneLinerText}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {partsPreview ? (
           <Text
             style={{
-              fontSize: TYPE.body,
+              fontSize: TYPE.meta,
               color: theme.colors.foregroundMuted,
               paddingLeft: 14,
             }}
             numberOfLines={1}
           >
-            {project.impactSummary}
+            {partsPreview}
           </Text>
+        ) : null}
+
+        {showBlurb && blurbText ? (
+          <View style={{ paddingLeft: 14, paddingTop: SPACE.xs }}>
+            <ShareBlurbCard
+              copy={{
+                oneLiner: oneLinerText,
+                releaseBlurb: blurbText,
+                oneLinerAutoDrafted: false,
+                releaseBlurbAutoDrafted: false,
+              }}
+              theme={theme}
+              onClose={() => setShowBlurb(false)}
+            />
+          </View>
         ) : null}
 
         <View style={{ paddingLeft: 14, paddingTop: 2 }}>
           <ThinProgressBar percent={pct} theme={theme} />
         </View>
-      </Pressable>
+      </View>
       {!isLast ? <HairlineDivider theme={theme} /> : null}
     </View>
   );

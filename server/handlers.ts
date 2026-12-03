@@ -32,7 +32,9 @@ import type {
   updateDecisionStatusRpc,
   watchBriefSubscription,
 } from "../shared/contracts";
+import { deriveMapVisualFromArchitecture } from "../shared/diagram";
 import { isScreenshotProof, type BriefSummary } from "../shared/schema";
+import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import { renderBriefHtml } from "./html";
 import {
   buildProofDataUrlMap,
@@ -1682,6 +1684,13 @@ export async function handleGetInbox(
       trackedSubagents: projectTrackedSubagents,
     });
 
+    const shareCopy = branch ? buildProjectShareCopy(branch) : null;
+    const overview = branch
+      ? (deriveMapVisualFromArchitecture(branch.architecture) ?? undefined)
+      : undefined;
+    const partLabels = branch ? branch.architecture.nodes.map((n) => n.label) : [];
+    const summaryText = branch ? resolveBriefPurpose(branch) || undefined : undefined;
+
     projects.push({
       workspaceId: root.canonicalWorkspace.id,
       briefId: root.briefId,
@@ -1689,7 +1698,12 @@ export async function handleGetInbox(
       repoName: root.repoName,
       branchName: root.branchName,
       title: branch?.title ?? root.workspaceName,
+      summaryText,
       impactSummary,
+      oneLiner: shareCopy?.oneLiner,
+      releaseBlurb: shareCopy?.releaseBlurb,
+      partLabels,
+      overview,
       status,
       statusLabel,
       isBuilding: isLiveRunning || status === "building",

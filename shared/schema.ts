@@ -149,7 +149,7 @@ export type ResultCard = z.infer<typeof resultCardSchema>;
 export const architectureEdgeSchema = z.object({
   from: z.string().min(1),
   to: z.string().min(1),
-  label: z.string().default(""),
+  label: z.string().default("").describe("1-3 word verb phrase from the source part's view"),
   changed: z.boolean().default(false),
 });
 export type ArchitectureEdge = z.infer<typeof architectureEdgeSchema>;
@@ -466,6 +466,8 @@ export const branchBriefSchema = z.object({
   title: z.string().min(1),
   summary: z.string().min(1),
   impactSummary: z.string().optional(),
+  oneLiner: z.string().optional(),
+  releaseBlurb: z.string().optional(),
   stage: projectStageSchema.optional(),
   grillSession: grillSessionSchema.optional(),
   nonGoals: z.array(z.string()).default([]),

@@ -328,7 +328,6 @@ export function deriveMapVisualFromArchitecture(arch: ArchitectureMap): MapVisua
   return {
     id: "derived-map",
     kind: "map",
-    title: arch.summary?.trim() || undefined,
     groups: [...groupsMap.values()],
     edges: arch.edges.map((e) => ({
       from: e.from,
@@ -339,14 +338,45 @@ export function deriveMapVisualFromArchitecture(arch: ArchitectureMap): MapVisua
   };
 }
 
+/**
+ * Always keep the full parts picture in slot 1 so the user immediately sees
+ * how the project's parts connect. An agent-authored `map` visual only replaces
+ * the derived parts diagram when its `partId`s cover every architecture node.
+ */
 export function resolveBriefVisuals(
   brief: Pick<BranchBrief, "visuals" | "architecture">,
 ): BriefVisual[] {
-  if (brief.visuals && brief.visuals.length > 0) {
-    return brief.visuals;
-  }
+  const explicit = brief.visuals ?? [];
   const derived = deriveMapVisualFromArchitecture(brief.architecture);
-  return derived ? [derived] : [];
+  const archNodeIds = new Set(brief.architecture.nodes.map((n) => n.id));
+
+  if (explicit.length === 0) {
+    return derived ? [derived] : [];
+  }
+
+  if (!derived || archNodeIds.size === 0) {
+    return explicit;
+  }
+
+  const fullCoverMapIdx = explicit.findIndex((vis) => {
+    if (vis.kind !== "map") return false;
+    const covered = new Set<string>();
+    for (const g of vis.groups) {
+      for (const item of g.items) {
+        if (item.partId && archNodeIds.has(item.partId)) covered.add(item.partId);
+        else if (archNodeIds.has(item.id)) covered.add(item.id);
+      }
+    }
+    return covered.size >= archNodeIds.size;
+  });
+
+  if (fullCoverMapIdx >= 0) {
+    const primary = explicit[fullCoverMapIdx];
+    const rest = explicit.filter((_, i) => i !== fullCoverMapIdx);
+    return [primary, ...rest];
+  }
+
+  return [derived, ...explicit];
 }
 
 export function resolveQuestionVisual(

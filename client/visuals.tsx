@@ -17,6 +17,7 @@ import type {
 } from "../shared/schema";
 import { HairlineDivider, StatusDot } from "./primitives";
 import { nodeStatusColor, RADIUS, SPACE, toneColor, TYPE, type Theme } from "./tokens";
+import { FlowDiagram } from "./flow-diagram";
 
 export interface PartVisualMeta {
   node: ArchitectureNode;
@@ -89,206 +90,32 @@ function NativeMapVisual({
   visual,
   partsById,
   selectedPartId,
+  highlightedPartIds,
   onSelectPart,
+  panelWidth,
+  dense,
   theme,
 }: {
   visual: MapVisual;
   partsById?: ReadonlyMap<string, PartVisualMeta>;
   selectedPartId?: string | null;
+  highlightedPartIds?: ReadonlySet<string>;
   onSelectPart?: (partId: string) => void;
+  panelWidth: number;
+  dense?: boolean;
   theme: Theme;
 }) {
-  const [localItemId, setLocalItemId] = useState<string | null>(null);
-  const [showGraph, setShowGraph] = useState(false);
-
-  const itemById = useMemo(() => {
-    const map = new Map<string, { label: string; partId?: string }>();
-    for (const group of visual.groups) {
-      for (const item of group.items) {
-        map.set(item.id, { label: item.label, partId: item.partId });
-      }
-    }
-    return map;
-  }, [visual]);
-
-  // Resolve active item either from local tap or from shared partId selection.
-  const activeItemId = useMemo(() => {
-    if (selectedPartId) {
-      for (const group of visual.groups) {
-        const match = group.items.find(
-          (item) => item.partId === selectedPartId || item.id === selectedPartId,
-        );
-        if (match) return match.id;
-      }
-    }
-    return localItemId;
-  }, [visual, selectedPartId, localItemId]);
-
-  const relatedEdges = useMemo(() => {
-    if (!activeItemId) return { incoming: [], outgoing: [] };
-    return {
-      incoming: visual.edges.filter((e) => e.to === activeItemId),
-      outgoing: visual.edges.filter((e) => e.from === activeItemId),
-    };
-  }, [visual.edges, activeItemId]);
-
-  const mermaidMd = useMemo(
-    () => (showGraph ? buildVisualMermaidMarkdown(visual, { selectedPartId }) : null),
-    [showGraph, visual, selectedPartId],
-  );
-
   return (
-    <View style={{ gap: SPACE.md }}>
-      {showGraph && mermaidMd ? (
-        <View
-          style={{
-            backgroundColor: theme.colors.surface1,
-            borderRadius: RADIUS.md,
-            padding: SPACE.sm,
-          }}
-        >
-          <Markdown>{mermaidMd}</Markdown>
-        </View>
-      ) : (
-        <View style={{ gap: SPACE.md }}>
-          {visual.groups.map((group) => (
-            <View key={group.id} style={{ gap: SPACE.xs }}>
-              {visual.groups.length > 1 ? (
-                <Text
-                  style={{
-                    fontSize: TYPE.meta,
-                    fontWeight: "600",
-                    color: theme.colors.foregroundMuted,
-                    textTransform: "uppercase",
-                    letterSpacing: 0.4,
-                  }}
-                >
-                  {group.label}
-                </Text>
-              ) : null}
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.sm }}>
-                {group.items.map((item) => {
-                  const partMeta = item.partId ? partsById?.get(item.partId) : undefined;
-                  const isSelected = activeItemId === item.id;
-                  const dotColor = partMeta?.hasOpenQuestion
-                    ? theme.colors.statusWarning
-                    : nodeStatusColor(item.status ?? partMeta?.node.status ?? "unchanged", theme);
-
-                  return (
-                    <Pressable
-                      key={item.id}
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setLocalItemId((prev) => (prev === item.id ? null : item.id));
-                        if (item.partId && onSelectPart) {
-                          onSelectPart(item.partId);
-                        }
-                      }}
-                      style={({ pressed }) => ({
-                        paddingHorizontal: SPACE.md,
-                        paddingVertical: SPACE.sm,
-                        borderRadius: RADIUS.sm,
-                        backgroundColor: theme.colors.surface1,
-                        borderWidth: isSelected ? 1.5 : 0,
-                        borderColor: isSelected ? theme.colors.accent : "transparent",
-                        minWidth: 120,
-                        maxWidth: "100%",
-                        gap: 2,
-                        opacity: pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <StatusDot color={dotColor} />
-                        <Text
-                          style={{
-                            fontSize: TYPE.body,
-                            fontWeight: "600",
-                            color: theme.colors.foreground,
-                            flexShrink: 1,
-                          }}
-                          numberOfLines={1}
-                        >
-                          {item.label}
-                        </Text>
-                        {partMeta ? (
-                          <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-                            {partMeta.completionPercent}%
-                          </Text>
-                        ) : null}
-                      </View>
-                      {item.detail ? (
-                        <Text
-                          style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
-                          numberOfLines={1}
-                        >
-                          {item.detail}
-                        </Text>
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ))}
-
-          {activeItemId &&
-          (relatedEdges.incoming.length > 0 || relatedEdges.outgoing.length > 0) ? (
-            <View
-              style={{
-                paddingTop: SPACE.xs,
-                gap: SPACE.xs,
-              }}
-            >
-              <HairlineDivider theme={theme} />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.md, paddingTop: SPACE.xs }}>
-                {relatedEdges.incoming.map((edge, idx) => (
-                  <Text
-                    key={`in-${idx}`}
-                    style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
-                  >
-                    ← {itemById.get(edge.from)?.label ?? edge.from}
-                    {edge.label ? ` (${edge.label})` : ""}
-                  </Text>
-                ))}
-                {relatedEdges.outgoing.map((edge, idx) => (
-                  <Text
-                    key={`out-${idx}`}
-                    style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
-                  >
-                    → {itemById.get(edge.to)?.label ?? edge.to}
-                    {edge.label ? ` (${edge.label})` : ""}
-                  </Text>
-                ))}
-              </View>
-            </View>
-          ) : null}
-        </View>
-      )}
-
-      {visual.edges.length > 0 ? (
-        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setShowGraph((v) => !v)}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              opacity: pressed ? 0.7 : 1,
-            })}
-          >
-            <Icon
-              name={showGraph ? "LayoutGrid" : "GitFork"}
-              size={12}
-              color={theme.colors.foregroundMuted}
-            />
-            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-              {showGraph ? "Lanes view" : "Graph view"}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-    </View>
+    <FlowDiagram
+      visual={visual}
+      partsById={partsById}
+      selectedPartId={selectedPartId}
+      highlightedPartIds={highlightedPartIds}
+      onSelectPart={onSelectPart}
+      panelWidth={panelWidth}
+      dense={dense}
+      theme={theme}
+    />
   );
 }
 
@@ -782,15 +609,19 @@ export function SingleVisualRenderer({
   visual,
   partsById,
   selectedPartId,
+  highlightedPartIds,
   onSelectPart,
   panelWidth,
+  dense,
   theme,
 }: {
   visual: BriefVisual;
   partsById?: ReadonlyMap<string, PartVisualMeta>;
   selectedPartId?: string | null;
+  highlightedPartIds?: ReadonlySet<string>;
   onSelectPart?: (partId: string) => void;
   panelWidth: number;
+  dense?: boolean;
   theme: Theme;
 }) {
   return (
@@ -815,7 +646,10 @@ export function SingleVisualRenderer({
           visual={visual}
           partsById={partsById}
           selectedPartId={selectedPartId}
+          highlightedPartIds={highlightedPartIds}
           onSelectPart={onSelectPart}
+          panelWidth={panelWidth}
+          dense={dense}
           theme={theme}
         />
       ) : visual.kind === "steps" ? (
@@ -860,15 +694,19 @@ export function VisualSection({
   visuals,
   partsById,
   selectedPartId,
+  highlightedPartIds,
   onSelectPart,
   panelWidth,
+  dense,
   theme,
 }: {
   visuals: readonly BriefVisual[];
   partsById?: ReadonlyMap<string, PartVisualMeta>;
   selectedPartId?: string | null;
+  highlightedPartIds?: ReadonlySet<string>;
   onSelectPart?: (partId: string) => void;
   panelWidth: number;
+  dense?: boolean;
   theme: Theme;
 }) {
   const [activeIndex, setActiveIndex] = useState(0);
@@ -879,62 +717,49 @@ export function VisualSection({
 
   return (
     <View style={{ gap: SPACE.md }}>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: SPACE.sm,
-        }}
-      >
-        <Text
-          style={{
-            fontSize: TYPE.heading,
-            fontWeight: "600",
-            color: theme.colors.foreground,
-          }}
-        >
-          {visuals.length === 1 ? VISUAL_KIND_LABEL[current.kind] : "Visuals"}
-        </Text>
-        {visuals.length > 1 ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.md }}>
-            {visuals.map((vis, idx) => {
-              const active = idx === safeIndex;
-              const tabLabel = vis.title?.trim() || VISUAL_KIND_LABEL[vis.kind];
-              return (
-                <Pressable
-                  key={vis.id ?? `${vis.kind}-${idx}`}
-                  accessibilityRole="button"
-                  onPress={() => setActiveIndex(idx)}
+      {visuals.length > 1 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: SPACE.md }}>
+          {visuals.map((vis, idx) => {
+            const active = idx === safeIndex;
+            const tabLabel =
+              vis.id === "derived-map"
+                ? "Parts"
+                : vis.title?.trim() || VISUAL_KIND_LABEL[vis.kind];
+            return (
+              <Pressable
+                key={vis.id ?? `${vis.kind}-${idx}`}
+                accessibilityRole="button"
+                onPress={() => setActiveIndex(idx)}
+                style={{
+                  paddingBottom: 4,
+                  borderBottomWidth: active ? 2 : 0,
+                  borderBottomColor: theme.colors.accent,
+                }}
+              >
+                <Text
                   style={{
-                    paddingBottom: 4,
-                    borderBottomWidth: active ? 2 : 0,
-                    borderBottomColor: theme.colors.accent,
+                    fontSize: TYPE.meta,
+                    fontWeight: active ? "600" : "500",
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                   }}
+                  numberOfLines={1}
                 >
-                  <Text
-                    style={{
-                      fontSize: TYPE.meta,
-                      fontWeight: active ? "600" : "500",
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    }}
-                    numberOfLines={1}
-                  >
-                    {tabLabel}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
-      </View>
+                  {tabLabel}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
 
       <SingleVisualRenderer
         visual={current}
         partsById={partsById}
         selectedPartId={selectedPartId}
+        highlightedPartIds={highlightedPartIds}
         onSelectPart={onSelectPart}
         panelWidth={panelWidth}
+        dense={dense}
         theme={theme}
       />
     </View>

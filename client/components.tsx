@@ -2,6 +2,7 @@ import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui"
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
 import { resolveQuestionVisual } from "../shared/diagram";
+import type { ProjectShareCopy } from "../shared/share-copy";
 import {
   computeNodeProgress,
   NODE_DELIVERY_LABEL,
@@ -93,9 +94,16 @@ export function PartRow({
         : pct >= 100
           ? "Live in prod"
           : "In progress");
-  const dotColor = hasOpenQuestion
-    ? theme.colors.statusWarning
-    : nodeStatusColor(node.status, theme);
+  const dotColor =
+    hasOpenQuestion || node.status === "at_risk"
+      ? theme.colors.statusWarning
+      : node.status === "removed"
+        ? theme.colors.statusDanger
+        : pct >= 75
+          ? theme.colors.statusSuccess
+          : pct > 0
+            ? theme.colors.accent
+            : theme.colors.foregroundMuted;
   const summaryLine = node.verifiedSummary?.trim() || node.role;
   const proofCount = node.proof.length;
 
@@ -755,6 +763,40 @@ export function QuestionCard({
         >
           {question.title}
         </Text>
+        {question.affectedNodeIds.length > 0 ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              Touches:
+            </Text>
+            {question.affectedNodeIds.map((nodeId, idx) => {
+              const label = nodeLabelById?.get(nodeId) ?? nodeId;
+              return (
+                <View key={nodeId} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <Pressable
+                    disabled={!onSelectNode}
+                    onPress={() => onSelectNode?.(nodeId)}
+                    style={({ pressed }) => ({ opacity: pressed && onSelectNode ? 0.7 : 1 })}
+                  >
+                    <Text
+                      style={{
+                        fontSize: TYPE.meta,
+                        fontWeight: "500",
+                        color: onSelectNode ? theme.colors.accent : theme.colors.foreground,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                  {idx < question.affectedNodeIds.length - 1 ? (
+                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                      ·
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
 
       {/* Why now + Prompt */}
@@ -824,6 +866,7 @@ export function QuestionCard({
             partsById={partsById}
             onSelectPart={onSelectNode}
             panelWidth={Math.max(280, panelWidth - 48)}
+            dense
             theme={theme}
           />
         </View>
@@ -1364,5 +1407,129 @@ export function HistoryList({
         );
       })}
     </View>
+  );
+}
+
+/**
+ * Calm copyable Share & Release Blurb card:
+ * - One-liner to quickly tell teammates what you are working on.
+ * - Release blurb ready to paste in product chat to sell the feature.
+ */
+export function ShareBlurbCard({
+  copy,
+  theme,
+  onClose,
+}: {
+  copy: ProjectShareCopy;
+  theme: Theme;
+  onClose?: () => void;
+}) {
+  const toast = useToast();
+
+  const handleCopy = async (text: string, label: string) => {
+    try {
+      await copyText(text);
+      toast.show(`Copied ${label}`, { variant: "success" });
+    } catch {
+      toast.error(`Could not copy ${label}`);
+    }
+  };
+
+  return (
+    <SurfaceCard theme={theme}>
+      <View style={{ gap: SPACE.xs }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: SPACE.sm,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+            <Text
+              style={{
+                fontSize: TYPE.meta,
+                fontWeight: "600",
+                color: theme.colors.foregroundMuted,
+                textTransform: "uppercase",
+                letterSpacing: 0.4,
+              }}
+            >
+              One-liner
+            </Text>
+            {copy.oneLinerAutoDrafted ? (
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                · Auto-draft
+              </Text>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs }}>
+            <ActionButton
+              label="Copy"
+              icon="Copy"
+              variant="text"
+              theme={theme}
+              onPress={() => void handleCopy(copy.oneLiner, "1-liner")}
+            />
+            {onClose ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close share card"
+                onPress={onClose}
+                style={({ pressed }) => ({ padding: 4, opacity: pressed ? 0.65 : 1 })}
+              >
+                <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+        <Text selectable style={{ fontSize: TYPE.body, color: theme.colors.foreground }}>
+          {copy.oneLiner}
+        </Text>
+      </View>
+
+      <HairlineDivider theme={theme} />
+
+      <View style={{ gap: SPACE.xs }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: SPACE.sm,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+            <Text
+              style={{
+                fontSize: TYPE.meta,
+                fontWeight: "600",
+                color: theme.colors.foregroundMuted,
+                textTransform: "uppercase",
+                letterSpacing: 0.4,
+              }}
+            >
+              Release blurb
+            </Text>
+            {copy.releaseBlurbAutoDrafted ? (
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                · Auto-draft
+              </Text>
+            ) : null}
+          </View>
+          <ActionButton
+            label="Copy blurb"
+            icon="Copy"
+            variant="text"
+            theme={theme}
+            onPress={() => void handleCopy(copy.releaseBlurb, "release blurb")}
+          />
+        </View>
+        <Text selectable style={{ fontSize: TYPE.body, color: theme.colors.foreground }}>
+          {copy.releaseBlurb}
+        </Text>
+      </View>
+    </SurfaceCard>
   );
 }
