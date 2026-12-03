@@ -2016,7 +2016,7 @@ export async function handleAnswerQuestion(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, paths, skipHtml: true, advanceVerifiedCommit: false, signal },
     );
 
     const activeGrillRound =
@@ -2125,7 +2125,14 @@ export async function handleAnswerQuestion(
           ...latest.brief,
           questions: updatedQuestions,
         },
-        { briefId: paths.briefId, advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+        {
+          briefId: paths.briefId,
+          paths,
+          skipHtml: true,
+          advanceVerifiedCommit: false,
+          preserveUpdatedAt: true,
+          signal,
+        },
       );
     });
   }
@@ -2660,7 +2667,7 @@ export async function handleSubmitBatch(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, paths, skipHtml: true, advanceVerifiedCommit: false, signal },
     );
 
     const activeGrillRound =
@@ -2865,7 +2872,14 @@ export async function handleSubmitBatch(
         await saveBranchBrief(
           cwd,
           { ...latest.brief, questions: updatedQuestions },
-          { briefId: paths.briefId, advanceVerifiedCommit: false, preserveUpdatedAt: true, signal },
+          {
+            briefId: paths.briefId,
+            paths,
+            skipHtml: true,
+            advanceVerifiedCommit: false,
+            preserveUpdatedAt: true,
+            signal,
+          },
         );
       });
     }
@@ -3126,7 +3140,7 @@ export async function handleCompleteGrill(
         updatedAt: now,
         updatedByAgentTitle: "User",
       },
-      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
+      { briefId: paths.briefId, paths, skipHtml: true, advanceVerifiedCommit: false, signal },
     );
 
     return {

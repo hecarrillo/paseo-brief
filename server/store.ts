@@ -1125,17 +1125,42 @@ export async function archiveBranchBriefOnSwitch(paths: BriefPaths, oldBranch: s
   return archivePath;
 }
 
+export function scheduleBriefHtmlRefresh(paths: BriefPaths, brief: BranchBrief): void {
+  void (async () => {
+    try {
+      const repo = await readRepoBaseline(paths);
+      const [checkedDecisions, checkedNodes] = await Promise.all([
+        verifyDecisionProofs(paths.briefRoot, brief.decisions),
+        verifyNodeProofs(paths.briefRoot, brief.architecture.nodes),
+      ]);
+      const withProof: BranchBrief = {
+        ...brief,
+        architecture: { ...brief.architecture, nodes: checkedNodes },
+        decisions: checkedDecisions,
+      };
+      const git = await computeGitBriefState(paths, withProof);
+      const proofDataUrls = await buildProofDataUrlMap(paths.briefRoot, withProof, repo);
+      const html = renderBriefHtml({ branch: withProof, repo, git, proofDataUrls });
+      await atomicWrite(paths.htmlPath, html);
+    } catch {
+      // Best-effort offline HTML regeneration.
+    }
+  })();
+}
+
 export async function saveBranchBrief(
   cwd: string,
   brief: BranchBrief,
   options?: {
     briefId?: string | null;
+    paths?: BriefPaths;
     advanceVerifiedCommit?: boolean;
     preserveUpdatedAt?: boolean;
+    skipHtml?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<{ paths: BriefPaths; branch: BranchBrief; repo: RepoBaseline | null; git: GitBriefState }> {
-  const paths = await resolveBriefPaths(cwd, options?.signal, options?.briefId);
+  const paths = options?.paths ?? (await resolveBriefPaths(cwd, options?.signal, options?.briefId));
   await ensureGitExclude(paths.gitCommonDir);
 
   const verifiedCommit = options?.advanceVerifiedCommit
@@ -1151,6 +1176,26 @@ export async function saveBranchBrief(
   });
 
   await atomicWrite(paths.branchJsonPath, `${JSON.stringify(validated, null, 2)}\n`);
+
+  if (options?.skipHtml) {
+    emitBriefChange(paths.briefRoot, "updated");
+    scheduleBriefHtmlRefresh(paths, validated);
+    const fastGit: GitBriefState = {
+      isGitRepo: paths.isGitRepo,
+      isLinkedWorktree: paths.isLinkedWorktree,
+      branch: paths.branchName,
+      briefBranch: validated.branch,
+      branchMismatch: Boolean(paths.isGitRepo && validated.branch && validated.branch !== paths.branchName),
+      headCommit: paths.headCommit,
+      commitsSinceUpdate: 0,
+      dirtyFilesCount: 0,
+      gitError: paths.gitError,
+      repoRoot: paths.repoRoot,
+      gitTopLevel: paths.gitTopLevel,
+    };
+    return { paths, branch: validated, repo: null, git: fastGit };
+  }
+
   const repo = await readRepoBaseline(paths);
   const [checkedDecisions, checkedNodes] = await Promise.all([
     verifyDecisionProofs(paths.briefRoot, validated.decisions),

@@ -167,59 +167,183 @@ export function BriefInboxScreen({
   const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
   const submitBatch = useRpc(submitBatchRpc);
 
+  const inboxQueryKey = ["paseo-brief", "inbox"] as const;
+
   const inboxQuery = useQuery({
-    queryKey: ["paseo-brief", "inbox"],
+    queryKey: inboxQueryKey,
     queryFn: () => getInbox({}),
     staleTime: 10_000,
     refetchInterval: 20_000,
   });
 
+  type InboxData = NonNullable<typeof inboxQuery.data>;
+
   const invalidateAll = () => {
-    void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "inbox"] });
+    void queryClient.invalidateQueries({ queryKey: inboxQueryKey });
     void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "summaries"] });
     void queryClient.invalidateQueries({ queryKey: ["paseo-brief", "workspace"] });
   };
 
   const answerMutation = useMutation({
     mutationFn: answerQuestion,
+    onMutate: async (vars) => {
+      toast.show(vars.sendToAgent === false ? "Saving answer..." : "Sending to agent...", {
+        variant: "info",
+        durationMs: 1800,
+      });
+      await queryClient.cancelQueries({ queryKey: inboxQueryKey });
+      const prev = queryClient.getQueryData<InboxData>(inboxQueryKey);
+      if (prev) {
+        const match = (q: InboxQuestionItem) =>
+          q.workspaceId === vars.workspaceId &&
+          (q.briefId || "branch") === (vars.briefId || "branch") &&
+          q.question.id === vars.questionId;
+        queryClient.setQueryData<InboxData>(inboxQueryKey, {
+          ...prev,
+          openQuestions: prev.openQuestions.filter((q) => !match(q)),
+          failedDeliveries: prev.failedDeliveries.filter((q) => !match(q)),
+        });
+      }
+      return { prev };
+    },
     onSuccess: (res) => {
       invalidateAll();
-      toast.show(res.deliveryNote || (res.deliveryOk ? "Sent reply to agent" : "Saved answer"), {
+      toast.show(res.deliveryNote || (res.deliveryOk ? "Sent to agent" : "Saved answer"), {
         variant: res.deliveryOk ? "success" : "warning",
       });
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : "Could not send reply"),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(inboxQueryKey, ctx.prev);
+      toast.error(err instanceof Error ? err.message : "Could not send reply");
+    },
   });
 
   const dismissMutation = useMutation({
     mutationFn: closeQuestion,
+    onMutate: async (vars) => {
+      await queryClient.cancelQueries({ queryKey: inboxQueryKey });
+      const prev = queryClient.getQueryData<InboxData>(inboxQueryKey);
+      if (prev) {
+        const match = (q: InboxQuestionItem) =>
+          q.workspaceId === vars.workspaceId &&
+          (q.briefId || "branch") === (vars.briefId || "branch") &&
+          q.question.id === vars.questionId;
+        queryClient.setQueryData<InboxData>(inboxQueryKey, {
+          ...prev,
+          openQuestions: prev.openQuestions.filter((q) => !match(q)),
+          failedDeliveries: prev.failedDeliveries.filter((q) => !match(q)),
+        });
+      }
+      return { prev };
+    },
     onSuccess: () => {
       invalidateAll();
-      toast.show("Dismissed item", { variant: "info" });
+      toast.show("Dismissed", { variant: "info" });
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : "Could not dismiss"),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(inboxQueryKey, ctx.prev);
+      toast.error(err instanceof Error ? err.message : "Could not dismiss");
+    },
   });
 
   const completeGrillMutation = useMutation({
     mutationFn: completeGrill,
+    onMutate: async (vars) => {
+      toast.show(
+        vars.cancel ? "Closing grill-me..." : "Locking plan & notifying agent...",
+        { variant: "info", durationMs: 1800 },
+      );
+      await queryClient.cancelQueries({ queryKey: inboxQueryKey });
+      const prev = queryClient.getQueryData<InboxData>(inboxQueryKey);
+      if (prev) {
+        queryClient.setQueryData<InboxData>(inboxQueryKey, {
+          ...prev,
+          readyGrills: prev.readyGrills.filter(
+            (g) =>
+              !(
+                g.workspaceId === vars.workspaceId &&
+                (g.briefId || "branch") === (vars.briefId || "branch")
+              ),
+          ),
+        });
+      }
+      return { prev };
+    },
     onSuccess: (res) => {
       invalidateAll();
-      toast.show(res.message || "Updated grill-me session", { variant: "success" });
+      toast.show(res.message || "Locked plan", { variant: "success" });
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : "Could not lock plan"),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(inboxQueryKey, ctx.prev);
+      toast.error(err instanceof Error ? err.message : "Could not lock plan");
+    },
   });
 
   const decisionMutation = useMutation({
     mutationFn: updateDecisionStatus,
+    onMutate: async (vars) => {
+      toast.show("Updating decision...", { variant: "info", durationMs: 1500 });
+      await queryClient.cancelQueries({ queryKey: inboxQueryKey });
+      const prev = queryClient.getQueryData<InboxData>(inboxQueryKey);
+      if (prev) {
+        queryClient.setQueryData<InboxData>(inboxQueryKey, {
+          ...prev,
+          pendingDecisions: prev.pendingDecisions.filter(
+            (d) =>
+              !(
+                d.workspaceId === vars.workspaceId &&
+                (d.briefId || "branch") === (vars.briefId || "branch") &&
+                d.decision.id === vars.decisionId
+              ),
+          ),
+        });
+      }
+      return { prev };
+    },
     onSuccess: () => {
       invalidateAll();
       toast.show("Updated decision", { variant: "success" });
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : "Could not update decision"),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(inboxQueryKey, ctx.prev);
+      toast.error(err instanceof Error ? err.message : "Could not update decision");
+    },
   });
 
   const batchMutation = useMutation({
     mutationFn: submitBatch,
+    onMutate: async (vars) => {
+      toast.show(vars.sendToAgent === false ? "Saving batch..." : "Sending batch to agent...", {
+        variant: "info",
+        durationMs: 1800,
+      });
+      await queryClient.cancelQueries({ queryKey: inboxQueryKey });
+      const prev = queryClient.getQueryData<InboxData>(inboxQueryKey);
+      const qIds = new Set((vars.questionAnswers ?? []).map((q) => q.questionId));
+      const dIds = new Set((vars.decisionNotes ?? []).map((d) => d.decisionId));
+      if (prev) {
+        queryClient.setQueryData<InboxData>(inboxQueryKey, {
+          ...prev,
+          openQuestions: prev.openQuestions.filter(
+            (q) =>
+              !(
+                q.workspaceId === vars.workspaceId &&
+                (q.briefId || "branch") === (vars.briefId || "branch") &&
+                qIds.has(q.question.id)
+              ),
+          ),
+          pendingDecisions: prev.pendingDecisions.filter(
+            (d) =>
+              !(
+                d.workspaceId === vars.workspaceId &&
+                (d.briefId || "branch") === (vars.briefId || "branch") &&
+                dIds.has(d.decision.id)
+              ),
+          ),
+        });
+      }
+      return { prev };
+    },
     onSuccess: (res, vars) => {
       const gk = makeGroupKey(vars.workspaceId, vars.briefId);
       setQueuesByGroup((prev) => {
@@ -236,7 +360,10 @@ export function BriefInboxScreen({
         { variant: res.deliveryOk ? "success" : "warning" },
       );
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : "Could not send batch"),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(inboxQueryKey, ctx.prev);
+      toast.error(err instanceof Error ? err.message : "Could not send batch");
+    },
   });
 
   const data = inboxQuery.data;

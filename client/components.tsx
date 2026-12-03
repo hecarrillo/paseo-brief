@@ -1,6 +1,6 @@
 import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Image, Pressable, Text, View, type TextInput as NativeTextInput } from "react-native";
 import { resolveQuestionVisual } from "../shared/diagram";
 import {
   computeNodeProgress,
@@ -693,17 +693,20 @@ export function QuestionCard({
     [question.options],
   );
   const [selectedOptionId, setSelectedOptionId] = useState<string | undefined>(
-    queuedAnswer?.optionId ?? recommended?.id,
+    queuedAnswer ? queuedAnswer.optionId : recommended?.id,
   );
   const [note, setNote] = useState(queuedAnswer?.note ?? "");
   const [images, setImages] = useState<AttachedImageDraft[]>(queuedAnswer?.images ?? []);
   const [noteFocused, setNoteFocused] = useState(false);
+  const noteInputRef = useRef<NativeTextInput | null>(null);
 
   useEffect(() => {
-    setSelectedOptionId(queuedAnswer?.optionId ?? recommended?.id);
+    setSelectedOptionId(queuedAnswer ? queuedAnswer.optionId : recommended?.id);
     setNote(queuedAnswer?.note ?? "");
     setImages(queuedAnswer?.images ?? []);
   }, [question.id, queuedAnswer, recommended?.id]);
+
+  const isCustomOnly = question.options.length > 0 && selectedOptionId === undefined;
 
   useEffect(() => {
     return subscribeImagePaste(noteFocused, (pasted) => {
@@ -873,7 +876,7 @@ export function QuestionCard({
         </View>
       ) : null}
 
-      {/* Options as clean radio rows (no option ID prefix!) */}
+      {/* Options as clean radio rows (no option ID prefix!) + "Other" option to use note only */}
       {question.options.length > 0 ? (
         <View style={{ gap: SPACE.xs }}>
           {question.options.map((opt) => {
@@ -883,7 +886,7 @@ export function QuestionCard({
                 key={opt.id}
                 accessibilityRole="radio"
                 accessibilityState={{ selected: isSelected }}
-                onPress={() => setSelectedOptionId(opt.id)}
+                onPress={() => setSelectedOptionId((prev) => (prev === opt.id ? undefined : opt.id))}
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "flex-start",
@@ -952,6 +955,66 @@ export function QuestionCard({
               </Pressable>
             );
           })}
+
+          {/* Explicit "None / custom note only" radio row */}
+          <Pressable
+            accessibilityRole="radio"
+            accessibilityState={{ selected: isCustomOnly }}
+            onPress={() => {
+              setSelectedOptionId(undefined);
+              noteInputRef.current?.focus();
+            }}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "flex-start",
+              gap: SPACE.sm,
+              padding: SPACE.sm,
+              borderRadius: RADIUS.sm,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: isCustomOnly ? 1.5 : 0,
+              borderColor: isCustomOnly ? theme.colors.accent : "transparent",
+              opacity: pressed ? 0.82 : 1,
+            })}
+          >
+            <View
+              style={{
+                width: 16,
+                height: 16,
+                borderRadius: 8,
+                marginTop: 2,
+                borderWidth: 1.5,
+                borderColor: isCustomOnly ? theme.colors.accent : theme.colors.border,
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              {isCustomOnly ? (
+                <View
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: theme.colors.accent,
+                  }}
+                />
+              ) : null}
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text
+                style={{
+                  fontSize: TYPE.body,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                Other (use my note only)
+              </Text>
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                Skip the options above and send only your note or image.
+              </Text>
+            </View>
+          </Pressable>
         </View>
       ) : null}
 
@@ -959,11 +1022,27 @@ export function QuestionCard({
       <View style={{ gap: SPACE.xs }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs }}>
           <TextInput
+            ref={noteInputRef}
             value={note}
             onChangeText={setNote}
             onFocus={() => setNoteFocused(true)}
             onBlur={() => setNoteFocused(false)}
-            placeholder="Add note or paste image (optional)..."
+            returnKeyType="send"
+            onSubmitEditing={() => {
+              if (!submitting && canSubmit) {
+                onSubmit({
+                  optionId: selectedOptionId,
+                  note: note.trim() || undefined,
+                  images: images.length > 0 ? images : undefined,
+                  sendToAgent: true,
+                });
+              }
+            }}
+            placeholder={
+              isCustomOnly
+                ? "Write your direction or paste image..."
+                : "Add note or paste image (optional)..."
+            }
             placeholderTextColor={theme.colors.foregroundMuted}
             style={{
               flex: 1,
@@ -971,7 +1050,7 @@ export function QuestionCard({
               fontSize: TYPE.body,
               backgroundColor: theme.colors.surface0,
               borderWidth: 1,
-              borderColor: theme.colors.border,
+              borderColor: isCustomOnly ? theme.colors.accent : theme.colors.border,
               borderRadius: RADIUS.sm,
               paddingHorizontal: SPACE.sm,
               paddingVertical: 7,
