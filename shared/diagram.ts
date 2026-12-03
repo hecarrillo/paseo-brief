@@ -1,4 +1,39 @@
-import type { ArchitectureMap, ArchitectureNode } from "./schema";
+import type {
+  ArchitectureMap,
+  ArchitectureNode,
+  BranchBrief,
+  BriefVisual,
+  BriefVisualKind,
+  EntitiesVisual,
+  MapVisual,
+  OpenQuestion,
+  SequenceVisual,
+  StatesVisual,
+} from "./schema";
+
+export const VISUAL_KIND_LABEL: Record<BriefVisualKind, string> = {
+  map: "Map",
+  steps: "Steps",
+  tree: "Tree",
+  table: "Table",
+  sequence: "Sequence",
+  states: "States",
+  entities: "Entities",
+  mermaid: "Diagram",
+};
+
+const ALLOWED_MERMAID_HEADER_RE =
+  /^(?:flowchart|graph|sequenceDiagram|stateDiagram-v2|stateDiagram|erDiagram|classDiagram|xychart-beta)\b/;
+
+export function isAllowedMermaidHeader(raw: string): boolean {
+  const cleaned = sanitizeMermaidSource(raw);
+  const firstLine = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("%%"));
+  if (!firstLine) return false;
+  return ALLOWED_MERMAID_HEADER_RE.test(firstLine);
+}
 
 const RESERVED_IDS = new Set([
   "end",
@@ -265,4 +300,355 @@ export function buildMermaidMarkdown(
   const source = buildMermaidSource(arch, options);
   if (!source) return null;
   return `\`\`\`mermaid\n${source}\n\`\`\``;
+}
+
+export function deriveMapVisualFromArchitecture(arch: ArchitectureMap): MapVisual | null {
+  if (arch.nodes.length === 0) return null;
+  const groupsMap = new Map<string, MapVisual["groups"][number]>();
+  for (const node of arch.nodes) {
+    const groupLabel = node.layer?.trim() || "Components";
+    const groupKey = groupLabel.toLowerCase();
+    let group = groupsMap.get(groupKey);
+    if (!group) {
+      group = {
+        id: safeId(groupKey),
+        label: groupLabel,
+        items: [],
+      };
+      groupsMap.set(groupKey, group);
+    }
+    group.items.push({
+      id: node.id,
+      label: node.label,
+      detail: node.role,
+      partId: node.id,
+      status: node.status,
+    });
+  }
+  return {
+    id: "derived-map",
+    kind: "map",
+    title: arch.summary?.trim() || undefined,
+    groups: [...groupsMap.values()],
+    edges: arch.edges.map((e) => ({
+      from: e.from,
+      to: e.to,
+      label: e.label || undefined,
+      changed: e.changed,
+    })),
+  };
+}
+
+export function resolveBriefVisuals(
+  brief: Pick<BranchBrief, "visuals" | "architecture">,
+): BriefVisual[] {
+  if (brief.visuals && brief.visuals.length > 0) {
+    return brief.visuals;
+  }
+  const derived = deriveMapVisualFromArchitecture(brief.architecture);
+  return derived ? [derived] : [];
+}
+
+export function resolveQuestionVisual(
+  question: Pick<OpenQuestion, "visual" | "diagram" | "affectedNodeIds">,
+): BriefVisual | null {
+  if (question.visual) {
+    return question.visual;
+  }
+  if (question.diagram?.trim()) {
+    return {
+      kind: "mermaid",
+      source: question.diagram.trim(),
+      partIds: question.affectedNodeIds ?? [],
+    };
+  }
+  return null;
+}
+
+function escapeSequenceText(raw: string): string {
+  return raw
+    .replaceAll("\n", " ")
+    .replaceAll(";", ",")
+    .replaceAll(":", " -")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function buildSequenceMermaid(visual: SequenceVisual): string {
+  const lines: string[] = ["sequenceDiagram"];
+  const idMap = new Map<string, string>();
+  const used = new Set<string>();
+  for (const actor of visual.actors) {
+    let cid = safeId(actor.id);
+    let idx = 2;
+    while (used.has(cid)) {
+      cid = `${safeId(actor.id)}_${idx}`;
+      idx += 1;
+    }
+    used.add(cid);
+    idMap.set(actor.id, cid);
+    lines.push(`  participant ${cid} as ${escapeSequenceText(actor.label)}`);
+  }
+  for (const msg of visual.messages) {
+    const fromId = idMap.get(msg.from);
+    const toId = idMap.get(msg.to);
+    if (!fromId || !toId) continue;
+    const arrow = msg.dashed ? "-->>" : "->>";
+    lines.push(`  ${fromId}${arrow}${toId}: ${escapeSequenceText(msg.label)}`);
+  }
+  return lines.join("\n");
+}
+
+function escapeStateLabel(raw: string): string {
+  return raw
+    .replaceAll('"', "'")
+    .replaceAll("\n", " ")
+    .replaceAll(":", " -")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function buildStatesMermaid(visual: StatesVisual): string {
+  const lines: string[] = ["stateDiagram-v2"];
+  const idMap = new Map<string, string>();
+  const used = new Set<string>();
+  for (const st of visual.states) {
+    let cid = safeId(st.id);
+    let idx = 2;
+    while (used.has(cid)) {
+      cid = `${safeId(st.id)}_${idx}`;
+      idx += 1;
+    }
+    used.add(cid);
+    idMap.set(st.id, cid);
+    if (st.label && st.label.trim() && st.label.trim() !== st.id) {
+      lines.push(`  state "${escapeStateLabel(st.label)}" as ${cid}`);
+    }
+  }
+  if (visual.initial && idMap.has(visual.initial)) {
+    lines.push(`  [*] --> ${idMap.get(visual.initial)}`);
+  }
+  for (const tr of visual.transitions) {
+    const fromId = tr.from === "[*]" ? "[*]" : idMap.get(tr.from);
+    const toId = tr.to === "[*]" ? "[*]" : idMap.get(tr.to);
+    if (!fromId || !toId) continue;
+    const label = tr.label?.trim() ? escapeStateLabel(tr.label) : "";
+    lines.push(label ? `  ${fromId} --> ${toId}: ${label}` : `  ${fromId} --> ${toId}`);
+  }
+  return lines.join("\n");
+}
+
+function safeErEntityId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/^[^a-zA-Z]+/, "");
+  return cleaned || "ENTITY";
+}
+
+function normalizeErCardinality(raw?: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (/^[|}o][|o]--[|o][|{o]$/.test(trimmed)) {
+    return trimmed;
+  }
+  switch (trimmed.toLowerCase()) {
+    case "1:1":
+    case "one-to-one":
+      return "||--||";
+    case "1:n":
+    case "1:*":
+    case "one-to-many":
+      return "||--o{";
+    case "n:1":
+    case "*:1":
+    case "many-to-one":
+      return "}o--||";
+    case "n:m":
+    case "m:n":
+    case "*:*":
+    case "many-to-many":
+      return "}o--o{";
+    default:
+      return "||--o{";
+  }
+}
+
+export function buildEntitiesMermaid(visual: EntitiesVisual): string {
+  const lines: string[] = ["erDiagram"];
+  const idMap = new Map<string, string>();
+  const used = new Set<string>();
+  for (const ent of visual.entities) {
+    let cid = safeErEntityId(ent.label || ent.id);
+    let idx = 2;
+    while (used.has(cid)) {
+      cid = `${safeErEntityId(ent.label || ent.id)}_${idx}`;
+      idx += 1;
+    }
+    used.add(cid);
+    idMap.set(ent.id, cid);
+    if (ent.fields.length > 0) {
+      lines.push(`  ${cid} {`);
+      for (const field of ent.fields.slice(0, 8)) {
+        const parts = field.trim().split(/\s+/);
+        if (parts.length >= 2) {
+          const typeToken = parts[0].replace(/[^a-zA-Z0-9_[\]]/g, "") || "string";
+          const nameToken = parts[1].replace(/[^a-zA-Z0-9_]/g, "_") || "field";
+          lines.push(`    ${typeToken} ${nameToken}`);
+        } else {
+          const nameToken = field.replace(/[^a-zA-Z0-9_]/g, "_") || "field";
+          lines.push(`    string ${nameToken}`);
+        }
+      }
+      lines.push("  }");
+    }
+  }
+  for (const rel of visual.relations) {
+    const fromId = idMap.get(rel.from);
+    const toId = idMap.get(rel.to);
+    if (!fromId || !toId) continue;
+    const card = normalizeErCardinality(rel.cardinality);
+    const label = escapeMermaidNodeLabel(rel.label?.trim() || "links");
+    lines.push(`  ${fromId} ${card} ${toId} : "${label}"`);
+  }
+  return lines.join("\n");
+}
+
+export function buildMapMermaid(
+  visual: MapVisual,
+  options?: { direction?: "LR" | "TD"; selectedPartId?: string | null },
+): string {
+  const nodes: ArchitectureNode[] = [];
+  for (const group of visual.groups) {
+    for (const item of group.items) {
+      nodes.push({
+        id: item.id,
+        label: item.label,
+        role: item.detail ?? item.label,
+        layer: visual.groups.length > 1 ? group.label : undefined,
+        status: item.status ?? "unchanged",
+        files: [],
+        proof: [],
+      });
+    }
+  }
+  return (
+    buildMermaidSource(
+      {
+        nodes,
+        edges: visual.edges.map((e) => ({
+          from: e.from,
+          to: e.to,
+          label: e.label ?? "",
+          changed: Boolean(e.changed),
+        })),
+      },
+      {
+        direction: options?.direction,
+        selectedNodeId: options?.selectedPartId ?? null,
+      },
+    ) ?? ""
+  );
+}
+
+export function buildVisualMermaidSource(
+  visual: BriefVisual,
+  options?: { direction?: "LR" | "TD"; selectedPartId?: string | null },
+): string | null {
+  switch (visual.kind) {
+    case "sequence":
+      return buildSequenceMermaid(visual);
+    case "states":
+      return buildStatesMermaid(visual);
+    case "entities":
+      return buildEntitiesMermaid(visual);
+    case "map":
+      return buildMapMermaid(visual, options) || null;
+    case "mermaid": {
+      const cleaned = sanitizeMermaidSource(visual.source);
+      return cleaned || null;
+    }
+    default:
+      return null;
+  }
+}
+
+export function buildVisualMermaidMarkdown(
+  visual: BriefVisual,
+  options?: { direction?: "LR" | "TD"; selectedPartId?: string | null },
+): string | null {
+  const source = buildVisualMermaidSource(visual, options);
+  if (!source) return null;
+  return `\`\`\`mermaid\n${source}\n\`\`\``;
+}
+
+export function extractVisualPartIds(visual: BriefVisual): string[] {
+  const seen = new Set<string>();
+  const add = (id?: string) => {
+    if (id?.trim()) seen.add(id.trim());
+  };
+  switch (visual.kind) {
+    case "map":
+      for (const g of visual.groups) for (const item of g.items) add(item.partId);
+      break;
+    case "steps":
+      for (const s of visual.steps) add(s.partId);
+      break;
+    case "tree":
+      for (const n of visual.nodes) add(n.partId);
+      break;
+    case "table":
+      for (const r of visual.rows) add(r.partId);
+      break;
+    case "sequence":
+      for (const a of visual.actors) add(a.partId);
+      for (const m of visual.messages) add(m.partId);
+      break;
+    case "states":
+      for (const s of visual.states) add(s.partId);
+      for (const t of visual.transitions) add(t.partId);
+      break;
+    case "entities":
+      for (const e of visual.entities) add(e.partId);
+      break;
+    case "mermaid":
+      for (const p of visual.partIds) add(p);
+      break;
+  }
+  return [...seen];
+}
+
+export function visualToPlainLines(visual: BriefVisual): string[] {
+  switch (visual.kind) {
+    case "map":
+      return visual.groups.flatMap((g) => [
+        `${g.label}: ${g.items.map((i) => i.label).join(", ")}`,
+      ]);
+    case "steps":
+      return visual.steps.map(
+        (s, idx) => `${idx + 1}. [${s.status}] ${s.label}${s.detail ? ` — ${s.detail}` : ""}`,
+      );
+    case "tree":
+      return visual.nodes.map(
+        (n) => `${n.parentId ? "  • " : "• "}${n.label}${n.detail ? ` — ${n.detail}` : ""}`,
+      );
+    case "table":
+      return [
+        visual.columns.join(" | "),
+        ...visual.rows.map((r) => r.cells.join(" | ")),
+      ];
+    case "sequence":
+      return visual.messages.map(
+        (m) => `${m.from} ${m.dashed ? "-->" : "->"} ${m.to}: ${m.label}`,
+      );
+    case "states":
+      return visual.transitions.map(
+        (t) => `${t.from} -> ${t.to}${t.label ? `: ${t.label}` : ""}`,
+      );
+    case "entities":
+      return visual.entities.map(
+        (e) => `${e.label || e.id}${e.fields.length ? ` (${e.fields.join(", ")})` : ""}`,
+      );
+    case "mermaid":
+      return visual.source.split(/\r?\n/).slice(0, 12);
+  }
 }

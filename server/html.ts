@@ -6,6 +6,7 @@ import {
   type ArchitectureNode,
   type BranchBrief,
   type BriefUpdateEvent,
+  type BriefVisual,
   type Decision,
   type GitBriefState,
   type OpenQuestion,
@@ -13,6 +14,7 @@ import {
   type RepoBaseline,
   type ResultCard,
 } from "../shared/schema";
+import { VISUAL_KIND_LABEL, visualToPlainLines } from "../shared/diagram";
 
 function escapeHtml(value: string): string {
   return value
@@ -74,6 +76,42 @@ interface PositionedNode {
   w: number;
   h: number;
   col: number;
+}
+
+function renderVisualsHtml(visuals: readonly BriefVisual[]): string {
+  if (visuals.length === 0) return "";
+  return visuals
+    .map((vis) => {
+      const heading = vis.title?.trim() || VISUAL_KIND_LABEL[vis.kind];
+      const caption = vis.caption?.trim()
+        ? `<p class="muted small">${escapeHtml(vis.caption)}</p>`
+        : "";
+      let body = "";
+      if (vis.kind === "table") {
+        const thead = `<tr>${vis.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
+        const tbody = vis.rows
+          .map(
+            (r) =>
+              `<tr>${r.cells.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`,
+          )
+          .join("");
+        body = `<table style="width:100%;border-collapse:collapse;font-size:12px;"><thead>${thead}</thead><tbody>${tbody}</tbody></table>`;
+      } else {
+        const lines = visualToPlainLines(vis);
+        body = `<ul style="margin:6px 0 0 18px;padding:0;display:flex;flex-direction:column;gap:4px;">${lines
+          .map((line) => `<li class="small">${escapeHtml(line)}</li>`)
+          .join("")}</ul>`;
+      }
+      return `<section class="block card">
+        <div class="row-between" style="margin-bottom:4px;">
+          <h2>${escapeHtml(heading)}</h2>
+          <span class="muted small">${escapeHtml(VISUAL_KIND_LABEL[vis.kind])}</span>
+        </div>
+        ${caption}
+        ${body}
+      </section>`;
+    })
+    .join("");
 }
 
 function renderSvgDiagram(
@@ -627,9 +665,11 @@ export function renderBriefHtml(params: {
         : ""
     }
 
+    ${(branch.visuals?.length ?? 0) > 0 ? renderVisualsHtml(branch.visuals ?? []) : ""}
+
     <section class="block card">
       <div class="row-between" style="margin-bottom:8px">
-        <h2>Diagram</h2>
+        <h2>Architecture &amp; Parts</h2>
         <span class="muted small">Click or press Enter on any box to inspect and filter</span>
       </div>
       ${renderSvgDiagram(branch.architecture, "branch", decisionsByNode, questionNodes)}

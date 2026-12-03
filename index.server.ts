@@ -42,6 +42,7 @@ import {
   trackSubagentTurnStart,
 } from "./server/store";
 import { createBriefTools, SHARED_BRIEF_SYSTEM_PROMPT } from "./server/tools";
+import { companionSettings } from "./shared/settings";
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
@@ -55,6 +56,9 @@ function getParentAgentIdFromLabels(
 }
 
 export default function contribute(server: PluginServerContext) {
+  if (typeof server.registerSettings === "function") {
+    server.registerSettings(companionSettings);
+  }
   const { readOnlyTools, allTools } = createBriefTools(server);
 
   server.handle(getBriefRpc, (input, { paseo }) => handleGetBrief(input, paseo));

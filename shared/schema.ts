@@ -149,7 +149,7 @@ export type ResultCard = z.infer<typeof resultCardSchema>;
 export const architectureEdgeSchema = z.object({
   from: z.string().min(1),
   to: z.string().min(1),
-  label: z.string().min(1),
+  label: z.string().default(""),
   changed: z.boolean().default(false),
 });
 export type ArchitectureEdge = z.infer<typeof architectureEdgeSchema>;
@@ -160,6 +160,186 @@ export const architectureSchema = z.object({
   edges: z.array(architectureEdgeSchema).default([]),
 });
 export type ArchitectureMap = z.infer<typeof architectureSchema>;
+
+const visualMetaFields = {
+  id: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  caption: z.string().min(1).optional(),
+};
+
+export const mapVisualItemSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  detail: z.string().optional(),
+  partId: z.string().min(1).optional(),
+  status: nodeStatusSchema.optional(),
+});
+export type MapVisualItem = z.infer<typeof mapVisualItemSchema>;
+
+export const mapVisualGroupSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  items: z.array(mapVisualItemSchema).min(1),
+});
+export type MapVisualGroup = z.infer<typeof mapVisualGroupSchema>;
+
+export const mapVisualEdgeSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().optional(),
+  changed: z.boolean().optional(),
+});
+export type MapVisualEdge = z.infer<typeof mapVisualEdgeSchema>;
+
+export const mapVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("map"),
+  groups: z.array(mapVisualGroupSchema).min(1),
+  edges: z.array(mapVisualEdgeSchema).default([]),
+});
+export type MapVisual = z.infer<typeof mapVisualSchema>;
+
+export const stepVisualItemSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  detail: z.string().optional(),
+  status: z.enum(["pending", "active", "done", "blocked", "risk"]).default("pending"),
+  partId: z.string().min(1).optional(),
+});
+export type StepVisualItem = z.infer<typeof stepVisualItemSchema>;
+
+export const stepsVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("steps"),
+  steps: z.array(stepVisualItemSchema).min(1),
+});
+export type StepsVisual = z.infer<typeof stepsVisualSchema>;
+
+export const treeVisualNodeSchema = z.object({
+  id: z.string().min(1),
+  parentId: z.string().min(1).optional(),
+  label: z.string().min(1),
+  detail: z.string().optional(),
+  tone: resultCardToneSchema.optional(),
+  partId: z.string().min(1).optional(),
+});
+export type TreeVisualNode = z.infer<typeof treeVisualNodeSchema>;
+
+export const treeVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("tree"),
+  nodes: z.array(treeVisualNodeSchema).min(1),
+});
+export type TreeVisual = z.infer<typeof treeVisualSchema>;
+
+export const tableVisualRowSchema = z.object({
+  id: z.string().min(1).optional(),
+  cells: z.array(z.string()).min(1),
+  tone: resultCardToneSchema.optional(),
+  partId: z.string().min(1).optional(),
+});
+export type TableVisualRow = z.infer<typeof tableVisualRowSchema>;
+
+export const tableVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("table"),
+  columns: z.array(z.string().min(1)).min(2).max(5),
+  rows: z.array(tableVisualRowSchema).min(1),
+});
+export type TableVisual = z.infer<typeof tableVisualSchema>;
+
+export const sequenceActorSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  partId: z.string().min(1).optional(),
+});
+export type SequenceActor = z.infer<typeof sequenceActorSchema>;
+
+export const sequenceMessageSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().min(1),
+  dashed: z.boolean().optional(),
+  partId: z.string().min(1).optional(),
+});
+export type SequenceMessage = z.infer<typeof sequenceMessageSchema>;
+
+export const sequenceVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("sequence"),
+  actors: z.array(sequenceActorSchema).min(2),
+  messages: z.array(sequenceMessageSchema).min(1),
+});
+export type SequenceVisual = z.infer<typeof sequenceVisualSchema>;
+
+export const stateNodeSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  partId: z.string().min(1).optional(),
+});
+export type StateNode = z.infer<typeof stateNodeSchema>;
+
+export const stateTransitionSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().optional(),
+  partId: z.string().min(1).optional(),
+});
+export type StateTransition = z.infer<typeof stateTransitionSchema>;
+
+export const statesVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("states"),
+  states: z.array(stateNodeSchema).min(2),
+  transitions: z.array(stateTransitionSchema).min(1),
+  initial: z.string().min(1).optional(),
+});
+export type StatesVisual = z.infer<typeof statesVisualSchema>;
+
+export const entityNodeSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  fields: z.array(z.string().min(1)).default([]),
+  partId: z.string().min(1).optional(),
+});
+export type EntityNode = z.infer<typeof entityNodeSchema>;
+
+export const entityRelationSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  cardinality: z.string().optional(),
+  label: z.string().optional(),
+});
+export type EntityRelation = z.infer<typeof entityRelationSchema>;
+
+export const entitiesVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("entities"),
+  entities: z.array(entityNodeSchema).min(2),
+  relations: z.array(entityRelationSchema).default([]),
+});
+export type EntitiesVisual = z.infer<typeof entitiesVisualSchema>;
+
+export const mermaidVisualSchema = z.object({
+  ...visualMetaFields,
+  kind: z.literal("mermaid"),
+  source: z.string().min(1),
+  partIds: z.array(z.string().min(1)).default([]),
+});
+export type MermaidVisual = z.infer<typeof mermaidVisualSchema>;
+
+export const briefVisualSchema = z.discriminatedUnion("kind", [
+  mapVisualSchema,
+  stepsVisualSchema,
+  treeVisualSchema,
+  tableVisualSchema,
+  sequenceVisualSchema,
+  statesVisualSchema,
+  entitiesVisualSchema,
+  mermaidVisualSchema,
+]);
+export type BriefVisual = z.infer<typeof briefVisualSchema>;
+export type BriefVisualKind = BriefVisual["kind"];
 
 export const questionOptionSchema = z.object({
   id: z.string().min(1),
@@ -207,6 +387,7 @@ export const openQuestionSchema = z.object({
   options: z.array(questionOptionSchema).default([]),
   commands: z.array(questionCommandSchema).default([]),
   cards: z.array(resultCardSchema).default([]),
+  visual: briefVisualSchema.optional(),
   diagram: z.string().optional(),
   autoCaptured: z.boolean().optional(),
   sourceTurnId: z.string().optional(),
@@ -289,6 +470,7 @@ export const branchBriefSchema = z.object({
   grillSession: grillSessionSchema.optional(),
   nonGoals: z.array(z.string()).default([]),
   results: z.array(resultCardSchema).default([]),
+  visuals: z.array(briefVisualSchema).optional(),
   architecture: architectureSchema.default({ nodes: [], edges: [] }),
   decisions: z.array(decisionSchema).default([]),
   questions: z.array(openQuestionSchema).default([]),

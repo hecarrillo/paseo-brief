@@ -9,6 +9,8 @@ import { useQuery } from "@tanstack/react-query";
 import { Text, View } from "react-native";
 import { AgentBriefPanel, BriefPanel } from "./client/brief-panel";
 import { BriefInboxScreen } from "./client/inbox-screen";
+import { BriefSettingsScreen } from "./client/settings-screen";
+import { openBriefInSplit, startCompanionSplitController } from "./client/split-controller";
 import { BriefWorkspaceBadge } from "./client/workspace-badge";
 import { listBriefSummariesRpc } from "./shared/contracts";
 
@@ -72,12 +74,25 @@ export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
   function openBriefForWorkspace(workspaceId: string, briefId?: string, agentId?: string) {
-    if (typeof client.openPanel !== "function") return;
-    if (agentId && briefId && briefId !== "branch") {
-      client.openPanel("agent-brief", { workspaceId, agentId });
-      return;
-    }
-    client.openPanel("brief", { workspaceId });
+    openBriefInSplit(client, workspaceId, {
+      briefId,
+      agentId,
+      intent: "reveal",
+      pinAgent: Boolean(agentId && briefId && briefId !== "branch"),
+    });
+  }
+
+  cleanups.push(startCompanionSplitController(client));
+
+  if (typeof client.addSettingsScreen === "function") {
+    cleanups.push(
+      client.addSettingsScreen({
+        id: "settings",
+        title: "Shared Brief",
+        icon: "Compass",
+        Component: BriefSettingsScreen,
+      }),
+    );
   }
 
   function BoundInboxScreen(props: PluginScreenProps) {
@@ -141,12 +156,12 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addCommandCenterItem({
       id: "open-brief",
-      title: "Open Shared Brief",
+      title: "Open Shared Brief beside chat",
       icon: "Compass",
-      keywords: ["architecture", "decisions", "grill", "context", "board"],
+      keywords: ["architecture", "decisions", "grill", "context", "board", "split"],
       context: "workspace",
-      onSelect({ openPanel }) {
-        openPanel("brief");
+      onSelect({ workspace }) {
+        openBriefInSplit(client, workspace.id, { intent: "reveal" });
       },
     }),
   );
@@ -158,8 +173,13 @@ export default function contribute(client: PluginClientContext) {
       icon: "Compass",
       keywords: ["agent", "tab", "architecture", "decisions", "grill", "brief"],
       context: "agent",
-      onSelect({ openPanel }) {
-        openPanel("agent-brief");
+      onSelect({ workspace, agent }) {
+        openBriefInSplit(client, workspace.id, {
+          briefId: `agent:${agent.id}`,
+          agentId: agent.id,
+          intent: "reveal",
+          pinAgent: true,
+        });
       },
     }),
   );
@@ -180,11 +200,11 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "brief",
-      description: "Open this worktree's Shared Brief panel",
+      description: "Open this worktree's Shared Brief beside chat",
       argumentHint: "",
       context: "workspace",
-      onSubmit({ openPanel }) {
-        openPanel("brief");
+      onSubmit({ workspace }) {
+        openBriefInSplit(client, workspace.id, { intent: "reveal" });
       },
     }),
   );

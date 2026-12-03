@@ -2,10 +2,13 @@ import {
   NODE_DELIVERY_PERCENT,
   type ArchitectureEdge,
   type ArchitectureNode,
+  type BriefVisual,
   type Decision,
+  type MapVisual,
   type OpenQuestion,
   type ResultCard,
 } from "./schema";
+import { isAllowedMermaidHeader } from "./diagram";
 
 export const STE_LIMITS = {
   maxNodes: 15,
@@ -130,9 +133,11 @@ export function validateArchitecture(
     if (!nodeIds.has(edge.to)) {
       errors.push(`architecture.edges: unknown "to" node id "${edge.to}".`);
     }
-    errors.push(
-      ...validateShortLabel(`edge "${edge.from}->${edge.to}" label`, edge.label, 6, 40),
-    );
+    if (edge.label.trim().length > 0) {
+      errors.push(
+        ...validateShortLabel(`edge "${edge.from}->${edge.to}" label`, edge.label, 6, 40),
+      );
+    }
   }
 
   return errors;
@@ -217,6 +222,7 @@ export function validateQuestion(
     | "affectedNodeIds"
     | "options"
     | "cards"
+    | "visual"
   >,
   validDecisionIds: ReadonlySet<string>,
   validNodeIds: ReadonlySet<string>,
@@ -282,5 +288,254 @@ export function validateQuestion(
     );
   }
 
+  if (question.visual) {
+    errors.push(...validateVisual(`question "${question.id}" visual`, question.visual, validNodeIds));
+  }
+
+  return errors;
+}
+
+function isLinearChainMap(visual: MapVisual): boolean {
+  const itemIds = new Set<string>();
+  for (const g of visual.groups) {
+    for (const item of g.items) itemIds.add(item.id);
+  }
+  if (itemIds.size < 3 || visual.edges.length < 2) return false;
+
+  const inDeg = new Map<string, number>();
+  const outDeg = new Map<string, number>();
+  const nextOf = new Map<string, string>();
+  for (const id of itemIds) {
+    inDeg.set(id, 0);
+    outDeg.set(id, 0);
+  }
+  for (const e of visual.edges) {
+    if (!itemIds.has(e.from) || !itemIds.has(e.to) || e.from === e.to) return false;
+    outDeg.set(e.from, (outDeg.get(e.from) ?? 0) + 1);
+    inDeg.set(e.to, (inDeg.get(e.to) ?? 0) + 1);
+    nextOf.set(e.from, e.to);
+  }
+
+  // Every node must have in-degree <= 1 and out-degree <= 1, with exactly one connected chain.
+  const activeNodes = [...itemIds].filter(
+    (id) => (inDeg.get(id) ?? 0) > 0 || (outDeg.get(id) ?? 0) > 0,
+  );
+  if (activeNodes.length < 3 || activeNodes.length !== itemIds.size) return false;
+
+  const starts = activeNodes.filter((id) => (inDeg.get(id) ?? 0) === 0);
+  const ends = activeNodes.filter((id) => (outDeg.get(id) ?? 0) === 0);
+  if (starts.length !== 1 || ends.length !== 1) return false;
+  for (const id of activeNodes) {
+    if ((inDeg.get(id) ?? 0) > 1 || (outDeg.get(id) ?? 0) > 1) return false;
+  }
+
+  let cur: string | undefined = starts[0];
+  let visited = 0;
+  const seen = new Set<string>();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    visited += 1;
+    cur = nextOf.get(cur);
+  }
+  return visited === activeNodes.length;
+}
+
+export function validateVisual(
+  field: string,
+  visual: BriefVisual,
+  validNodeIds: ReadonlySet<string>,
+): string[] {
+  const errors: string[] = [];
+  const checkPartId = (label: string, partId?: string) => {
+    if (partId && validNodeIds.size > 0 && !validNodeIds.has(partId)) {
+      errors.push(`${label}: unknown partId "${partId}".`);
+    }
+  };
+
+  if (visual.title && visual.title.trim().length > 90) {
+    errors.push(`${field}: title exceeds 90 chars.`);
+  }
+  if (visual.caption && visual.caption.trim().length > 220) {
+    errors.push(`${field}: caption exceeds 220 chars.`);
+  }
+
+  switch (visual.kind) {
+    case "map": {
+      if (visual.groups.length > 6) {
+        errors.push(`${field}: ${visual.groups.length} groups exceeds max 6.`);
+      }
+      const itemIds = new Set<string>();
+      for (const group of visual.groups) {
+        for (const item of group.items) {
+          if (itemIds.has(item.id)) {
+            errors.push(`${field}: duplicate map item id "${item.id}".`);
+          }
+          itemIds.add(item.id);
+          checkPartId(`${field} item "${item.id}"`, item.partId);
+        }
+      }
+      if (itemIds.size > 15) {
+        errors.push(`${field}: ${itemIds.size} map items exceeds max 15.`);
+      }
+      for (const edge of visual.edges) {
+        if (!itemIds.has(edge.from)) {
+          errors.push(`${field}: edge references unknown item "${edge.from}".`);
+        }
+        if (!itemIds.has(edge.to)) {
+          errors.push(`${field}: edge references unknown item "${edge.to}".`);
+        }
+      }
+      if (isLinearChainMap(visual)) {
+        errors.push(
+          `${field}: map edges form one linear chain; use kind "steps" instead of "map".`,
+        );
+      }
+      break;
+    }
+    case "steps": {
+      if (visual.steps.length > 12) {
+        errors.push(`${field}: ${visual.steps.length} steps exceeds max 12.`);
+      }
+      for (const step of visual.steps) {
+        checkPartId(`${field} step "${step.id}"`, step.partId);
+      }
+      break;
+    }
+    case "tree": {
+      if (visual.nodes.length > 20) {
+        errors.push(`${field}: ${visual.nodes.length} tree nodes exceeds max 20.`);
+      }
+      const ids = new Set<string>();
+      for (const node of visual.nodes) {
+        if (ids.has(node.id)) {
+          errors.push(`${field}: duplicate tree node id "${node.id}".`);
+        }
+        ids.add(node.id);
+        checkPartId(`${field} tree node "${node.id}"`, node.partId);
+      }
+      for (const node of visual.nodes) {
+        if (node.parentId) {
+          if (node.parentId === node.id) {
+            errors.push(`${field}: tree node "${node.id}" cannot be its own parent.`);
+          } else if (!ids.has(node.parentId)) {
+            errors.push(`${field}: tree node "${node.id}" references unknown parentId "${node.parentId}".`);
+          }
+        }
+      }
+      break;
+    }
+    case "table": {
+      if (visual.rows.length > 15) {
+        errors.push(`${field}: ${visual.rows.length} rows exceeds max 15.`);
+      }
+      for (let i = 0; i < visual.rows.length; i += 1) {
+        const row = visual.rows[i];
+        if (row.cells.length !== visual.columns.length) {
+          errors.push(
+            `${field} row[${i}]: ${row.cells.length} cells does not match ${visual.columns.length} columns.`,
+          );
+        }
+        checkPartId(`${field} row[${i}]`, row.partId);
+      }
+      break;
+    }
+    case "sequence": {
+      if (visual.actors.length > 8) {
+        errors.push(`${field}: ${visual.actors.length} actors exceeds max 8.`);
+      }
+      if (visual.messages.length > 20) {
+        errors.push(`${field}: ${visual.messages.length} messages exceeds max 20.`);
+      }
+      const actorIds = new Set<string>();
+      for (const actor of visual.actors) {
+        actorIds.add(actor.id);
+        checkPartId(`${field} actor "${actor.id}"`, actor.partId);
+      }
+      for (const msg of visual.messages) {
+        if (!actorIds.has(msg.from)) {
+          errors.push(`${field}: message references unknown actor "${msg.from}".`);
+        }
+        if (!actorIds.has(msg.to)) {
+          errors.push(`${field}: message references unknown actor "${msg.to}".`);
+        }
+        checkPartId(`${field} message "${msg.label}"`, msg.partId);
+      }
+      break;
+    }
+    case "states": {
+      if (visual.states.length > 12) {
+        errors.push(`${field}: ${visual.states.length} states exceeds max 12.`);
+      }
+      if (visual.transitions.length > 24) {
+        errors.push(`${field}: ${visual.transitions.length} transitions exceeds max 24.`);
+      }
+      const stateIds = new Set<string>();
+      for (const st of visual.states) {
+        stateIds.add(st.id);
+        checkPartId(`${field} state "${st.id}"`, st.partId);
+      }
+      if (visual.initial && !stateIds.has(visual.initial)) {
+        errors.push(`${field}: initial state "${visual.initial}" is not in states.`);
+      }
+      for (const tr of visual.transitions) {
+        if (tr.from !== "[*]" && !stateIds.has(tr.from)) {
+          errors.push(`${field}: transition references unknown state "${tr.from}".`);
+        }
+        if (tr.to !== "[*]" && !stateIds.has(tr.to)) {
+          errors.push(`${field}: transition references unknown state "${tr.to}".`);
+        }
+        checkPartId(`${field} transition "${tr.from}->${tr.to}"`, tr.partId);
+      }
+      break;
+    }
+    case "entities": {
+      if (visual.entities.length > 10) {
+        errors.push(`${field}: ${visual.entities.length} entities exceeds max 10.`);
+      }
+      if (visual.relations.length > 20) {
+        errors.push(`${field}: ${visual.relations.length} relations exceeds max 20.`);
+      }
+      const entityIds = new Set<string>();
+      for (const ent of visual.entities) {
+        entityIds.add(ent.id);
+        checkPartId(`${field} entity "${ent.id}"`, ent.partId);
+      }
+      for (const rel of visual.relations) {
+        if (!entityIds.has(rel.from)) {
+          errors.push(`${field}: relation references unknown entity "${rel.from}".`);
+        }
+        if (!entityIds.has(rel.to)) {
+          errors.push(`${field}: relation references unknown entity "${rel.to}".`);
+        }
+      }
+      break;
+    }
+    case "mermaid": {
+      if (!isAllowedMermaidHeader(visual.source)) {
+        errors.push(
+          `${field}: mermaid diagram must start with an allowed type (flowchart, graph, sequenceDiagram, stateDiagram-v2, erDiagram, classDiagram, xychart-beta).`,
+        );
+      }
+      for (const partId of visual.partIds) {
+        checkPartId(`${field} partIds`, partId);
+      }
+      break;
+    }
+  }
+
+  return errors;
+}
+
+export function validateVisuals(
+  visuals: readonly BriefVisual[],
+  validNodeIds: ReadonlySet<string>,
+): string[] {
+  const errors: string[] = [];
+  if (visuals.length > 4) {
+    errors.push(`visuals: ${visuals.length} visuals exceeds max 4.`);
+  }
+  for (let i = 0; i < visuals.length; i += 1) {
+    errors.push(...validateVisual(`visuals[${i}]`, visuals[i], validNodeIds));
+  }
   return errors;
 }

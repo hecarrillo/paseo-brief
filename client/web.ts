@@ -45,6 +45,7 @@ interface DomPasteEventLike {
 }
 
 declare const window: {
+  innerWidth?: number;
   open(url: string, target: string, features: string): unknown;
   addEventListener(type: string, listener: (event: DomPasteEventLike) => void): void;
   removeEventListener(type: string, listener: (event: DomPasteEventLike) => void): void;
@@ -94,6 +95,16 @@ function readFileAsImageDraft(file: DomFileLike): Promise<AttachedImageDraft | n
     reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
+}
+
+export function isNarrowViewport(): boolean {
+  if (Platform.OS !== "web") {
+    return true;
+  }
+  if (typeof window !== "undefined" && typeof window.innerWidth === "number") {
+    return window.innerWidth < 820;
+  }
+  return false;
 }
 
 export async function openExternal(url: string): Promise<void> {
