@@ -404,6 +404,34 @@ export const openQuestionSchema = z.object({
 });
 export type OpenQuestion = z.infer<typeof openQuestionSchema>;
 
+function extractQuestionOrderNumber(q: Pick<OpenQuestion, "id" | "title">): number | null {
+  const idMatch = q.id.trim().match(/^(?:q|question)[-_ ]?(\d+)$/i);
+  if (idMatch) return Number.parseInt(idMatch[1], 10);
+  const titleMatch =
+    q.title.trim().match(/^(?:q|question)\s*(\d+)\b/i) ??
+    q.title.trim().match(/^(\d+)[.)\-:\s]/);
+  if (titleMatch) return Number.parseInt(titleMatch[1], 10);
+  return null;
+}
+
+/**
+ * Sort questions in their natural asking order (Q1, Q2, Q3... or oldest-first)
+ * even when an agent calls `brief_ask_question` in parallel or legacy briefs stored them newest-first.
+ */
+export function compareQuestionsInOrder(
+  a: Pick<OpenQuestion, "id" | "title" | "askedAt">,
+  b: Pick<OpenQuestion, "id" | "title" | "askedAt">,
+): number {
+  const numA = extractQuestionOrderNumber(a);
+  const numB = extractQuestionOrderNumber(b);
+  if (numA !== null && numB !== null && numA !== numB) {
+    return numA - numB;
+  }
+  const timeCmp = a.askedAt.localeCompare(b.askedAt);
+  if (timeCmp !== 0) return timeCmp;
+  return a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: "base" });
+}
+
 export const briefUpdateKindSchema = z.enum([
   "brief_created",
   "brief_synced",

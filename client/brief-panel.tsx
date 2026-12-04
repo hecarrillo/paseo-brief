@@ -32,6 +32,7 @@ import {
 import { deriveMapVisualFromArchitecture, resolveBriefVisuals } from "../shared/diagram";
 import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import {
+  compareQuestionsInOrder,
   computeBriefProgress,
   computeNodeProgress,
   type DecisionStatus,
@@ -445,9 +446,10 @@ function BriefPanelCore({
 
   const openQuestions = useMemo(
     () =>
-      (branch?.questions ?? []).filter(
-        (q) => q.status === "open" || q.deliveryStatus === "failed",
-      ),
+      (branch?.questions ?? [])
+        .filter((q) => q.status === "open" || q.deliveryStatus === "failed")
+        .slice()
+        .sort(compareQuestionsInOrder),
     [branch?.questions],
   );
 
@@ -551,17 +553,14 @@ function BriefPanelCore({
       };
 
   const waitingItems: WaitingItem[] = [];
-  if (branch?.grillSession && branch.grillSession.status !== "completed") {
+  if (branch?.grillSession && branch.grillSession.status === "ready_to_lock") {
     waitingItems.push({
       key: "grill",
       kind: "grill",
-      label: branch.grillSession.status === "ready_to_lock" ? "Lock plan" : "Grill-me",
+      label: "Lock plan",
       title: branch.grillSession.goal || `Round ${branch.grillSession.round}`,
       age: formatShortTime(branch.grillSession.startedAt),
-      color:
-        branch.grillSession.status === "ready_to_lock"
-          ? theme.colors.statusSuccess
-          : theme.colors.accent,
+      color: theme.colors.statusSuccess,
     });
   }
   for (const q of openQuestions) {
@@ -1186,6 +1185,31 @@ function BriefPanelCore({
                     theme={theme}
                   />
 
+                  {branch.grillSession && branch.grillSession.status === "active" ? (
+                    <GrillBanner
+                      session={branch.grillSession}
+                      settledDecisionCount={
+                        branch.decisions.filter((d) => d.status !== "superseded").length
+                      }
+                      partCount={branch.architecture.nodes.length}
+                      theme={theme}
+                      busy={completeGrillMutation.isPending}
+                      onComplete={(action, finalNote) =>
+                        completeGrillMutation.mutate({
+                          workspaceId,
+                          briefId: activeBriefId,
+                          startBuilding:
+                            action === "lock_and_build" || action === "compact_and_build",
+                          cancel: action === "cancel",
+                          note: finalNote,
+                          compactBeforeSend:
+                            action === "compact_and_build" ? true : compactBeforeSend,
+                          forceCompact: action === "compact_and_build",
+                        })
+                      }
+                    />
+                  ) : null}
+
                   {activeWaiting ? (
                     activeWaiting.kind === "grill" && branch.grillSession ? (
                       <GrillBanner
@@ -1233,19 +1257,43 @@ function BriefPanelCore({
                             compactBeforeSend,
                           })
                         }
-                        onQueueAnswer={(ans) =>
-                          setQueuedQuestions((prev) => ({
-                            ...prev,
-                            [activeWaiting.question.id]: {
-                              questionId: activeWaiting.question.id,
+                        onQueueAnswer={(ans) => {
+                          const qId = activeWaiting.question.id;
+                          const nextQueued = {
+                            ...queuedQuestions,
+                            [qId]: {
+                              questionId: qId,
                               questionTitle: activeWaiting.question.title,
                               optionId: ans.optionId,
                               optionLabel: ans.optionLabel,
                               note: ans.note,
                               images: ans.images,
                             },
-                          }))
-                        }
+                          };
+                          setQueuedQuestions(nextQueued);
+
+                          // Auto-open the next unqueued waiting item in order.
+                          const curIdx = waitingItems.findIndex(
+                            (item) => item.key === activeWaiting.key,
+                          );
+                          const isItemQueued = (item: WaitingItem) =>
+                            item.kind === "question"
+                              ? Boolean(nextQueued[item.question.id])
+                              : item.kind === "decision"
+                                ? Boolean(queuedDecisions[item.decision.id])
+                                : false;
+                          const orderedAfter =
+                            curIdx >= 0
+                              ? [
+                                  ...waitingItems.slice(curIdx + 1),
+                                  ...waitingItems.slice(0, curIdx),
+                                ]
+                              : waitingItems;
+                          const nextUnqueued = orderedAfter.find((item) => !isItemQueued(item));
+                          if (nextUnqueued) {
+                            setActiveWaitingKey(nextUnqueued.key);
+                          }
+                        }}
                         onRemoveQueuedAnswer={() =>
                           setQueuedQuestions((prev) => {
                             const next = { ...prev };

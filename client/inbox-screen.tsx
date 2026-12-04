@@ -20,6 +20,7 @@ import {
   type InboxQuestionItem,
   type InboxReadyGrill,
 } from "../shared/contracts";
+import { compareQuestionsInOrder } from "../shared/schema";
 import { companionSettings } from "../shared/settings";
 import {
   BatchSendBar,
@@ -442,7 +443,7 @@ export function BriefInboxScreen({
     const combinedQuestions = [
       ...(data?.openQuestions ?? []),
       ...(data?.failedDeliveries ?? []),
-    ];
+    ].sort((a, b) => compareQuestionsInOrder(a.question, b.question));
     for (const q of combinedQuestions) {
       const dedupKey = `${q.workspaceId}::${q.briefId}::${q.question.id}`;
       if (seenQuestions.has(dedupKey)) continue;
@@ -778,22 +779,46 @@ export function BriefInboxScreen({
                 compactBeforeSend,
               })
             }
-            onQueueAnswer={(ans) =>
+            onQueueAnswer={(ans) => {
+              const qId = entry.item.question.id;
+              const nextGroupQuestions = {
+                ...groupQueue.questions,
+                [qId]: {
+                  questionId: qId,
+                  questionTitle: entry.item.question.title,
+                  optionId: ans.optionId,
+                  optionLabel: ans.optionLabel,
+                  note: ans.note,
+                  images: ans.images,
+                },
+              };
               updateGroupQueue(entry.groupKey, (prev) => ({
                 ...prev,
                 questions: {
                   ...prev.questions,
-                  [entry.item.question.id]: {
-                    questionId: entry.item.question.id,
-                    questionTitle: entry.item.question.title,
-                    optionId: ans.optionId,
-                    optionLabel: ans.optionLabel,
-                    note: ans.note,
-                    images: ans.images,
-                  },
+                  [qId]: nextGroupQuestions[qId],
                 },
-              }))
-            }
+              }));
+
+              // Auto-advance to the next unqueued item in the same project group.
+              if (group) {
+                const curIdx = group.entries.findIndex((e) => e.key === entry.key);
+                const ordered =
+                  curIdx >= 0
+                    ? [...group.entries.slice(curIdx + 1), ...group.entries.slice(0, curIdx)]
+                    : group.entries;
+                const nextEntry = ordered.find((e) =>
+                  e.type === "question"
+                    ? !nextGroupQuestions[e.item.question.id]
+                    : e.type === "decision"
+                      ? !groupQueue.decisions[e.item.decision.id]
+                      : true,
+                );
+                if (nextEntry) {
+                  setSelectedKey(nextEntry.key);
+                }
+              }
+            }}
             onRemoveQueuedAnswer={() =>
               updateGroupQueue(entry.groupKey, (prev) => {
                 const next = { ...prev.questions };
@@ -869,20 +894,42 @@ export function BriefInboxScreen({
                 label="Add to batch"
                 variant="text"
                 theme={theme}
-                onPress={() =>
+                onPress={() => {
+                  const dId = entry.item.decision.id;
+                  const nextGroupDecisions = {
+                    ...groupQueue.decisions,
+                    [dId]: {
+                      decisionId: dId,
+                      decisionTitle: entry.item.decision.title,
+                      note: "Approved.",
+                      approveCall: true,
+                    },
+                  };
                   updateGroupQueue(entry.groupKey, (prev) => ({
                     ...prev,
                     decisions: {
                       ...prev.decisions,
-                      [entry.item.decision.id]: {
-                        decisionId: entry.item.decision.id,
-                        decisionTitle: entry.item.decision.title,
-                        note: "Approved.",
-                        approveCall: true,
-                      },
+                      [dId]: nextGroupDecisions[dId],
                     },
-                  }))
-                }
+                  }));
+                  if (group) {
+                    const curIdx = group.entries.findIndex((e) => e.key === entry.key);
+                    const ordered =
+                      curIdx >= 0
+                        ? [...group.entries.slice(curIdx + 1), ...group.entries.slice(0, curIdx)]
+                        : group.entries;
+                    const nextEntry = ordered.find((e) =>
+                      e.type === "question"
+                        ? !groupQueue.questions[e.item.question.id]
+                        : e.type === "decision"
+                          ? !nextGroupDecisions[e.item.decision.id]
+                          : true,
+                    );
+                    if (nextEntry) {
+                      setSelectedKey(nextEntry.key);
+                    }
+                  }
+                }}
               />
             </View>
           </SurfaceCard>

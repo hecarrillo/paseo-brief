@@ -1261,7 +1261,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           };
         }
 
-        const questions = [question, ...baseBrief.questions];
+        const questions = [...baseBrief.questions, question];
         const decisions = baseBrief.decisions.map((dec) => {
           if (
             shouldFlagDecisions &&

@@ -33,7 +33,7 @@ import type {
   watchBriefSubscription,
 } from "../shared/contracts";
 import { deriveMapVisualFromArchitecture } from "../shared/diagram";
-import { isScreenshotProof, type BriefSummary } from "../shared/schema";
+import { compareQuestionsInOrder, isScreenshotProof, type BriefSummary } from "../shared/schema";
 import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import { renderBriefHtml } from "./html";
 import {
@@ -1748,7 +1748,7 @@ export async function handleGetInbox(
     }
   }
 
-  openQuestions.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
+  openQuestions.sort((a, b) => compareQuestionsInOrder(a.question, b.question));
   readyGrills.sort((a, b) => a.grill.startedAt.localeCompare(b.grill.startedAt));
   pendingDecisions.sort((a, b) => {
     const prioA = a.decision.status === "needs_call" ? 0 : 1;
@@ -1756,7 +1756,7 @@ export async function handleGetInbox(
     if (prioA !== prioB) return prioA - prioB;
     return b.decision.updatedAt.localeCompare(a.decision.updatedAt);
   });
-  failedDeliveries.sort((a, b) => a.question.askedAt.localeCompare(b.question.askedAt));
+  failedDeliveries.sort((a, b) => compareQuestionsInOrder(a.question, b.question));
   projects.sort((a, b) => {
     const prioDiff = PROJECT_STATUS_PRIORITY[a.status] - PROJECT_STATUS_PRIORITY[b.status];
     if (prioDiff !== 0) return prioDiff;
