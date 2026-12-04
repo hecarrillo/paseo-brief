@@ -466,17 +466,23 @@ export function computeFlowLayout(
     }
 
     const showLabels = gapEdges.length <= 3 && gapEdges.some((e) => Boolean(e.label?.trim()));
+    const labeledCount = gapEdges.filter((e) => Boolean(e.label?.trim())).length;
     const angledEdges = gapEdges.filter((e) => {
       const f = nodeLayoutById.get(e.from)!;
       const t = nodeLayoutById.get(e.to)!;
       return Math.abs(f.centerX - t.centerX) > 2;
     });
     const trackCount = Math.max(1, angledEdges.length);
+    const labelRows = showLabels ? Math.max(1, labeledCount) : 0;
     const height = showLabels
-      ? (dense ? 34 : 40) + Math.max(0, trackCount - 1) * 10
+      ? Math.max(
+          (dense ? 34 : 40) + Math.max(0, trackCount - 1) * 10,
+          14 + labelRows * 16,
+        )
       : (dense ? 24 : 28) + Math.max(0, trackCount - 1) * 8;
 
     let angledTrackIdx = 0;
+    let labelSlotIdx = 0;
     const connectors: FlowConnector[] = gapEdges.map((edge) => {
       const fromNode = nodeLayoutById.get(edge.from)!;
       const toNode = nodeLayoutById.get(edge.to)!;
@@ -504,7 +510,7 @@ export function computeFlowLayout(
       let labelX = fromX + 8;
       let labelAlign: "left" | "right" | "center" = "left";
       if (!isAngled) {
-        if (fromX > safeWidth * 0.62) {
+        if (fromX > safeWidth * 0.55) {
           labelX = fromX - 8;
           labelAlign = "right";
         } else {
@@ -512,7 +518,6 @@ export function computeFlowLayout(
           labelAlign = "left";
         }
       } else if (toX < fromX) {
-        // Going left: place label to the left of the source stub if room, else right.
         if (fromX > safeWidth * 0.45) {
           labelX = Math.max(6, fromX - 8);
           labelAlign = "right";
@@ -521,7 +526,6 @@ export function computeFlowLayout(
           labelAlign = "left";
         }
       } else {
-        // Going right: place label to the left of source if near right edge, else right.
         if (fromX > safeWidth * 0.62) {
           labelX = Math.max(6, fromX - 8);
           labelAlign = "right";
@@ -531,7 +535,11 @@ export function computeFlowLayout(
         }
       }
 
-      const labelY = Math.max(2, Math.min(height - 16, Math.round(midY - 12)));
+      const hasLabel = Boolean(edge.label?.trim());
+      const labelY =
+        hasLabel && labeledCount > 1
+          ? Math.max(2, Math.min(height - 16, 4 + labelSlotIdx++ * 16))
+          : Math.max(2, Math.min(height - 16, Math.round(midY - 8)));
 
       return {
         id: `${edge.from}->${edge.to}`,

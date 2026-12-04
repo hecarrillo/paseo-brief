@@ -1260,7 +1260,10 @@ export function GrillBanner({
   partCount: number;
   theme: Theme;
   busy?: boolean;
-  onComplete: (action: "lock_and_build" | "lock_only" | "cancel", note?: string) => void;
+  onComplete: (
+    action: "lock_and_build" | "compact_and_build" | "lock_only" | "cancel",
+    note?: string,
+  ) => void;
 }) {
   const [finalNote, setFinalNote] = useState("");
 
@@ -1360,6 +1363,14 @@ export function GrillBanner({
           theme={theme}
           disabled={busy}
           onPress={() => onComplete("lock_and_build", finalNote.trim() || undefined)}
+        />
+        <ActionButton
+          label="Compact & start building"
+          icon="Minimize2"
+          variant="text"
+          theme={theme}
+          disabled={busy}
+          onPress={() => onComplete("compact_and_build", finalNote.trim() || undefined)}
         />
         <ActionButton
           label="Lock plan only"

@@ -423,6 +423,7 @@ export const completeGrillRpc = defineRpc({
     note: z.string().optional(),
     agentId: z.string().optional(),
     compactBeforeSend: z.boolean().default(false),
+    forceCompact: z.boolean().default(false),
     compactThresholdPercent: z.number().int().min(1).max(99).default(25),
   }),
   output: z.object({

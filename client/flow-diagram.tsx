@@ -284,19 +284,26 @@ export function FlowDiagram({
                         </>
                       ) : null}
 
-                      {/* Downward arrowhead */}
-                      <Text
+                      {/* Downward arrowhead centered cleanly over conn.toX */}
+                      <View
                         style={{
                           position: "absolute",
-                          left: conn.toX - 4,
+                          left: conn.toX - 6,
                           top: arrowTop,
-                          fontSize: 10,
-                          lineHeight: 11,
-                          color: lineColor,
+                          width: 12,
+                          alignItems: "center",
                         }}
                       >
-                        ▾
-                      </Text>
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            lineHeight: 11,
+                            color: lineColor,
+                          }}
+                        >
+                          ▾
+                        </Text>
+                      </View>
 
                       {/* Edge verb label */}
                       {showThisLabel && conn.label ? (

@@ -216,6 +216,7 @@ export async function maybeCompactAgentBeforeSend(
   paseo: PaseoServerApi,
   agentId: string,
   thresholdPercent = 25,
+  options?: { force?: boolean },
 ): Promise<{
   compacted: boolean;
   percent: number | null;
@@ -241,7 +242,7 @@ export async function maybeCompactAgentBeforeSend(
   }
 
   const percent = getAgentContextPercent(snapshot);
-  if (percent === null || percent <= thresholdPercent) {
+  if (!options?.force && (percent === null || percent <= thresholdPercent)) {
     return { compacted: false, percent, skippedReason: "below_threshold" };
   }
 
@@ -3201,15 +3202,25 @@ export async function handleCompleteGrill(
         : "Grill-me locked in Brief, but no workspace agent was found to notify.";
     } else {
       let compactHintLine: string | null = null;
-      if (!input.cancel && input.compactBeforeSend) {
+      let compactWarning: string | null = null;
+      if (!input.cancel && (input.forceCompact || input.compactBeforeSend)) {
         const compactRes = await maybeCompactAgentBeforeSend(
           paseo,
           targetId,
           input.compactThresholdPercent ?? 25,
+          { force: input.forceCompact },
         );
         if (compactRes.compacted) {
           compacted = true;
-          compactHintLine = `Context was just compacted (was ${compactRes.percent}%). Call brief_get if you need the full Shared Brief before acting.`;
+          compactHintLine =
+            compactRes.percent !== null
+              ? `Context was just compacted (was ${compactRes.percent}%). Call brief_get if you need the full Shared Brief before acting.`
+              : `Context was just compacted. Call brief_get if you need the full Shared Brief before acting.`;
+        } else if (input.forceCompact && compactRes.skippedReason) {
+          compactWarning =
+            compactRes.skippedReason === "agent_busy"
+              ? "agent was busy so /compact was skipped"
+              : compactRes.error || "compact failed";
         }
       }
 
@@ -3230,7 +3241,11 @@ export async function handleCompleteGrill(
         await paseo.agents.ref(targetId).send(promptLines.join("\n"));
         sent = true;
         notifiedAgentId = targetId;
-        const compactSuffix = compacted ? " (compacted first)" : "";
+        const compactSuffix = compacted
+          ? " (compacted first)"
+          : compactWarning
+            ? ` (${compactWarning})`
+            : "";
         message = input.cancel
           ? `Ended grill-me session and notified ${targetTitle}.`
           : input.startBuilding

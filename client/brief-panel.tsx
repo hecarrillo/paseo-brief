@@ -338,8 +338,12 @@ function BriefPanelCore({
     mutationFn: completeGrill,
     onMutate: async (vars) => {
       toast.show(
-        vars.cancel ? "Closing grill-me..." : "Locking plan & notifying agent...",
-        { variant: "info", durationMs: 1800 },
+        vars.cancel
+          ? "Closing grill-me..."
+          : vars.forceCompact
+            ? "Compacting & starting build..."
+            : "Locking plan & notifying agent...",
+        { variant: "info", durationMs: vars.forceCompact ? 3500 : 1800 },
       );
       await queryClient.cancelQueries({ queryKey: briefQueryKey });
       const prev = queryClient.getQueryData<WorkspaceBriefPayload>(briefQueryKey);
@@ -1196,10 +1200,13 @@ function BriefPanelCore({
                           completeGrillMutation.mutate({
                             workspaceId,
                             briefId: activeBriefId,
-                            startBuilding: action === "lock_and_build",
+                            startBuilding:
+                              action === "lock_and_build" || action === "compact_and_build",
                             cancel: action === "cancel",
                             note: finalNote,
-                            compactBeforeSend,
+                            compactBeforeSend:
+                              action === "compact_and_build" ? true : compactBeforeSend,
+                            forceCompact: action === "compact_and_build",
                           })
                         }
                       />
