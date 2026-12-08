@@ -837,6 +837,11 @@ function collectReferencedProofImagePaths(
           allowed.add(resolveProofPath(briefRoot, check.screenshotPath));
         }
       }
+      for (const sc of branch.verification.statecharts ?? []) {
+        if (sc.imagePath?.trim()) {
+          allowed.add(resolveProofPath(briefRoot, sc.imagePath));
+        }
+      }
     }
   }
   if (repo) {
@@ -942,6 +947,9 @@ export async function buildProofDataUrlMap(
       for (const check of branch.verification.checks) {
         if (check.screenshotPath?.trim()) rawPaths.add(check.screenshotPath.trim());
       }
+      for (const sc of branch.verification.statecharts ?? []) {
+        if (sc.imagePath?.trim()) rawPaths.add(sc.imagePath.trim());
+      }
     }
   }
   if (repo) {
@@ -1019,7 +1027,7 @@ async function verifyVerificationReport(
   verification?: VerificationReport,
 ): Promise<VerificationReport | undefined> {
   if (!verification) return undefined;
-  const [screenshots, checks] = await Promise.all([
+  const [screenshots, checks, statecharts] = await Promise.all([
     verifyProofItems(briefRoot, verification.screenshots),
     Promise.all(
       verification.checks.map(async (check) => {
@@ -1028,11 +1036,19 @@ async function verifyVerificationReport(
         return { ...check, screenshotVerifiedExists: exists };
       }),
     ),
+    Promise.all(
+      (verification.statecharts ?? []).map(async (sc) => {
+        if (!sc.imagePath?.trim()) return sc;
+        const exists = await fileExists(resolveProofPath(briefRoot, sc.imagePath));
+        return { ...sc, imageVerifiedExists: exists };
+      }),
+    ),
   ]);
   return {
     ...verification,
     screenshots,
     checks,
+    statecharts,
   };
 }
 

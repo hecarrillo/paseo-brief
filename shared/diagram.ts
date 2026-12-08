@@ -25,12 +25,29 @@ export const VISUAL_KIND_LABEL: Record<BriefVisualKind, string> = {
 const ALLOWED_MERMAID_HEADER_RE =
   /^(?:flowchart|graph|sequenceDiagram|stateDiagram-v2|stateDiagram|erDiagram|classDiagram|xychart-beta)\b/;
 
+function findMermaidHeaderLine(cleaned: string): string | null {
+  const lines = cleaned.split(/\r?\n/);
+  let idx = 0;
+  while (idx < lines.length && lines[idx].trim().length === 0) idx += 1;
+  // Support Mermaid YAML frontmatter blocks emitted by /statechart (---\ntitle: ...\n---).
+  if (idx < lines.length && lines[idx].trim() === "---") {
+    idx += 1;
+    while (idx < lines.length && lines[idx].trim() !== "---") idx += 1;
+    if (idx < lines.length && lines[idx].trim() === "---") idx += 1;
+  }
+  while (idx < lines.length) {
+    const trimmed = lines[idx].trim();
+    if (trimmed.length > 0 && !trimmed.startsWith("%%")) {
+      return trimmed;
+    }
+    idx += 1;
+  }
+  return null;
+}
+
 export function isAllowedMermaidHeader(raw: string): boolean {
   const cleaned = sanitizeMermaidSource(raw);
-  const firstLine = cleaned
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && !line.startsWith("%%"));
+  const firstLine = findMermaidHeaderLine(cleaned);
   if (!firstLine) return false;
   return ALLOWED_MERMAID_HEADER_RE.test(firstLine);
 }

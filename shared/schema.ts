@@ -190,6 +190,70 @@ export const verificationTableSchema = z.object({
 });
 export type VerificationTable = z.infer<typeof verificationTableSchema>;
 
+export const verificationStatechartKindSchema = z.enum(["tla", "lean", "property"]);
+export type VerificationStatechartKind = z.infer<typeof verificationStatechartKindSchema>;
+
+export const verificationStatechartStatusSchema = z.enum([
+  "pass",
+  "fail",
+  "partial",
+  "unverified",
+]);
+export type VerificationStatechartStatus = z.infer<typeof verificationStatechartStatusSchema>;
+
+export const verificationInvariantSchema = z.object({
+  name: z.string().min(1),
+  description: z.string().optional(),
+  status: z.enum(["pass", "fail", "skipped"]),
+});
+export type VerificationInvariant = z.infer<typeof verificationInvariantSchema>;
+
+export const verificationBugPathSchema = z.object({
+  rule: z.string().min(1),
+  summary: z.string().optional(),
+  steps: z.array(z.string().min(1)).default([]),
+  replayed: z.boolean().optional(),
+});
+export type VerificationBugPath = z.infer<typeof verificationBugPathSchema>;
+
+export const verificationStatechartStateSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  partId: z.string().min(1).optional(),
+});
+
+export const verificationStatechartTransitionSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().optional(),
+  partId: z.string().min(1).optional(),
+});
+
+export const verificationStatechartSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  kind: verificationStatechartKindSchema.default("tla"),
+  status: verificationStatechartStatusSchema,
+  summary: z.string().optional(),
+  partId: z.string().min(1).optional(),
+  mermaid: z.string().min(1).optional(),
+  drilldownMermaid: z.string().min(1).optional(),
+  initial: z.string().min(1).optional(),
+  states: z.array(verificationStatechartStateSchema).default([]),
+  transitions: z.array(verificationStatechartTransitionSchema).default([]),
+  imagePath: z.string().min(1).optional(),
+  imageVerifiedExists: z.boolean().optional(),
+  command: z.string().min(1).optional(),
+  bounds: z.string().optional(),
+  omissions: z.string().optional(),
+  statesExplored: z.number().int().min(0).optional(),
+  axioms: z.array(z.string()).default([]),
+  invariants: z.array(verificationInvariantSchema).default([]),
+  bugPaths: z.array(verificationBugPathSchema).default([]),
+  ranAt: z.string().optional(),
+});
+export type VerificationStatechart = z.infer<typeof verificationStatechartSchema>;
+
 export const verificationReportStatusSchema = z.enum([
   "unverified",
   "partial",
@@ -205,6 +269,7 @@ export const verificationReportSchema = z.object({
   checks: z.array(verificationCheckSchema).default([]),
   tables: z.array(verificationTableSchema).default([]),
   screenshots: z.array(proofItemSchema).default([]),
+  statecharts: z.array(verificationStatechartSchema).default([]),
 });
 export type VerificationReport = z.infer<typeof verificationReportSchema>;
 
@@ -807,6 +872,9 @@ export interface VerificationSummary {
   warnCount: number;
   skippedCount: number;
   tables: VerificationTable[];
+  statecharts: VerificationStatechart[];
+  passingStatecharts: number;
+  failingStatecharts: number;
   screenshots: Array<{
     item: ProofItem;
     sourceLabel: string;
@@ -822,6 +890,11 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
   const failCount = checks.filter((c) => c.status === "fail").length;
   const warnCount = checks.filter((c) => c.status === "warn").length;
   const skippedCount = checks.filter((c) => c.status === "skipped").length;
+  const statecharts = report?.statecharts ?? [];
+  const passingStatecharts = statecharts.filter((sc) => sc.status === "pass").length;
+  const failingStatecharts = statecharts.filter(
+    (sc) => sc.status === "fail" || sc.bugPaths.length > 0,
+  ).length;
 
   const tables: VerificationTable[] = [...(report?.tables ?? [])];
   for (const visual of branch.visuals ?? []) {
@@ -865,6 +938,22 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
       );
     }
   }
+  for (const sc of statecharts) {
+    if (sc.imagePath) {
+      pushShot(
+        {
+          label: sc.title,
+          kind: "screenshot",
+          imagePath: sc.imagePath,
+          detail: sc.summary || sc.bounds,
+          capturedAt: sc.ranAt,
+          imageVerifiedExists: sc.imageVerifiedExists,
+        },
+        `Statechart · ${sc.kind.toUpperCase()}`,
+        sc.partId,
+      );
+    }
+  }
 
   const nodeLabelById = new Map(branch.architecture.nodes.map((n) => [n.id, n.label]));
   for (const node of branch.architecture.nodes) {
@@ -896,6 +985,13 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
     list.push(check);
     checksByPart.set(check.partId, list);
   }
+  const statechartsByPart = new Map<string, VerificationStatechart[]>();
+  for (const sc of statecharts) {
+    if (!sc.partId) continue;
+    const list = statechartsByPart.get(sc.partId) ?? [];
+    list.push(sc);
+    statechartsByPart.set(sc.partId, list);
+  }
 
   const branchDone = branch.stage === "done";
   let totalActiveParts = 0;
@@ -909,7 +1005,10 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
     if (!progress.isActivePart) continue;
     totalActiveParts += 1;
     const partChecks = checksByPart.get(node.id) ?? [];
-    const hasPassingCheck = partChecks.some((c) => c.status === "pass");
+    const partStatecharts = statechartsByPart.get(node.id) ?? [];
+    const hasPassingCheck =
+      partChecks.some((c) => c.status === "pass") ||
+      partStatecharts.some((sc) => sc.status === "pass" && sc.bugPaths.length === 0);
     const hasConcreteProof =
       progress.combinedProofs.length > 0 || hasPassingCheck || Boolean(node.verifiedSummary);
     if (hasConcreteProof) {
@@ -927,12 +1026,16 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
   }
 
   let status: VerificationReportStatus;
-  if (failCount > 0 || report?.status === "failed") {
+  if (failCount > 0 || failingStatecharts > 0 || report?.status === "failed") {
     status = "failed";
   } else if (report?.status) {
     status = report.status;
   } else if (
-    (passCount > 0 || screenshots.length > 0 || tables.length > 0 || branch.results.length > 0) &&
+    (passCount > 0 ||
+      passingStatecharts > 0 ||
+      screenshots.length > 0 ||
+      tables.length > 0 ||
+      branch.results.length > 0) &&
     missingProofPartIds.length === 0 &&
     warnCount === 0
   ) {
@@ -940,6 +1043,7 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
   } else if (
     passCount > 0 ||
     warnCount > 0 ||
+    statecharts.length > 0 ||
     screenshots.length > 0 ||
     tables.length > 0 ||
     branch.results.length > 0 ||
@@ -951,7 +1055,7 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
   }
 
   const evidenceCount =
-    checks.length + tables.length + screenshots.length + branch.results.length;
+    checks.length + statecharts.length + tables.length + screenshots.length + branch.results.length;
 
   void nodeLabelById;
 
@@ -967,6 +1071,9 @@ export function computeVerificationSummary(branch: BranchBrief): VerificationSum
     warnCount,
     skippedCount,
     tables,
+    statecharts,
+    passingStatecharts,
+    failingStatecharts,
     screenshots,
     evidenceCount,
   };

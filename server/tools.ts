@@ -25,6 +25,7 @@ import {
   resultCardSchema,
   verificationCheckSchema,
   verificationReportStatusSchema,
+  verificationStatechartSchema,
   verificationTableSchema,
   type ArchitectureEdge,
   type ArchitectureNode,
@@ -71,7 +72,7 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- The first screen is the purpose `summary` plus the parts diagram. Use 3–9 parts, connect every part with one or more edges (1–3 word verb labels from the source part's view), and list nodes in flow order.",
   "- Keep `oneLiner` (one crisp sentence telling teammates what you are doing) and `releaseBlurb` (ready-to-paste product/team pitch of what users notice, before vs now, and any user action needed — plain words, no file paths or code jargon, never claim more than shipped) updated on `brief_update_branch`.",
   "- Choose the right visual kind in `visuals[]` (on `brief_update_branch`) and `visual` (on `brief_ask_question`) instead of forcing everything into a flowchart: `map` (components exchanging data across groups; never linear chains), `steps` (rollouts, migrations, pipelines, UI journeys), `tree` (root-cause trees, breakdowns), `table` (option comparisons, schema fields), `sequence` (calls over time), `states` (state machines), `entities` (data models), or `mermaid` (other allowlisted diagram types). Link elements back to tracked work parts with `partId`.",
-  "- TESTING AND VALIDATION IS PRIORITY #1 WHEN IMPLEMENTING A PLAN. Never claim work is done or move stage to `ready_to_test` without proving it works. Populate the isolated Report tab via `brief_update_branch({ verification: { status, summary, checks[], tables[], screenshots[] } })` with every test command run, expected vs actual output, result tables (before/after metrics, row counts, evals), and `.brief/proofs/*.png` screenshots for UI or visual changes so the user can verify correctness at a glance without asking.",
+  "- TESTING AND VALIDATION IS PRIORITY #1 WHEN IMPLEMENTING A PLAN. Never claim work is done or move stage to `ready_to_test` without proving it works. Populate the isolated Report tab via `brief_update_branch({ verification: { status, summary, checks[], statecharts[], tables[], screenshots[] } })` with every test command run, expected vs actual output, `/statechart` TLA+/Lean 4 or UI property-based statecharts (mermaid, invariants, shortest bug paths, bounds, regenerate command), result tables (before/after metrics, row counts, evals), and `.brief/proofs/*.png` screenshots for UI or visual changes so the user can verify correctness at a glance without asking.",
   "- On every changed/added architecture part (`architecture.upsertNodes`), set `deliveryStage` (`planned`=0% | `implementing`=25% | `implemented`=50% | `tested_dev`=75% | `prod_gated`=90% | `shipped_prod`=100%), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). NEVER report 100% unless live in prod and working for real users with no gates (implementation done = 50%, tested in dev = 75%). Use `results[]` cards for benchmark scores, eval findings, or concrete bug examples.",
   "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
   "- When running a grill-me session, run `/grill-with-docs` (`grilling` + `domain-modeling`) through the Shared Brief so the user stays on the visual view AND ADRs/glossary are preserved: read existing `docs/adr/` and `GLOSSARY.md` first, map parts + visuals via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` anchored to `affectedNodeIds` (1-line chat pointer), update visuals + `agreed` decisions + `GLOSSARY.md` + `docs/adr/` ADRs after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
@@ -438,6 +439,14 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             .array(verificationTableSchema)
             .optional()
             .describe("Structured result tables (before/after metrics, migration counts, test matrices) shown in the Report tab."),
+          upsertStatecharts: z
+            .array(verificationStatechartSchema)
+            .optional()
+            .describe("Formal or behavioral statecharts (/statechart TLA+ chart.mmd, Lean 4 lemmas.mmd/proof.mmd, or property-based UI exploration) merged by id and rendered in the Report tab."),
+          statecharts: z
+            .array(verificationStatechartSchema)
+            .optional()
+            .describe("Alias for upsertStatecharts (or full replacement when replaceVerification is true)."),
           screenshots: z
             .array(proofItemSchema)
             .optional()
@@ -787,6 +796,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
 
         let nextVerification: VerificationReport | undefined = existing?.verification;
         let addedVerificationChecks = 0;
+        let addedVerificationStatecharts = 0;
         let addedVerificationScreenshots = 0;
         if (input.verification) {
           const vIn = input.verification;
@@ -806,6 +816,28 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
               addedVerificationChecks += 1;
             }
           }
+          const mergedStatecharts = [...(prevV?.statecharts ?? [])];
+          const incomingStatecharts = vIn.upsertStatecharts ?? vIn.statecharts ?? [];
+          if (vIn.replaceVerification) {
+            mergedStatecharts.length = 0;
+          }
+          for (const sc of incomingStatecharts) {
+            const normalizedSc = {
+              ...sc,
+              mermaid: sc.mermaid ? sanitizeMermaidSource(sc.mermaid) : undefined,
+              drilldownMermaid: sc.drilldownMermaid
+                ? sanitizeMermaidSource(sc.drilldownMermaid)
+                : undefined,
+              ranAt: sc.ranAt ?? now,
+            };
+            const idx = mergedStatecharts.findIndex((existingSc) => existingSc.id === sc.id);
+            if (idx >= 0) {
+              mergedStatecharts[idx] = normalizedSc;
+            } else {
+              mergedStatecharts.push(normalizedSc);
+              addedVerificationStatecharts += 1;
+            }
+          }
           const nextTables = vIn.tables ?? prevV?.tables ?? [];
           const prevShots = prevV?.screenshots ?? [];
           const nextShots = vIn.screenshots ?? prevShots;
@@ -819,6 +851,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             checks: mergedChecks,
             tables: nextTables,
             screenshots: nextShots,
+            statecharts: mergedStatecharts,
           };
         }
 
@@ -863,6 +896,11 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             if (addedVerificationChecks > 0) {
               summaryParts.push(
                 `Recorded ${addedVerificationChecks} verification check${addedVerificationChecks === 1 ? "" : "s"}.`,
+              );
+            }
+            if (addedVerificationStatecharts > 0) {
+              summaryParts.push(
+                `Added ${addedVerificationStatecharts} formal statechart${addedVerificationStatecharts === 1 ? "" : "s"}.`,
               );
             }
             if (totalNewShots > 0) {

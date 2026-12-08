@@ -2980,7 +2980,7 @@ export async function handleRequestRefresh(
       missingParts.length > 0
         ? ` Parts currently lacking concrete proof: ${missingParts.join(", ")}.`
         : "";
-    prompt = `Testing and validation is priority #1. Run concrete checks (unit/integration/e2e/build/db checks and screenshots saved under .brief/proofs/*.png for any UI changes), then update the Shared Brief Report tab via \`brief_update_branch\` with \`verification: { status, summary, checks[], tables[], screenshots[] }\` and per-part \`verifiedSummary\` + \`proof[]\`.${missingLine} Keep your chat reply to one line.`;
+    prompt = `Testing and validation is priority #1. Run concrete checks (unit/integration/e2e/build/db checks, /statechart TLA+ or Lean 4 model checks for state machines, and screenshots saved under .brief/proofs/*.png for any UI changes), then update the Shared Brief Report tab via \`brief_update_branch\` with \`verification: { status, summary, checks[], statecharts[], tables[], screenshots[] }\` and per-part \`verifiedSummary\` + \`proof[]\`.${missingLine} Keep your chat reply to one line.`;
   } else if (input.includeRepoBaseline) {
     prompt =
       "Inspect this repository and update the repo baseline using `brief_update_repo_baseline` (ASD-STE100 English, max 15 nodes), then sync this branch's Shared Brief using `brief_update_branch` with verifyHead: true. Keep your chat reply to one line.";

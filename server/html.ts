@@ -578,7 +578,53 @@ function renderVerificationReportHtml(
   proofDataUrls: Record<string, string>,
 ): string {
   const v = computeVerificationSummary(branch);
-  if (v.checks.length === 0 && v.tables.length === 0 && !v.summary) return "";
+  if (
+    v.checks.length === 0 &&
+    v.statecharts.length === 0 &&
+    v.tables.length === 0 &&
+    !v.summary
+  ) {
+    return "";
+  }
+  const statechartsHtml = v.statecharts
+    .map((sc) => {
+      const invHtml =
+        sc.invariants.length > 0
+          ? `<ul style="margin:6px 0 0 18px;font-size:12px;">${sc.invariants
+              .map(
+                (inv) =>
+                  `<li><strong>[${escapeHtml(inv.status.toUpperCase())}]</strong> ${escapeHtml(inv.name)}${inv.description ? ` — ${escapeHtml(inv.description)}` : ""}</li>`,
+              )
+              .join("")}</ul>`
+          : "";
+      const bugsHtml =
+        sc.bugPaths.length > 0
+          ? sc.bugPaths
+              .map(
+                (bp) =>
+                  `<div style="margin-top:8px;padding:8px;border:1px solid var(--danger);border-radius:6px;font-size:12px;">
+                    <div class="danger"><strong>Bug path: ${escapeHtml(bp.rule)}</strong>${bp.replayed ? " (replayed)" : ""}</div>
+                    ${bp.summary ? `<div>${escapeHtml(bp.summary)}</div>` : ""}
+                    ${bp.steps.length > 0 ? `<ol style="margin:4px 0 0 18px;">${bp.steps.map((st) => `<li>${escapeHtml(st)}</li>`).join("")}</ol>` : ""}
+                  </div>`,
+              )
+              .join("")
+          : "";
+      const imgDataUrl = sc.imagePath ? proofDataUrls[sc.imagePath] : undefined;
+      return `<div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);">
+        <div class="row-between">
+          <strong>${escapeHtml(sc.title)}</strong>
+          <span class="muted small">${escapeHtml(sc.kind.toUpperCase())} · ${escapeHtml(sc.status.toUpperCase())}${sc.statesExplored !== undefined ? ` · ${sc.statesExplored} states` : ""}</span>
+        </div>
+        ${sc.summary ? `<p class="small" style="margin:6px 0;">${escapeHtml(sc.summary)}</p>` : ""}
+        ${imgDataUrl ? `<img src="${imgDataUrl}" alt="${escapeHtml(sc.title)}" style="display:block;max-width:100%;max-height:260px;object-fit:contain;margin-top:6px;border-radius:6px;" />` : ""}
+        ${sc.mermaid ? `<pre style="margin:8px 0 0;padding:8px;overflow-x:auto;font-size:11px;border-radius:6px;background:var(--surface);"><code>${escapeHtml(sc.mermaid)}</code></pre>` : ""}
+        ${invHtml}
+        ${bugsHtml}
+        ${sc.bounds || sc.omissions ? `<p class="muted small" style="margin:6px 0 0;">${escapeHtml([sc.bounds ? `Bounds: ${sc.bounds}` : "", sc.omissions ? `Omissions: ${sc.omissions}` : ""].filter(Boolean).join(" · "))}</p>` : ""}
+      </div>`;
+    })
+    .join("");
   const checksRows = v.checks
     .map(
       (c) => `<tr>
@@ -616,12 +662,13 @@ function renderVerificationReportHtml(
   return `<section class="block card">
     <div class="row-between" style="margin-bottom:8px;">
       <h2>Verification report (${escapeHtml(v.status)})</h2>
-      <span class="muted small">${v.passCount} pass · ${v.failCount} fail · ${v.screenshots.length} screenshots</span>
+      <span class="muted small">${v.passCount} pass · ${v.failCount} fail · ${v.statecharts.length} statecharts · ${v.screenshots.length} screenshots</span>
     </div>
     ${v.summary ? `<p style="margin:0 0 10px 0;">${escapeHtml(v.summary)}</p>` : ""}
+    ${statechartsHtml}
     ${
       v.checks.length > 0
-        ? `<table style="width:100%;border-collapse:collapse;font-size:12px;">
+        ? `<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:10px;">
             <thead><tr>
               <th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">Status</th>
               <th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">Check</th>

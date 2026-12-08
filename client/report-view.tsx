@@ -1,4 +1,4 @@
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
@@ -10,8 +10,12 @@ import {
   type VerificationCheck,
   type VerificationCheckStatus,
   type VerificationReportStatus,
+  type VerificationStatechart,
+  type VerificationStatechartKind,
+  type VerificationStatechartStatus,
   type VerificationTable,
 } from "../shared/schema";
+import { sanitizeMermaidSource } from "../shared/diagram";
 import { formatShortTime, ResultList } from "./components";
 import {
   ActionButton,
@@ -22,6 +26,7 @@ import {
   SurfaceCard,
 } from "./primitives";
 import { ProofGallery, type ProofLightboxImage } from "./proof-gallery";
+import { SingleVisualRenderer } from "./visuals";
 import { RADIUS, SPACE, TYPE, type Theme } from "./tokens";
 
 function reportStatusTone(status: VerificationReportStatus, theme: Theme): {
@@ -190,6 +195,468 @@ function VerificationTableCard({
   );
 }
 
+function statechartKindLabel(kind: VerificationStatechartKind): string {
+  switch (kind) {
+    case "tla":
+      return "TLA+ / TLC";
+    case "lean":
+      return "Lean 4";
+    case "property":
+      return "Property UI";
+  }
+}
+
+function statechartStatusTone(
+  status: VerificationStatechartStatus,
+  hasBugs: boolean,
+  theme: Theme,
+): { color: string; label: string } {
+  if (status === "fail" || hasBugs) {
+    return { color: theme.colors.statusDanger, label: "FAIL" };
+  }
+  switch (status) {
+    case "pass":
+      return { color: theme.colors.statusSuccess, label: "PASS" };
+    case "partial":
+      return { color: theme.colors.statusWarning, label: "PARTIAL" };
+    default:
+      return { color: theme.colors.foregroundMuted, label: "UNVERIFIED" };
+  }
+}
+
+function StatechartCard({
+  statechart,
+  workspaceId,
+  panelWidth,
+  compact,
+  nodeLabelById,
+  theme,
+  onSelectPart,
+  onPreviewImage,
+}: {
+  statechart: VerificationStatechart;
+  workspaceId: string;
+  panelWidth: number;
+  compact: boolean;
+  nodeLabelById: Map<string, string>;
+  theme: Theme;
+  onSelectPart?: (partId: string) => void;
+  onPreviewImage?: (img: ProofLightboxImage) => void;
+}) {
+  const toast = useToast();
+  const [viewMode, setViewMode] = useState<"chart" | "drilldown" | "source">("chart");
+  const hasBugs = statechart.bugPaths.length > 0;
+  const tone = statechartStatusTone(statechart.status, hasBugs, theme);
+  const partLabel = statechart.partId ? nodeLabelById.get(statechart.partId) : undefined;
+
+  const cleanedPrimary = useMemo(
+    () => (statechart.mermaid ? sanitizeMermaidSource(statechart.mermaid) : null),
+    [statechart.mermaid],
+  );
+  const cleanedDrilldown = useMemo(
+    () => (statechart.drilldownMermaid ? sanitizeMermaidSource(statechart.drilldownMermaid) : null),
+    [statechart.drilldownMermaid],
+  );
+  const activeSource =
+    viewMode === "drilldown" && cleanedDrilldown ? cleanedDrilldown : cleanedPrimary;
+  const activeMermaidMd = activeSource ? `\`\`\`mermaid\n${activeSource}\n\`\`\`` : null;
+
+  const invPass = statechart.invariants.filter((i) => i.status === "pass").length;
+  const invFail = statechart.invariants.filter((i) => i.status === "fail").length;
+
+  const handleCopyCommand = async () => {
+    if (!statechart.command) return;
+    try {
+      await copyText(statechart.command);
+      toast.show("Copied statechart command", { variant: "success" });
+    } catch {
+      toast.error("Could not copy command");
+    }
+  };
+
+  return (
+    <SurfaceCard theme={theme}>
+      {/* Header row */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: SPACE.sm,
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm, flex: 1, minWidth: 0 }}>
+          <View
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+              borderRadius: RADIUS.sm,
+              borderWidth: 1,
+              borderColor: tone.color,
+            }}
+          >
+            <Text style={{ fontSize: 10, fontWeight: "700", color: tone.color }}>{tone.label}</Text>
+          </View>
+          <BadgePill
+            label={statechartKindLabel(statechart.kind)}
+            color={theme.colors.accent}
+            backgroundColor={theme.colors.surface2}
+          />
+          <Text
+            style={{
+              fontSize: TYPE.body,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+              flexShrink: 1,
+            }}
+          >
+            {statechart.title}
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+          {partLabel && statechart.partId ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onSelectPart?.(statechart.partId!)}
+              style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+            >
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent, fontWeight: "500" }}>
+                {partLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+          {statechart.ranAt ? (
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              {formatShortTime(statechart.ranAt)}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+
+      {statechart.summary ? (
+        <Text style={{ fontSize: TYPE.body, color: theme.colors.foreground }}>
+          {statechart.summary}
+        </Text>
+      ) : null}
+
+      {/* Quick stat badges */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs }}>
+        {statechart.statesExplored !== undefined ? (
+          <BadgePill
+            label={`${statechart.statesExplored.toLocaleString()} states`}
+            color={theme.colors.foregroundMuted}
+            backgroundColor={theme.colors.surface2}
+          />
+        ) : null}
+        {statechart.invariants.length > 0 ? (
+          <BadgePill
+            label={`${invPass}/${statechart.invariants.length} invariants`}
+            color={invFail > 0 ? theme.colors.statusDanger : theme.colors.statusSuccess}
+            backgroundColor={theme.colors.surface2}
+          />
+        ) : null}
+        {hasBugs ? (
+          <BadgePill
+            label={`${statechart.bugPaths.length} bug path${statechart.bugPaths.length === 1 ? "" : "s"}`}
+            color={theme.colors.statusDanger}
+            backgroundColor={theme.colors.surface2}
+          />
+        ) : null}
+        {statechart.axioms.length > 0 ? (
+          <BadgePill
+            label={`${statechart.axioms.length} axiom${statechart.axioms.length === 1 ? "" : "s"}`}
+            color={theme.colors.foregroundMuted}
+            backgroundColor={theme.colors.surface2}
+          />
+        ) : null}
+      </View>
+
+      {/* Chart / Proof tree / Source mode selector */}
+      {cleanedPrimary ? (
+        <View style={{ gap: SPACE.xs }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {(
+              [
+                { id: "chart", label: statechart.kind === "lean" ? "Lemmas" : "Statechart" },
+                ...(cleanedDrilldown ? [{ id: "drilldown", label: "Proof tree" }] : []),
+                { id: "source", label: "Mermaid" },
+              ] as Array<{ id: "chart" | "drilldown" | "source"; label: string }>
+            ).map((tab) => {
+              const active = viewMode === tab.id;
+              return (
+                <Pressable
+                  key={tab.id}
+                  accessibilityRole="button"
+                  onPress={() => setViewMode(tab.id)}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: RADIUS.full,
+                    backgroundColor: active ? theme.colors.surface2 : "transparent",
+                    opacity: pressed ? 0.75 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      fontSize: TYPE.meta,
+                      fontWeight: active ? "600" : "400",
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {tab.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {viewMode === "source" ? (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+              <View
+                style={{
+                  backgroundColor: theme.colors.surface0,
+                  borderRadius: RADIUS.sm,
+                  padding: SPACE.sm,
+                  minWidth: "100%",
+                }}
+              >
+                <Text
+                  selectable
+                  style={{
+                    fontSize: TYPE.meta,
+                    fontFamily: "monospace",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  {cleanedPrimary}
+                </Text>
+              </View>
+            </ScrollView>
+          ) : activeMermaidMd ? (
+            <View
+              style={{
+                backgroundColor: theme.colors.surface1,
+                borderRadius: RADIUS.md,
+                padding: SPACE.sm,
+              }}
+            >
+              <Markdown>{activeMermaidMd}</Markdown>
+            </View>
+          ) : null}
+        </View>
+      ) : statechart.states.length >= 2 && statechart.transitions.length >= 1 ? (
+        <SingleVisualRenderer
+          visual={{
+            kind: "states",
+            states: statechart.states,
+            transitions: statechart.transitions,
+            initial: statechart.initial,
+          }}
+          onSelectPart={onSelectPart}
+          panelWidth={panelWidth}
+          theme={theme}
+        />
+      ) : null}
+
+      {/* Optional rendered image (e.g. Pele PNG or Bombadil screenshot) */}
+      {statechart.imagePath ? (
+        <ProofGallery
+          workspaceId={workspaceId}
+          proofs={[
+            {
+              label: statechart.title,
+              kind: "screenshot",
+              imagePath: statechart.imagePath,
+              detail: statechart.bounds,
+              capturedAt: statechart.ranAt,
+              imageVerifiedExists: statechart.imageVerifiedExists,
+            },
+          ]}
+          theme={theme}
+          compact={compact}
+          onPreviewImage={onPreviewImage}
+        />
+      ) : null}
+
+      {/* Shortest bug paths / unproven gaps */}
+      {hasBugs ? (
+        <View style={{ gap: SPACE.xs }}>
+          {statechart.bugPaths.map((bp, idx) => (
+            <View
+              key={`${bp.rule}-${idx}`}
+              style={{
+                borderWidth: 1,
+                borderColor: theme.colors.statusDanger,
+                backgroundColor: theme.colors.surface0,
+                borderRadius: RADIUS.sm,
+                padding: SPACE.sm,
+                gap: 4,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: SPACE.xs,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs, flex: 1 }}>
+                  <Icon name="AlertTriangle" size={13} color={theme.colors.statusDanger} />
+                  <Text
+                    style={{
+                      fontSize: TYPE.body,
+                      fontWeight: "600",
+                      color: theme.colors.statusDanger,
+                      flexShrink: 1,
+                    }}
+                  >
+                    Broken rule: {bp.rule}
+                  </Text>
+                </View>
+                {bp.replayed !== undefined ? (
+                  <BadgePill
+                    label={bp.replayed ? "Replayed in code" : "Not replayed"}
+                    color={bp.replayed ? theme.colors.statusDanger : theme.colors.statusWarning}
+                    backgroundColor={theme.colors.surface2}
+                  />
+                ) : null}
+              </View>
+              {bp.summary ? (
+                <Text style={{ fontSize: TYPE.body, color: theme.colors.foreground }}>
+                  {bp.summary}
+                </Text>
+              ) : null}
+              {bp.steps.length > 0 ? (
+                <View style={{ gap: 2, paddingLeft: 4 }}>
+                  {bp.steps.map((step, sIdx) => (
+                    <Text
+                      key={sIdx}
+                      style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
+                    >
+                      {sIdx + 1}. {step}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {/* Invariants checklist */}
+      {statechart.invariants.length > 0 ? (
+        <View style={{ gap: 4 }}>
+          <Text
+            style={{
+              fontSize: TYPE.meta,
+              fontWeight: "600",
+              color: theme.colors.foregroundMuted,
+            }}
+          >
+            Invariants & properties
+          </Text>
+          {statechart.invariants.map((inv, idx) => {
+            const color =
+              inv.status === "pass"
+                ? theme.colors.statusSuccess
+                : inv.status === "fail"
+                  ? theme.colors.statusDanger
+                  : theme.colors.foregroundMuted;
+            return (
+              <View
+                key={`${inv.name}-${idx}`}
+                style={{ flexDirection: "row", alignItems: "flex-start", gap: SPACE.xs }}
+              >
+                <View style={{ paddingTop: 5 }}>
+                  <StatusDot color={color} size={6} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foreground }}>
+                    {inv.name}
+                    {inv.status === "skipped" ? " (not checked)" : ""}
+                  </Text>
+                  {inv.description ? (
+                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                      {inv.description}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {/* Bounds, omissions & axioms */}
+      {statechart.bounds || statechart.omissions || statechart.axioms.length > 0 ? (
+        <View style={{ gap: 2 }}>
+          {statechart.bounds ? (
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              Bounds: {statechart.bounds}
+            </Text>
+          ) : null}
+          {statechart.omissions ? (
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              Leaves out: {statechart.omissions}
+            </Text>
+          ) : null}
+          {statechart.axioms.length > 0 ? (
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              Axioms: {statechart.axioms.join(", ")}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Regenerate command */}
+      {statechart.command ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: SPACE.sm,
+            backgroundColor: theme.colors.surface0,
+            borderRadius: RADIUS.sm,
+            paddingHorizontal: SPACE.sm,
+            paddingVertical: 5,
+          }}
+        >
+          <Text
+            selectable
+            numberOfLines={2}
+            style={{
+              fontSize: TYPE.meta,
+              fontFamily: "monospace",
+              color: theme.colors.foregroundMuted,
+              flex: 1,
+            }}
+          >
+            $ {statechart.command}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void handleCopyCommand()}
+            style={({ pressed }) => ({
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: RADIUS.sm,
+              backgroundColor: theme.colors.surface2,
+              opacity: pressed ? 0.7 : 1,
+            })}
+          >
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foreground, fontWeight: "500" }}>
+              Copy
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </SurfaceCard>
+  );
+}
+
 export function VerificationReportView({
   branch,
   workspaceId,
@@ -352,6 +819,19 @@ export function VerificationReportView({
             }
             backgroundColor={theme.colors.surface2}
           />
+          {summary.statecharts.length > 0 ? (
+            <BadgePill
+              label={`${summary.statecharts.length} statechart${summary.statecharts.length === 1 ? "" : "s"}`}
+              color={
+                summary.failingStatecharts > 0
+                  ? theme.colors.statusDanger
+                  : summary.passingStatecharts > 0
+                    ? theme.colors.statusSuccess
+                    : theme.colors.accent
+              }
+              backgroundColor={theme.colors.surface2}
+            />
+          ) : null}
           {summary.tables.length > 0 ? (
             <BadgePill
               label={`${summary.tables.length} table${summary.tables.length === 1 ? "" : "s"}`}
@@ -408,6 +888,30 @@ export function VerificationReportView({
               </Pressable>
             ))}
           </View>
+        </View>
+      ) : null}
+
+      {/* 2.5. Formal Statecharts (/statechart TLA+, Lean 4, Property UI) */}
+      {summary.statecharts.length > 0 ? (
+        <View style={{ gap: SPACE.sm }}>
+          <SectionHeader
+            title="Statecharts & formal verification"
+            count={summary.statecharts.length}
+            theme={theme}
+          />
+          {summary.statecharts.map((sc) => (
+            <StatechartCard
+              key={sc.id}
+              statechart={sc}
+              workspaceId={workspaceId}
+              panelWidth={panelWidth}
+              compact={compact}
+              nodeLabelById={nodeLabelById}
+              theme={theme}
+              onSelectPart={onInspectPart}
+              onPreviewImage={onPreviewImage}
+            />
+          ))}
         </View>
       ) : null}
 
