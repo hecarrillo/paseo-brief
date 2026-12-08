@@ -119,6 +119,50 @@ export function BriefSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title="Inbox Ask (headless Q&A)">
+        <SettingsCard>
+          <SettingsSelect
+            label="Provider"
+            hint="CLI used headlessly to answer questions over your workspace, agent, git, and health index."
+            value={values.askProvider}
+            disabled={saving}
+            options={[
+              { label: "Claude CLI (claude -p)", value: "claude" },
+              { label: "Codex CLI (codex exec)", value: "codex" },
+            ]}
+            onValueChange={async (askProvider) => {
+              const nextModel =
+                askProvider === "claude"
+                  ? values.askModel === "haiku" || values.askModel === "sonnet" || values.askModel === "opus"
+                    ? values.askModel
+                    : "sonnet"
+                  : "default";
+              await settings.save({ ...values, askProvider, askModel: nextModel }, revision);
+            }}
+          />
+          {values.askProvider === "claude" ? (
+            <SettingsSelect
+              label="Claude model"
+              hint="Sonnet gives deeper cross-agent reasoning; Haiku answers in 2-3 seconds."
+              value={
+                values.askModel === "haiku" || values.askModel === "sonnet" || values.askModel === "opus"
+                  ? values.askModel
+                  : "sonnet"
+              }
+              disabled={saving}
+              options={[
+                { label: "Sonnet (recommended)", value: "sonnet" },
+                { label: "Haiku (fastest)", value: "haiku" },
+                { label: "Opus (thorough)", value: "opus" },
+              ]}
+              onValueChange={async (askModel) => {
+                await settings.save({ ...values, askModel }, revision);
+              }}
+            />
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
       {saveError ? (
         <SettingsCard>
           <SettingsRow label="Save error" error={saveError} />

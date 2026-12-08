@@ -35,6 +35,7 @@ import {
   compareQuestionsInOrder,
   computeBriefProgress,
   computeNodeProgress,
+  computeVerificationSummary,
   type DecisionStatus,
   type ProjectStage,
 } from "../shared/schema";
@@ -55,6 +56,7 @@ import {
   ResultList,
   ShareBlurbCard,
 } from "./components";
+import { GrillModeCanvas } from "./grill-canvas";
 import {
   ActionButton,
   HairlineDivider,
@@ -63,6 +65,7 @@ import {
   SurfaceCard,
 } from "./primitives";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
+import { VerificationReportView } from "./report-view";
 import { useCompanionAgentId } from "./split-controller";
 import {
   questionKindColor,
@@ -144,6 +147,10 @@ function BriefPanelCore({
   const [openDrawer, setOpenDrawer] = useState<
     "parts" | "results" | "decisions" | "history" | "blurb" | null
   >(null);
+
+  // Top-level brief mode: Overview | Report (isolated verification & proofs) | Grill (dedicated grill canvas).
+  const [briefMode, setBriefMode] = useState<"overview" | "report" | "grill">("overview");
+  const lastAutoGrillKeyRef = useRef<string | null>(null);
 
   const scrollRef = useRef<NativeScrollView | null>(null);
   const needsYouYRef = useRef<number>(0);
@@ -500,8 +507,32 @@ function BriefPanelCore({
   }, [branch?.decisions, openQuestions]);
 
   const progress = useMemo(() => (branch ? computeBriefProgress(branch) : null), [branch]);
+  const verificationSummary = useMemo(
+    () => (branch ? computeVerificationSummary(branch) : null),
+    [branch],
+  );
   const purposeSentence = useMemo(() => (branch ? resolveBriefPurpose(branch) : ""), [branch]);
   const shareCopy = useMemo(() => (branch ? buildProjectShareCopy(branch) : null), [branch]);
+
+  const grillActiveOrReady = Boolean(
+    branch?.grillSession && branch.grillSession.status !== "completed",
+  );
+  const grillSessionKey = grillActiveOrReady
+    ? `${workspaceId}::${activeBriefId}::${branch?.grillSession?.startedAt ?? ""}`
+    : null;
+
+  // Automatically open the dedicated Grill Mode canvas when entering an active grill session,
+  // while still letting the user switch to Overview or Report freely.
+  useEffect(() => {
+    if (grillSessionKey) {
+      if (lastAutoGrillKeyRef.current !== grillSessionKey) {
+        lastAutoGrillKeyRef.current = grillSessionKey;
+        setBriefMode("grill");
+      }
+    } else if (briefMode === "grill") {
+      setBriefMode("overview");
+    }
+  }, [grillSessionKey, briefMode]);
 
   const handleSelectPart = (partId: string) => {
     setSelectedPartId((prev) => (prev === partId ? null : partId));
@@ -1106,6 +1137,278 @@ function BriefPanelCore({
               ) : null}
             </View>
 
+            {/* Mode tabs: Overview | Report (isolated verification & proofs) | Grill (when active) */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: SPACE.xs,
+                borderBottomWidth: 1,
+                borderBottomColor: theme.colors.border,
+                paddingBottom: SPACE.xs,
+              }}
+            >
+              {(
+                [
+                  {
+                    id: "overview" as const,
+                    label: "Overview",
+                    badge: needsYouCount > 0 ? String(needsYouCount) : undefined,
+                    dotColor: needsYouCount > 0 ? theme.colors.statusWarning : undefined,
+                  },
+                  {
+                    id: "report" as const,
+                    label: "Report",
+                    badge: verificationSummary
+                      ? verificationSummary.failCount > 0
+                        ? `${verificationSummary.failCount} fail`
+                        : verificationSummary.passCount > 0
+                          ? `${verificationSummary.passCount} pass`
+                          : verificationSummary.screenshots.length > 0
+                            ? `${verificationSummary.screenshots.length} shot`
+                            : undefined
+                      : undefined,
+                    dotColor: verificationSummary
+                      ? verificationSummary.status === "verified"
+                        ? theme.colors.statusSuccess
+                        : verificationSummary.status === "failed"
+                          ? theme.colors.statusDanger
+                          : verificationSummary.status === "partial"
+                            ? theme.colors.statusWarning
+                            : undefined
+                      : undefined,
+                  },
+                  ...(grillActiveOrReady
+                    ? [
+                        {
+                          id: "grill" as const,
+                          label: `Grill · R${branch.grillSession?.round ?? 1}`,
+                          badge:
+                            branch.grillSession?.status === "ready_to_lock"
+                              ? "Lock"
+                              : openQuestions.length > 0
+                                ? String(openQuestions.length)
+                                : undefined,
+                          dotColor:
+                            branch.grillSession?.status === "ready_to_lock"
+                              ? theme.colors.statusSuccess
+                              : theme.colors.accent,
+                        },
+                      ]
+                    : []),
+                ] as Array<{
+                  id: "overview" | "report" | "grill";
+                  label: string;
+                  badge?: string;
+                  dotColor?: string;
+                }>
+              ).map((mTab) => {
+                const active = briefMode === mTab.id;
+                return (
+                  <Pressable
+                    key={mTab.id}
+                    accessibilityRole="tab"
+                    onPress={() => setBriefMode(mTab.id)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingHorizontal: SPACE.sm,
+                      paddingVertical: 5,
+                      borderRadius: RADIUS.sm,
+                      backgroundColor: active ? theme.colors.surface2 : "transparent",
+                      opacity: pressed ? 0.75 : 1,
+                    })}
+                  >
+                    {mTab.dotColor ? <StatusDot color={mTab.dotColor} size={6} /> : null}
+                    <Text
+                      style={{
+                        fontSize: TYPE.body,
+                        fontWeight: active ? "600" : "500",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {mTab.label}
+                    </Text>
+                    {mTab.badge ? (
+                      <Text
+                        style={{
+                          fontSize: TYPE.meta,
+                          fontWeight: "600",
+                          color: mTab.dotColor ?? theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {mTab.badge}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {briefMode === "report" ? (
+              <VerificationReportView
+                branch={branch}
+                workspaceId={workspaceId}
+                panelWidth={panelWidth}
+                theme={theme}
+                compact={layout.compact}
+                requestingProof={refreshMutation.isPending}
+                onRequestProof={() =>
+                  refreshMutation.mutate({
+                    workspaceId,
+                    briefId: activeBriefId,
+                    focus: "proof",
+                  })
+                }
+                onPreviewImage={setLightboxImage}
+                onInspectPart={(partId) => {
+                  setSelectedPartId(partId);
+                  setExpandedPartId(partId);
+                  setBriefMode("overview");
+                }}
+              />
+            ) : briefMode === "grill" && grillActiveOrReady ? (
+              <View style={{ gap: SPACE.md }}>
+                <GrillModeCanvas
+                  branch={branch}
+                  visuals={visuals}
+                  partsById={partsById}
+                  panelWidth={panelWidth}
+                  theme={theme}
+                  compactBeforeSend={compactBeforeSend}
+                  questionAgentContextPercents={payload?.questionAgentContextPercents}
+                  primaryAgentContextPercent={payload?.primaryAgentContextPercent}
+                  queuedQuestions={queuedQuestions}
+                  completingGrill={completeGrillMutation.isPending}
+                  answeringQuestionId={
+                    answerMutation.isPending ? answerMutation.variables?.questionId ?? null : null
+                  }
+                  closingQuestionId={
+                    dismissMutation.isPending ? dismissMutation.variables?.questionId ?? null : null
+                  }
+                  onAnswerQuestion={({
+                    questionId,
+                    optionId,
+                    note,
+                    images,
+                    sendToAgent,
+                    compactBeforeSend: cardCompact,
+                  }) =>
+                    answerMutation.mutate({
+                      workspaceId,
+                      briefId: activeBriefId,
+                      questionId,
+                      optionId,
+                      note,
+                      images: toImageInputs(images),
+                      sendToAgent,
+                      compactBeforeSend: cardCompact,
+                    })
+                  }
+                  onQueueQuestion={(draft) =>
+                    setQueuedQuestions((prev) => ({ ...prev, [draft.questionId]: draft }))
+                  }
+                  onRemoveQueuedQuestion={(qid) =>
+                    setQueuedQuestions((prev) => {
+                      const next = { ...prev };
+                      delete next[qid];
+                      return next;
+                    })
+                  }
+                  onCloseQuestion={(qid) =>
+                    dismissMutation.mutate({
+                      workspaceId,
+                      briefId: activeBriefId,
+                      questionId: qid,
+                      reason: "Dismissed by user",
+                    })
+                  }
+                  onCompleteGrill={({ startBuilding, cancel, note, forceCompact }) =>
+                    completeGrillMutation.mutate({
+                      workspaceId,
+                      briefId: activeBriefId,
+                      startBuilding,
+                      cancel: cancel ?? false,
+                      note,
+                      compactBeforeSend: forceCompact ? true : compactBeforeSend,
+                      forceCompact: forceCompact ?? false,
+                    })
+                  }
+                  onSwitchToOverview={() => setBriefMode("overview")}
+                />
+
+                <BatchSendBar
+                  theme={theme}
+                  queuedQuestions={Object.values(queuedQuestions)}
+                  queuedDecisions={Object.values(queuedDecisions)}
+                  queuedNodes={Object.values(queuedNodes)}
+                  generalNote={batchGeneralNote}
+                  onChangeGeneralNote={setBatchGeneralNote}
+                  batchImages={batchImages}
+                  onChangeBatchImages={setBatchImages}
+                  sending={batchMutation.isPending}
+                  onRemoveQuestion={(id) =>
+                    setQueuedQuestions((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    })
+                  }
+                  onRemoveDecision={(id) =>
+                    setQueuedDecisions((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    })
+                  }
+                  onRemoveNode={(id) =>
+                    setQueuedNodes((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    })
+                  }
+                  onClearAll={() => {
+                    setQueuedQuestions({});
+                    setQueuedDecisions({});
+                    setQueuedNodes({});
+                    setBatchGeneralNote("");
+                    setBatchImages([]);
+                  }}
+                  onSend={(sendToAgent) => {
+                    const allImages = [
+                      ...Object.values(queuedQuestions).flatMap((q) => q.images ?? []),
+                      ...batchImages,
+                    ];
+                    batchMutation.mutate({
+                      workspaceId,
+                      briefId: activeBriefId,
+                      sendToAgent,
+                      compactBeforeSend,
+                      questionAnswers: Object.values(queuedQuestions).map((q) => ({
+                        questionId: q.questionId,
+                        optionId: q.optionId,
+                        note: q.note,
+                        images: toImageInputs(q.images),
+                      })),
+                      decisionNotes: Object.values(queuedDecisions).map((d) => ({
+                        decisionId: d.decisionId,
+                        status: d.approveCall ? "agreed" : "drifted",
+                        message: d.note,
+                      })),
+                      nodeNotes: Object.values(queuedNodes).map((n) => ({
+                        nodeId: n.nodeId,
+                        message: n.note,
+                      })),
+                      generalNote: batchGeneralNote.trim() || undefined,
+                      images: toImageInputs(allImages.length > 0 ? allImages : undefined),
+                    });
+                  }}
+                />
+              </View>
+            ) : (
+            <>
             {/* 2 & 3. Diagram first + Needs you right below (or side-by-side at >= 900px) */}
             {(() => {
               const diagramBlock = (
@@ -1790,6 +2093,8 @@ function BriefPanelCore({
                 </View>
               );
             })()}
+            </>
+            )}
           </>
         )}
       </ScrollView>

@@ -1,4 +1,5 @@
 import {
+  computeVerificationSummary,
   getProofScreenshotPath,
   isScreenshotProof,
   summarizeBranchBrief,
@@ -572,6 +573,70 @@ function renderDecisionRow(
   </details>`;
 }
 
+function renderVerificationReportHtml(
+  branch: BranchBrief,
+  proofDataUrls: Record<string, string>,
+): string {
+  const v = computeVerificationSummary(branch);
+  if (v.checks.length === 0 && v.tables.length === 0 && !v.summary) return "";
+  const checksRows = v.checks
+    .map(
+      (c) => `<tr>
+        <td><strong>${escapeHtml(c.status.toUpperCase())}</strong></td>
+        <td>${escapeHtml(c.name)}</td>
+        <td>${escapeHtml(c.scope)} / ${escapeHtml(c.env)}</td>
+        <td>${escapeHtml(c.actual || c.expected || "")}</td>
+      </tr>`,
+    )
+    .join("");
+  const tablesHtml = v.tables
+    .map(
+      (t) => `<div style="margin-top:10px;">
+        <div class="small" style="font-weight:600;margin-bottom:4px;">${escapeHtml(t.title)}</div>
+        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+          <thead><tr>${t.columns.map((col) => `<th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">${escapeHtml(col)}</th>`).join("")}</tr></thead>
+          <tbody>${t.rows.map((r) => `<tr>${t.columns.map((_, i) => `<td style="padding:4px 6px;border-bottom:1px solid var(--border);">${escapeHtml(r[i] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>
+        </table>
+      </div>`,
+    )
+    .join("");
+  const shotsHtml = v.screenshots
+    .map((s) => {
+      const p = getProofScreenshotPath(s.item);
+      const dataUrl = p ? proofDataUrls[p] : undefined;
+      if (!dataUrl) return "";
+      return `<figure style="margin:0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface);">
+        <img src="${dataUrl}" alt="${escapeHtml(s.item.label)}" style="display:block;width:100%;max-height:180px;object-fit:contain;" />
+        <figcaption class="small muted" style="padding:6px 8px;">${escapeHtml(s.item.label)}</figcaption>
+      </figure>`;
+    })
+    .filter(Boolean)
+    .join("");
+
+  return `<section class="block card">
+    <div class="row-between" style="margin-bottom:8px;">
+      <h2>Verification report (${escapeHtml(v.status)})</h2>
+      <span class="muted small">${v.passCount} pass · ${v.failCount} fail · ${v.screenshots.length} screenshots</span>
+    </div>
+    ${v.summary ? `<p style="margin:0 0 10px 0;">${escapeHtml(v.summary)}</p>` : ""}
+    ${
+      v.checks.length > 0
+        ? `<table style="width:100%;border-collapse:collapse;font-size:12px;">
+            <thead><tr>
+              <th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">Status</th>
+              <th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">Check</th>
+              <th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">Scope / Env</th>
+              <th style="text-align:left;padding:4px 6px;border-bottom:1px solid var(--border);">Result</th>
+            </tr></thead>
+            <tbody>${checksRows}</tbody>
+          </table>`
+        : ""
+    }
+    ${tablesHtml}
+    ${shotsHtml ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-top:10px;">${shotsHtml}</div>` : ""}
+  </section>`;
+}
+
 export function renderBriefHtml(params: {
   branch: BranchBrief | null;
   repo: RepoBaseline | null;
@@ -653,6 +718,8 @@ export function renderBriefHtml(params: {
           </section>`
         : ""
     }
+
+    ${renderVerificationReportHtml(branch, proofDataUrls)}
 
     ${renderLatestUpdates(branch.updates ?? [])}
 

@@ -8,6 +8,7 @@ import {
   architectureEdgeSchema,
   architectureNodeSchema,
   briefVisualSchema,
+  computeVerificationSummary,
   decisionProofSchema,
   decisionStatusSchema,
   glossaryEntrySchema,
@@ -22,6 +23,9 @@ import {
   questionOptionSchema,
   repoInvariantSchema,
   resultCardSchema,
+  verificationCheckSchema,
+  verificationReportStatusSchema,
+  verificationTableSchema,
   type ArchitectureEdge,
   type ArchitectureNode,
   type BranchBrief,
@@ -31,6 +35,7 @@ import {
   type GrillSession,
   type OpenQuestion,
   type RepoBaseline,
+  type VerificationReport,
 } from "../shared/schema";
 import { sanitizeMermaidSource } from "../shared/diagram";
 import { isPlaceholderSummary } from "../shared/share-copy";
@@ -66,6 +71,7 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- The first screen is the purpose `summary` plus the parts diagram. Use 3–9 parts, connect every part with one or more edges (1–3 word verb labels from the source part's view), and list nodes in flow order.",
   "- Keep `oneLiner` (one crisp sentence telling teammates what you are doing) and `releaseBlurb` (ready-to-paste product/team pitch of what users notice, before vs now, and any user action needed — plain words, no file paths or code jargon, never claim more than shipped) updated on `brief_update_branch`.",
   "- Choose the right visual kind in `visuals[]` (on `brief_update_branch`) and `visual` (on `brief_ask_question`) instead of forcing everything into a flowchart: `map` (components exchanging data across groups; never linear chains), `steps` (rollouts, migrations, pipelines, UI journeys), `tree` (root-cause trees, breakdowns), `table` (option comparisons, schema fields), `sequence` (calls over time), `states` (state machines), `entities` (data models), or `mermaid` (other allowlisted diagram types). Link elements back to tracked work parts with `partId`.",
+  "- TESTING AND VALIDATION IS PRIORITY #1 WHEN IMPLEMENTING A PLAN. Never claim work is done or move stage to `ready_to_test` without proving it works. Populate the isolated Report tab via `brief_update_branch({ verification: { status, summary, checks[], tables[], screenshots[] } })` with every test command run, expected vs actual output, result tables (before/after metrics, row counts, evals), and `.brief/proofs/*.png` screenshots for UI or visual changes so the user can verify correctness at a glance without asking.",
   "- On every changed/added architecture part (`architecture.upsertNodes`), set `deliveryStage` (`planned`=0% | `implementing`=25% | `implemented`=50% | `tested_dev`=75% | `prod_gated`=90% | `shipped_prod`=100%), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). NEVER report 100% unless live in prod and working for real users with no gates (implementation done = 50%, tested in dev = 75%). Use `results[]` cards for benchmark scores, eval findings, or concrete bug examples.",
   "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
   "- When running a grill-me session, run `/grill-with-docs` (`grilling` + `domain-modeling`) through the Shared Brief so the user stays on the visual view AND ADRs/glossary are preserved: read existing `docs/adr/` and `GLOSSARY.md` first, map parts + visuals via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` anchored to `affectedNodeIds` (1-line chat pointer), update visuals + `agreed` decisions + `GLOSSARY.md` + `docs/adr/` ADRs after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
@@ -411,6 +417,38 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .array(resultCardSchema)
         .optional()
         .describe("Key result/finding cards (eval scores, bug examples, dry-run metrics) shown prominently on the Brief. Each card supports title, metric, tone (neutral|good|warn|bad), summary, concrete example snippet, and optional nodeId linking to the diagram."),
+      verification: z
+        .object({
+          status: verificationReportStatusSchema
+            .optional()
+            .describe("Overall verification verdict: unverified | partial | verified | failed"),
+          summary: z
+            .string()
+            .optional()
+            .describe("1-2 sentences stating what was tested, in which environment, and the outcome."),
+          upsertChecks: z
+            .array(verificationCheckSchema)
+            .optional()
+            .describe("Structured test/validation checks to add or update by id (shown in the isolated Report tab table)."),
+          checks: z
+            .array(verificationCheckSchema)
+            .optional()
+            .describe("Alias for upsertChecks (or full replacement when replaceVerification is true)."),
+          tables: z
+            .array(verificationTableSchema)
+            .optional()
+            .describe("Structured result tables (before/after metrics, migration counts, test matrices) shown in the Report tab."),
+          screenshots: z
+            .array(proofItemSchema)
+            .optional()
+            .describe("Screenshot proof items (`.brief/proofs/*.png`) shown in the Report tab gallery."),
+          replaceVerification: z
+            .boolean()
+            .optional()
+            .describe("Set true to replace the entire verification report instead of merging checks by id."),
+        })
+        .optional()
+        .describe("Isolated Verification Report tab data: structured test checks, result tables, and screenshots proving the implementation works."),
       visuals: z
         .array(briefVisualSchema)
         .optional()
@@ -747,7 +785,45 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           };
         }
 
-        const totalNewShots = addedNodeScreenshots + addedDecisionScreenshots;
+        let nextVerification: VerificationReport | undefined = existing?.verification;
+        let addedVerificationChecks = 0;
+        let addedVerificationScreenshots = 0;
+        if (input.verification) {
+          const vIn = input.verification;
+          const prevV = vIn.replaceVerification ? undefined : existing?.verification;
+          const mergedChecks = [...(prevV?.checks ?? [])];
+          const incomingChecks = vIn.upsertChecks ?? vIn.checks ?? [];
+          if (vIn.replaceVerification) {
+            mergedChecks.length = 0;
+          }
+          for (const chk of incomingChecks) {
+            const normalizedCheck = { ...chk, ranAt: chk.ranAt ?? now };
+            const idx = mergedChecks.findIndex((c) => c.id === chk.id);
+            if (idx >= 0) {
+              mergedChecks[idx] = normalizedCheck;
+            } else {
+              mergedChecks.push(normalizedCheck);
+              addedVerificationChecks += 1;
+            }
+          }
+          const nextTables = vIn.tables ?? prevV?.tables ?? [];
+          const prevShots = prevV?.screenshots ?? [];
+          const nextShots = vIn.screenshots ?? prevShots;
+          if (vIn.screenshots && vIn.screenshots.length > prevShots.length) {
+            addedVerificationScreenshots += vIn.screenshots.length - prevShots.length;
+          }
+          nextVerification = {
+            status: vIn.status ?? prevV?.status,
+            summary: vIn.summary?.trim() || prevV?.summary,
+            updatedAt: now,
+            checks: mergedChecks,
+            tables: nextTables,
+            screenshots: nextShots,
+          };
+        }
+
+        const totalNewShots =
+          addedNodeScreenshots + addedDecisionScreenshots + addedVerificationScreenshots;
         const summaryParts: string[] = [];
         if (input.changeNote?.trim()) {
           summaryParts.push(input.changeNote.trim());
@@ -782,6 +858,11 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             if (touchedNodeIds.size > 0) {
               summaryParts.push(
                 `Updated ${touchedNodeIds.size} architecture part${touchedNodeIds.size === 1 ? "" : "s"}.`,
+              );
+            }
+            if (addedVerificationChecks > 0) {
+              summaryParts.push(
+                `Recorded ${addedVerificationChecks} verification check${addedVerificationChecks === 1 ? "" : "s"}.`,
               );
             }
             if (totalNewShots > 0) {
@@ -841,6 +922,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           grillSession: nextGrillSession,
           nonGoals: input.nonGoals ?? existing?.nonGoals ?? [],
           results: input.results ?? existing?.results ?? [],
+          verification: nextVerification,
           visuals: input.visuals ?? existing?.visuals,
           architecture: {
             summary: input.architecture?.summary ?? existing?.architecture.summary,
@@ -900,9 +982,25 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           );
         }
 
-        // Non-blocking first-glance structure hints (never break existing briefs).
+        // Non-blocking first-glance structure & verification hints (never break existing briefs).
         const savedNodes = saved.branch.architecture.nodes;
         const savedEdges = saved.branch.architecture.edges;
+        const verSummary = computeVerificationSummary(saved.branch);
+        if (
+          (saved.branch.stage === "ready_to_test" || saved.branch.stage === "done") &&
+          (verSummary.passCount === 0 || verSummary.missingProofPartIds.length > 0)
+        ) {
+          const missingLabels = verSummary.missingProofPartIds
+            .map((id) => savedNodes.find((n) => n.id === id)?.label ?? id)
+            .slice(0, 5);
+          reminderParts.push(
+            `VERIFICATION REQUIRED: Testing and validation is priority #1. ${
+              verSummary.passCount === 0
+                ? "Report tab has 0 passing verification checks."
+                : `Unproven part(s): ${missingLabels.join(", ")}.`
+            } Run real tests/checks and call brief_update_branch with verification.checks[], verification.tables[], and .brief/proofs/*.png screenshots so the user can review proof in the Report tab.`,
+          );
+        }
         if (isPlaceholderSummary(saved.branch.summary)) {
           reminderParts.push(
             `TIP: Replace the placeholder summary with 1-2 sentences explaining what this work is for a reader who has never seen it.`,

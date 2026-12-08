@@ -1214,20 +1214,6 @@ export function QuestionCard({
               />
             )
           ) : null}
-          <ActionButton
-            label="Save only"
-            variant="text"
-            theme={theme}
-            disabled={submitting || !canSubmit}
-            onPress={() =>
-              onSubmit({
-                optionId: selectedOptionId,
-                note: note.trim() || undefined,
-                images: images.length > 0 ? images : undefined,
-                sendToAgent: false,
-              })
-            }
-          />
         </View>
         {onDismiss ? (
           <ActionButton

@@ -1,10 +1,13 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   answerQuestionRpc,
+  askInboxRpc,
   closeQuestionRpc,
   completeGrillRpc,
   getBriefRpc,
+  getInboxIndexSummaryRpc,
   getInboxRpc,
+  getMonitorsRpc,
   listBriefSummariesRpc,
   markSeenRpc,
   openHtmlRpc,
@@ -34,6 +37,8 @@ import {
   handleUpdateDecisionStatus,
   handleWatchBrief,
 } from "./server/handlers";
+import { handleAskInbox, handleGetInboxIndexSummary } from "./server/inbox-index";
+import { handleGetMonitors } from "./server/monitors";
 import {
   closeAllWatchers,
   emitBriefChange,
@@ -42,7 +47,7 @@ import {
   trackSubagentTurnStart,
 } from "./server/store";
 import { createBriefTools, SHARED_BRIEF_SYSTEM_PROMPT } from "./server/tools";
-import { companionSettings } from "./shared/settings";
+import { companionSettings, DEFAULT_COMPANION_SETTINGS } from "./shared/settings";
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
@@ -56,14 +61,41 @@ function getParentAgentIdFromLabels(
 }
 
 export default function contribute(server: PluginServerContext) {
-  if (typeof server.registerSettings === "function") {
-    server.registerSettings(companionSettings);
+  const settingsHandle =
+    typeof server.registerSettings === "function"
+      ? server.registerSettings(companionSettings)
+      : null;
+
+  async function readSettingsValues() {
+    if (!settingsHandle) return DEFAULT_COMPANION_SETTINGS;
+    try {
+      const state = await settingsHandle.read();
+      if (state.status === "ready") return state.values;
+    } catch {
+      // Fallback to defaults
+    }
+    return DEFAULT_COMPANION_SETTINGS;
   }
+
   const { readOnlyTools, allTools } = createBriefTools(server);
 
   server.handle(getBriefRpc, (input, { paseo }) => handleGetBrief(input, paseo));
   server.handle(listBriefSummariesRpc, (input, { paseo }) => handleListSummaries(input, paseo));
   server.handle(getInboxRpc, (input, { paseo }) => handleGetInbox(input, paseo));
+  server.handle(getMonitorsRpc, async (input, { paseo }) => {
+    const cfg = await readSettingsValues();
+    return handleGetMonitors(input, paseo, cfg.monitorPaths);
+  });
+  server.handle(getInboxIndexSummaryRpc, (input, { paseo }) =>
+    handleGetInboxIndexSummary(input, paseo),
+  );
+  server.handle(askInboxRpc, async (input, { paseo }) => {
+    const cfg = await readSettingsValues();
+    return handleAskInbox(input, paseo, {
+      provider: cfg.askProvider,
+      model: cfg.askModel,
+    });
+  });
   server.handle(markSeenRpc, (input, { paseo }) => handleMarkSeen(input, paseo));
   server.handle(answerQuestionRpc, (input, { paseo }) => handleAnswerQuestion(input, paseo));
   server.handle(closeQuestionRpc, (input, { paseo }) => handleCloseQuestion(input, paseo));

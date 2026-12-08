@@ -2961,15 +2961,42 @@ export async function handleRequestRefresh(
     };
   }
 
-  const prompt = input.includeRepoBaseline
-    ? "Inspect this repository and update the repo baseline using `brief_update_repo_baseline` (ASD-STE100 English, max 15 nodes), then sync this branch's Shared Brief using `brief_update_branch` with verifyHead: true. Keep your chat reply to one line."
-    : "Check git diff, recent commits, and every locked decision. Update the Shared Brief using `brief_update_branch` with verifyHead: true (only mark a decision `built` with real existing file paths; flag drift honestly). Keep your chat reply to one line.";
+  let prompt: string;
+  if (input.focus === "proof") {
+    const missingParts = existing
+      ? existing.architecture.nodes
+          .filter(
+            (n) =>
+              n.status !== "unchanged" &&
+              n.proof.length === 0 &&
+              !n.verifiedSummary &&
+              !(existing.verification?.checks ?? []).some(
+                (c) => c.partId === n.id && c.status === "pass",
+              ),
+          )
+          .map((n) => n.label)
+      : [];
+    const missingLine =
+      missingParts.length > 0
+        ? ` Parts currently lacking concrete proof: ${missingParts.join(", ")}.`
+        : "";
+    prompt = `Testing and validation is priority #1. Run concrete checks (unit/integration/e2e/build/db checks and screenshots saved under .brief/proofs/*.png for any UI changes), then update the Shared Brief Report tab via \`brief_update_branch\` with \`verification: { status, summary, checks[], tables[], screenshots[] }\` and per-part \`verifiedSummary\` + \`proof[]\`.${missingLine} Keep your chat reply to one line.`;
+  } else if (input.includeRepoBaseline) {
+    prompt =
+      "Inspect this repository and update the repo baseline using `brief_update_repo_baseline` (ASD-STE100 English, max 15 nodes), then sync this branch's Shared Brief using `brief_update_branch` with verifyHead: true. Keep your chat reply to one line.";
+  } else {
+    prompt =
+      "Check git diff, recent commits, and every locked decision. Update the Shared Brief using `brief_update_branch` with verifyHead: true (only mark a decision `built` with real existing file paths; flag drift honestly). Keep your chat reply to one line.";
+  }
 
   await paseo.agents.ref(targetId).send(prompt);
   return {
     sent: true,
     agentId: targetId,
-    message: "Asked the workspace agent to verify and sync the Shared Brief.",
+    message:
+      input.focus === "proof"
+        ? "Asked the workspace agent to run verification and populate the Report tab."
+        : "Asked the workspace agent to verify and sync the Shared Brief.",
   };
 }
 

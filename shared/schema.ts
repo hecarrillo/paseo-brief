@@ -146,6 +146,68 @@ export const resultCardSchema = z.object({
 });
 export type ResultCard = z.infer<typeof resultCardSchema>;
 
+export const verificationCheckScopeSchema = z.enum([
+  "unit",
+  "integration",
+  "e2e",
+  "manual",
+  "db",
+  "build",
+  "live",
+  "other",
+]);
+export type VerificationCheckScope = z.infer<typeof verificationCheckScopeSchema>;
+
+export const verificationCheckEnvSchema = z.enum(["local", "dev", "staging", "prod"]);
+export type VerificationCheckEnv = z.infer<typeof verificationCheckEnvSchema>;
+
+export const verificationCheckStatusSchema = z.enum(["pass", "fail", "warn", "skipped"]);
+export type VerificationCheckStatus = z.infer<typeof verificationCheckStatusSchema>;
+
+export const verificationCheckSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  scope: verificationCheckScopeSchema.default("other"),
+  env: verificationCheckEnvSchema.default("local"),
+  status: verificationCheckStatusSchema,
+  command: z.string().min(1).optional(),
+  expected: z.string().min(1).optional(),
+  actual: z.string().min(1).optional(),
+  partId: z.string().min(1).optional(),
+  screenshotPath: z.string().min(1).optional(),
+  screenshotVerifiedExists: z.boolean().optional(),
+  ranAt: z.string().optional(),
+});
+export type VerificationCheck = z.infer<typeof verificationCheckSchema>;
+
+export const verificationTableSchema = z.object({
+  id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  columns: z.array(z.string().min(1)).min(1),
+  rows: z.array(z.array(z.string())).default([]),
+  note: z.string().min(1).optional(),
+  partId: z.string().min(1).optional(),
+});
+export type VerificationTable = z.infer<typeof verificationTableSchema>;
+
+export const verificationReportStatusSchema = z.enum([
+  "unverified",
+  "partial",
+  "verified",
+  "failed",
+]);
+export type VerificationReportStatus = z.infer<typeof verificationReportStatusSchema>;
+
+export const verificationReportSchema = z.object({
+  status: verificationReportStatusSchema.optional(),
+  summary: z.string().optional(),
+  updatedAt: z.string().optional(),
+  checks: z.array(verificationCheckSchema).default([]),
+  tables: z.array(verificationTableSchema).default([]),
+  screenshots: z.array(proofItemSchema).default([]),
+});
+export type VerificationReport = z.infer<typeof verificationReportSchema>;
+
 export const architectureEdgeSchema = z.object({
   from: z.string().min(1),
   to: z.string().min(1),
@@ -500,6 +562,7 @@ export const branchBriefSchema = z.object({
   grillSession: grillSessionSchema.optional(),
   nonGoals: z.array(z.string()).default([]),
   results: z.array(resultCardSchema).default([]),
+  verification: verificationReportSchema.optional(),
   visuals: z.array(briefVisualSchema).optional(),
   architecture: architectureSchema.default({ nodes: [], edges: [] }),
   decisions: z.array(decisionSchema).default([]),
@@ -569,6 +632,9 @@ export const briefSummarySchema = z.object({
   completionPercent: z.number().int().min(0).max(100).nullable().optional(),
   provenPartsCount: z.number().int().nonnegative().optional(),
   totalActivePartsCount: z.number().int().nonnegative().optional(),
+  verificationStatus: verificationReportStatusSchema.optional(),
+  passingChecksCount: z.number().int().nonnegative().optional(),
+  failingChecksCount: z.number().int().nonnegative().optional(),
   commitsSinceUpdate: z.number().int().nonnegative(),
   dirtyFilesCount: z.number().int().nonnegative(),
   branchMismatch: z.boolean(),
@@ -729,6 +795,183 @@ export function computeBriefProgress(branch: BranchBrief): {
   return { completionPercent, provenPartsCount, totalActivePartsCount };
 }
 
+export interface VerificationSummary {
+  status: VerificationReportStatus;
+  summary: string | null;
+  totalActiveParts: number;
+  provenActiveParts: number;
+  missingProofPartIds: string[];
+  checks: VerificationCheck[];
+  passCount: number;
+  failCount: number;
+  warnCount: number;
+  skippedCount: number;
+  tables: VerificationTable[];
+  screenshots: Array<{
+    item: ProofItem;
+    sourceLabel: string;
+    partId?: string;
+  }>;
+  evidenceCount: number;
+}
+
+export function computeVerificationSummary(branch: BranchBrief): VerificationSummary {
+  const report = branch.verification;
+  const checks = report?.checks ?? [];
+  const passCount = checks.filter((c) => c.status === "pass").length;
+  const failCount = checks.filter((c) => c.status === "fail").length;
+  const warnCount = checks.filter((c) => c.status === "warn").length;
+  const skippedCount = checks.filter((c) => c.status === "skipped").length;
+
+  const tables: VerificationTable[] = [...(report?.tables ?? [])];
+  for (const visual of branch.visuals ?? []) {
+    if (visual.kind === "table") {
+      tables.push({
+        id: visual.id,
+        title: visual.title?.trim() || "Table",
+        columns: visual.columns,
+        rows: visual.rows.map((r) => r.cells),
+        note: visual.caption,
+        partId: visual.rows.find((r) => r.partId)?.partId,
+      });
+    }
+  }
+
+  const seenImg = new Set<string>();
+  const screenshots: VerificationSummary["screenshots"] = [];
+  const pushShot = (item: ProofItem, sourceLabel: string, partId?: string) => {
+    const p = getProofScreenshotPath(item);
+    if (!p || seenImg.has(p)) return;
+    seenImg.add(p);
+    screenshots.push({ item, sourceLabel, partId });
+  };
+
+  for (const shot of report?.screenshots ?? []) {
+    pushShot(shot, "Report");
+  }
+  for (const check of checks) {
+    if (check.screenshotPath) {
+      pushShot(
+        {
+          label: check.name,
+          kind: "screenshot",
+          imagePath: check.screenshotPath,
+          detail: check.actual || check.expected,
+          capturedAt: check.ranAt,
+          imageVerifiedExists: check.screenshotVerifiedExists,
+        },
+        check.partId ? `Check · ${check.partId}` : "Check",
+        check.partId,
+      );
+    }
+  }
+
+  const nodeLabelById = new Map(branch.architecture.nodes.map((n) => [n.id, n.label]));
+  for (const node of branch.architecture.nodes) {
+    for (const p of node.proof) {
+      pushShot(p, node.label, node.id);
+    }
+  }
+  for (const dec of branch.decisions) {
+    if (dec.status === "superseded") continue;
+    for (const p of dec.proof) {
+      const partId = dec.affectsNodes[0];
+      pushShot(p, dec.title, partId);
+    }
+  }
+
+  const decisionsByNode = new Map<string, Decision[]>();
+  for (const dec of branch.decisions) {
+    if (dec.status === "superseded") continue;
+    for (const nodeId of dec.affectsNodes) {
+      const list = decisionsByNode.get(nodeId) ?? [];
+      list.push(dec);
+      decisionsByNode.set(nodeId, list);
+    }
+  }
+  const checksByPart = new Map<string, VerificationCheck[]>();
+  for (const check of checks) {
+    if (!check.partId) continue;
+    const list = checksByPart.get(check.partId) ?? [];
+    list.push(check);
+    checksByPart.set(check.partId, list);
+  }
+
+  const branchDone = branch.stage === "done";
+  let totalActiveParts = 0;
+  let provenActiveParts = 0;
+  const missingProofPartIds: string[] = [];
+
+  for (const node of branch.architecture.nodes) {
+    const progress = computeNodeProgress(node, decisionsByNode.get(node.id) ?? [], {
+      branchDone,
+    });
+    if (!progress.isActivePart) continue;
+    totalActiveParts += 1;
+    const partChecks = checksByPart.get(node.id) ?? [];
+    const hasPassingCheck = partChecks.some((c) => c.status === "pass");
+    const hasConcreteProof =
+      progress.combinedProofs.length > 0 || hasPassingCheck || Boolean(node.verifiedSummary);
+    if (hasConcreteProof) {
+      provenActiveParts += 1;
+    } else if (
+      node.deliveryStage === "implemented" ||
+      node.deliveryStage === "tested_dev" ||
+      node.deliveryStage === "prod_gated" ||
+      node.deliveryStage === "shipped_prod" ||
+      branch.stage === "ready_to_test" ||
+      branch.stage === "done"
+    ) {
+      missingProofPartIds.push(node.id);
+    }
+  }
+
+  let status: VerificationReportStatus;
+  if (failCount > 0 || report?.status === "failed") {
+    status = "failed";
+  } else if (report?.status) {
+    status = report.status;
+  } else if (
+    (passCount > 0 || screenshots.length > 0 || tables.length > 0 || branch.results.length > 0) &&
+    missingProofPartIds.length === 0 &&
+    warnCount === 0
+  ) {
+    status = totalActiveParts === 0 || provenActiveParts >= totalActiveParts ? "verified" : "partial";
+  } else if (
+    passCount > 0 ||
+    warnCount > 0 ||
+    screenshots.length > 0 ||
+    tables.length > 0 ||
+    branch.results.length > 0 ||
+    provenActiveParts > 0
+  ) {
+    status = "partial";
+  } else {
+    status = "unverified";
+  }
+
+  const evidenceCount =
+    checks.length + tables.length + screenshots.length + branch.results.length;
+
+  void nodeLabelById;
+
+  return {
+    status,
+    summary: report?.summary?.trim() || null,
+    totalActiveParts,
+    provenActiveParts,
+    missingProofPartIds,
+    checks,
+    passCount,
+    failCount,
+    warnCount,
+    skippedCount,
+    tables,
+    screenshots,
+    evidenceCount,
+  };
+}
+
 export function summarizeBranchBrief(
   branch: BranchBrief | null,
   hasRepoBaseline: boolean,
@@ -750,6 +993,9 @@ export function summarizeBranchBrief(
       completionPercent: null,
       provenPartsCount: 0,
       totalActivePartsCount: 0,
+      verificationStatus: "unverified",
+      passingChecksCount: 0,
+      failingChecksCount: 0,
       commitsSinceUpdate: 0,
       dirtyFilesCount: git.dirtyFilesCount,
       branchMismatch: false,
@@ -761,6 +1007,7 @@ export function summarizeBranchBrief(
 
   const activeDecisions = branch.decisions.filter((d) => d.status !== "superseded");
   const progress = computeBriefProgress(branch);
+  const verification = computeVerificationSummary(branch);
   // Do not mark active dirty worktrees stale on uncommitted edits alone; track committed drift,
   // missing verification, branch mismatch, or git lookup errors.
   const isStale =
@@ -788,6 +1035,9 @@ export function summarizeBranchBrief(
     completionPercent: progress.completionPercent,
     provenPartsCount: progress.provenPartsCount,
     totalActivePartsCount: progress.totalActivePartsCount,
+    verificationStatus: verification.status,
+    passingChecksCount: verification.passCount,
+    failingChecksCount: verification.failCount,
     commitsSinceUpdate: git.commitsSinceUpdate,
     dirtyFilesCount: git.dirtyFilesCount,
     branchMismatch: git.branchMismatch,

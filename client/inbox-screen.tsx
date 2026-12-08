@@ -9,9 +9,12 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   answerQuestionRpc,
+  askInboxRpc,
   closeQuestionRpc,
   completeGrillRpc,
+  getInboxIndexSummaryRpc,
   getInboxRpc,
+  getMonitorsRpc,
   submitBatchRpc,
   updateDecisionStatusRpc,
   type AttachedImageInput,
@@ -35,6 +38,12 @@ import {
 } from "./components";
 import { FlowDiagram } from "./flow-diagram";
 import {
+  InboxAskView,
+  InboxCriticalBanner,
+  InboxHealthView,
+  type AskTurn,
+} from "./inbox-health-ask";
+import {
   ActionButton,
   BadgePill,
   HairlineDivider,
@@ -53,7 +62,7 @@ import {
 } from "./tokens";
 import type { AttachedImageDraft } from "./web";
 
-type InboxSegment = "waiting" | "projects";
+type InboxSegment = "waiting" | "projects" | "health" | "ask";
 
 type WaitingEntry =
   | {
@@ -157,6 +166,12 @@ export function BriefInboxScreen({
   const settings = useSettings(companionSettings);
   const compactBeforeSend =
     settings.status === "ready" ? settings.values.compactBeforeSendDefault : false;
+  const askProvider = settings.status === "ready" ? settings.values.askProvider : "claude";
+  const askModel = settings.status === "ready" ? settings.values.askModel : "sonnet";
+  const askProviderLabel =
+    askProvider === "codex"
+      ? `Codex${askModel && askModel !== "default" ? ` (${askModel})` : ""}`
+      : `Claude ${askModel ? askModel.charAt(0).toUpperCase() + askModel.slice(1) : "Sonnet"}`;
 
   const [screenWidth, setScreenWidth] = useState(layout.compact ? 420 : 1080);
   const [segment, setSegment] = useState<InboxSegment>("waiting");
@@ -164,8 +179,12 @@ export function BriefInboxScreen({
   const [compactShowPartsKey, setCompactShowPartsKey] = useState<string | null>(null);
   const [queuesByGroup, setQueuesByGroup] = useState<Record<string, ProjectQueueState>>({});
   const [sendingAll, setSendingAll] = useState(false);
+  const [askTurns, setAskTurns] = useState<AskTurn[]>([]);
 
   const getInbox = useRpc(getInboxRpc);
+  const getMonitors = useRpc(getMonitorsRpc);
+  const getInboxIndex = useRpc(getInboxIndexSummaryRpc);
+  const askInbox = useRpc(askInboxRpc);
   const answerQuestion = useRpc(answerQuestionRpc);
   const closeQuestion = useRpc(closeQuestionRpc);
   const completeGrill = useRpc(completeGrillRpc);
@@ -173,12 +192,99 @@ export function BriefInboxScreen({
   const submitBatch = useRpc(submitBatchRpc);
 
   const inboxQueryKey = ["paseo-brief", "inbox"] as const;
+  const monitorsQueryKey = ["paseo-brief", "monitors"] as const;
+  const indexQueryKey = ["paseo-brief", "inbox-index"] as const;
 
   const inboxQuery = useQuery({
     queryKey: inboxQueryKey,
     queryFn: () => getInbox({}),
     staleTime: 10_000,
     refetchInterval: 20_000,
+  });
+
+  const monitorsQuery = useQuery({
+    queryKey: monitorsQueryKey,
+    queryFn: () => getMonitors({ refresh: false }),
+    staleTime: 60_000,
+    refetchInterval: 300_000,
+  });
+
+  const indexQuery = useQuery({
+    queryKey: indexQueryKey,
+    queryFn: () => getInboxIndex({ refresh: false }),
+    enabled: segment === "ask",
+    staleTime: 30_000,
+  });
+
+  const refreshMonitorsMutation = useMutation({
+    mutationFn: () => getMonitors({ refresh: true }),
+    onSuccess: (res) => {
+      queryClient.setQueryData(monitorsQueryKey, res);
+      toast.show("Refreshed environment health checks", { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Could not refresh health checks");
+    },
+  });
+
+  const refreshIndexMutation = useMutation({
+    mutationFn: () => getInboxIndex({ refresh: true }),
+    onSuccess: (res) => {
+      queryClient.setQueryData(indexQueryKey, res);
+      toast.show("Refreshed workspace & agent index", { variant: "success" });
+    },
+  });
+
+  const askMutation = useMutation({
+    mutationFn: (question: string) =>
+      askInbox({
+        question,
+        history: askTurns
+          .slice(0, 3)
+          .reverse()
+          .flatMap((t) =>
+            t.error
+              ? []
+              : [
+                  { role: "user" as const, text: t.question },
+                  { role: "assistant" as const, text: t.answer },
+                ],
+          ),
+        provider: askProvider,
+        model: askModel,
+      }),
+    onSuccess: (res, question) => {
+      setAskTurns((prev) => [
+        {
+          id: `ask-${Date.now()}`,
+          question,
+          answer: res.answer,
+          citations: res.citations,
+          provider: res.provider,
+          model: res.model,
+          durationMs: res.durationMs,
+          error: res.ok ? undefined : (res.error ?? "Headless query failed."),
+        },
+        ...prev,
+      ]);
+    },
+    onError: (err, question) => {
+      const message = err instanceof Error ? err.message : "Could not run headless query";
+      setAskTurns((prev) => [
+        {
+          id: `ask-${Date.now()}`,
+          question,
+          answer: "",
+          citations: [],
+          provider: askProvider,
+          model: askModel,
+          durationMs: 0,
+          error: message,
+        },
+        ...prev,
+      ]);
+      toast.error(message);
+    },
   });
 
   type InboxData = NonNullable<typeof inboxQuery.data>;
@@ -1009,44 +1115,100 @@ export function BriefInboxScreen({
             gap: SPACE.sm,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.lg }}>
-            {(
-              [
-                { id: "waiting" as const, label: "Needs you", count: allEntries.length },
-                { id: "projects" as const, label: "Projects", count: projects.length },
-              ] as const
-            ).map((tabItem) => {
-              const active = segment === tabItem.id;
-              return (
-                <Pressable
-                  key={tabItem.id}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setSegment(tabItem.id)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingBottom: 6,
-                    borderBottomWidth: active ? 2 : 0,
-                    borderBottomColor: theme.colors.accent,
-                  }}
-                >
-                  <Text
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.lg, flexWrap: "wrap" }}>
+            {(() => {
+              const monitors = monitorsQuery.data?.monitors ?? [];
+              const criticalAlerts = monitorsQuery.data?.criticalAlerts ?? [];
+              const hasCritical = criticalAlerts.some((a) => a.severity === "critical");
+              const hasWarn = criticalAlerts.length > 0;
+              const healthDotColor = hasCritical
+                ? theme.colors.statusDanger
+                : hasWarn
+                  ? theme.colors.statusWarning
+                  : monitors.length > 0
+                    ? theme.colors.statusSuccess
+                    : undefined;
+
+              const tabs: Array<{
+                id: InboxSegment;
+                label: string;
+                countText?: string;
+                dotColor?: string;
+              }> = [
+                {
+                  id: "waiting",
+                  label: "Needs you",
+                  countText: String(allEntries.length),
+                  dotColor: allEntries.length > 0 ? theme.colors.statusWarning : undefined,
+                },
+                {
+                  id: "projects",
+                  label: "Projects",
+                  countText: String(projects.length),
+                },
+                {
+                  id: "health",
+                  label: "Health",
+                  countText:
+                    criticalAlerts.length > 0
+                      ? `${criticalAlerts.length} alert${criticalAlerts.length === 1 ? "" : "s"}`
+                      : monitors.length > 0
+                        ? "OK"
+                        : undefined,
+                  dotColor: healthDotColor,
+                },
+                {
+                  id: "ask",
+                  label: "Ask",
+                  countText: askTurns.length > 0 ? String(askTurns.length) : undefined,
+                },
+              ];
+
+              return tabs.map((tabItem) => {
+                const active = segment === tabItem.id;
+                return (
+                  <Pressable
+                    key={tabItem.id}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setSegment(tabItem.id)}
                     style={{
-                      fontSize: TYPE.heading,
-                      fontWeight: active ? "600" : "500",
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingBottom: 6,
+                      borderBottomWidth: active ? 2 : 0,
+                      borderBottomColor: theme.colors.accent,
                     }}
                   >
-                    {tabItem.label}
-                  </Text>
-                  <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-                    {tabItem.count}
-                  </Text>
-                </Pressable>
-              );
-            })}
+                    {tabItem.dotColor ? <StatusDot color={tabItem.dotColor} size={6} /> : null}
+                    <Text
+                      style={{
+                        fontSize: TYPE.heading,
+                        fontWeight: active ? "600" : "500",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {tabItem.label}
+                    </Text>
+                    {tabItem.countText ? (
+                      <Text
+                        style={{
+                          fontSize: TYPE.meta,
+                          fontWeight: tabItem.id === "health" && hasWarn ? "700" : "400",
+                          color:
+                            tabItem.id === "health" && tabItem.dotColor
+                              ? tabItem.dotColor
+                              : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {tabItem.countText}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              });
+            })()}
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
@@ -1075,6 +1237,15 @@ export function BriefInboxScreen({
       </View>
 
       <HairlineDivider theme={theme} />
+
+      {/* Top alert banner whenever any monitor reports prod behind or drift */}
+      <InboxCriticalBanner
+        alerts={monitorsQuery.data?.criticalAlerts ?? []}
+        refreshing={refreshMonitorsMutation.isPending}
+        theme={theme}
+        onOpenHealth={() => setSegment("health")}
+        onRefresh={() => refreshMonitorsMutation.mutate()}
+      />
 
       {/* Segment 1: Needs you (master-detail on wide, single list on compact) */}
       {segment === "waiting" ? (
@@ -1295,7 +1466,7 @@ export function BriefInboxScreen({
             ))}
           </ScrollView>
         )
-      ) : (
+      ) : segment === "projects" ? (
         /* Segment 2: Dense flat project rows */
         <ScrollView
           style={{ flex: 1 }}
@@ -1333,6 +1504,34 @@ export function BriefInboxScreen({
             ))
           )}
         </ScrollView>
+      ) : segment === "health" ? (
+        /* Segment 3: Environment & DB ledger health overview */
+        <InboxHealthView
+          monitors={monitorsQuery.data?.monitors ?? []}
+          loading={monitorsQuery.isLoading}
+          refreshing={refreshMonitorsMutation.isPending}
+          checkedAt={monitorsQuery.data?.checkedAt ?? null}
+          theme={theme}
+          onRefresh={() => refreshMonitorsMutation.mutate()}
+        />
+      ) : (
+        /* Segment 4: Headless LLM Ask across workspaces, agents, git, and health */
+        <InboxAskView
+          turns={askTurns}
+          asking={askMutation.isPending}
+          providerLabel={askProviderLabel}
+          indexedWorkspaces={indexQuery.data?.workspaceCount ?? projects.length}
+          indexedAgents={indexQuery.data?.agentCount ?? 0}
+          recentChanges={indexQuery.data?.recentChanges ?? []}
+          theme={theme}
+          onAsk={(question) => askMutation.mutate(question)}
+          onClearHistory={() => setAskTurns([])}
+          onRefreshIndex={() => refreshIndexMutation.mutate()}
+          onOpenBrief={(wsId, bId, agId) => {
+            navigation?.openWorkspace({ workspaceId: wsId, focusHost: true });
+            openBriefForWorkspace(wsId, bId, agId);
+          }}
+        />
       )}
     </View>
   );

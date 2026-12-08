@@ -19,6 +19,7 @@ import {
   type GitBriefState,
   type ProofItem,
   type RepoBaseline,
+  type VerificationReport,
 } from "../shared/schema";
 import { renderBriefHtml } from "./html";
 
@@ -829,6 +830,14 @@ function collectReferencedProofImagePaths(
   if (branch) {
     for (const node of branch.architecture.nodes) addItems(node.proof);
     for (const dec of branch.decisions) addItems(dec.proof);
+    if (branch.verification) {
+      addItems(branch.verification.screenshots);
+      for (const check of branch.verification.checks) {
+        if (check.screenshotPath?.trim()) {
+          allowed.add(resolveProofPath(briefRoot, check.screenshotPath));
+        }
+      }
+    }
   }
   if (repo) {
     for (const node of repo.architecture.nodes) addItems(node.proof);
@@ -928,6 +937,12 @@ export async function buildProofDataUrlMap(
   if (branch) {
     for (const node of branch.architecture.nodes) collect(node.proof);
     for (const dec of branch.decisions) collect(dec.proof);
+    if (branch.verification) {
+      collect(branch.verification.screenshots);
+      for (const check of branch.verification.checks) {
+        if (check.screenshotPath?.trim()) rawPaths.add(check.screenshotPath.trim());
+      }
+    }
   }
   if (repo) {
     for (const node of repo.architecture.nodes) collect(node.proof);
@@ -997,6 +1012,28 @@ async function verifyNodeProofs(
       return { ...node, proof: await verifyProofItems(briefRoot, node.proof) };
     }),
   );
+}
+
+async function verifyVerificationReport(
+  briefRoot: string,
+  verification?: VerificationReport,
+): Promise<VerificationReport | undefined> {
+  if (!verification) return undefined;
+  const [screenshots, checks] = await Promise.all([
+    verifyProofItems(briefRoot, verification.screenshots),
+    Promise.all(
+      verification.checks.map(async (check) => {
+        if (!check.screenshotPath?.trim()) return check;
+        const exists = await fileExists(resolveProofPath(briefRoot, check.screenshotPath));
+        return { ...check, screenshotVerifiedExists: exists };
+      }),
+    ),
+  ]);
+  return {
+    ...verification,
+    screenshots,
+    checks,
+  };
 }
 
 export async function computeGitBriefState(
@@ -1073,14 +1110,16 @@ export async function loadWorkspaceBrief(
 
   let branch = branchRes.brief;
   if (branch) {
-    const [checkedDecisions, checkedNodes] = await Promise.all([
+    const [checkedDecisions, checkedNodes, checkedVerification] = await Promise.all([
       verifyDecisionProofs(paths.briefRoot, branch.decisions),
       verifyNodeProofs(paths.briefRoot, branch.architecture.nodes),
+      verifyVerificationReport(paths.briefRoot, branch.verification),
     ]);
     branch = {
       ...branch,
       architecture: { ...branch.architecture, nodes: checkedNodes },
       decisions: checkedDecisions,
+      verification: checkedVerification,
     };
   }
 
@@ -1129,14 +1168,16 @@ export function scheduleBriefHtmlRefresh(paths: BriefPaths, brief: BranchBrief):
   void (async () => {
     try {
       const repo = await readRepoBaseline(paths);
-      const [checkedDecisions, checkedNodes] = await Promise.all([
+      const [checkedDecisions, checkedNodes, checkedVerification] = await Promise.all([
         verifyDecisionProofs(paths.briefRoot, brief.decisions),
         verifyNodeProofs(paths.briefRoot, brief.architecture.nodes),
+        verifyVerificationReport(paths.briefRoot, brief.verification),
       ]);
       const withProof: BranchBrief = {
         ...brief,
         architecture: { ...brief.architecture, nodes: checkedNodes },
         decisions: checkedDecisions,
+        verification: checkedVerification,
       };
       const git = await computeGitBriefState(paths, withProof);
       const proofDataUrls = await buildProofDataUrlMap(paths.briefRoot, withProof, repo);
@@ -1197,14 +1238,16 @@ export async function saveBranchBrief(
   }
 
   const repo = await readRepoBaseline(paths);
-  const [checkedDecisions, checkedNodes] = await Promise.all([
+  const [checkedDecisions, checkedNodes, checkedVerification] = await Promise.all([
     verifyDecisionProofs(paths.briefRoot, validated.decisions),
     verifyNodeProofs(paths.briefRoot, validated.architecture.nodes),
+    verifyVerificationReport(paths.briefRoot, validated.verification),
   ]);
   const withProof: BranchBrief = {
     ...validated,
     architecture: { ...validated.architecture, nodes: checkedNodes },
     decisions: checkedDecisions,
+    verification: checkedVerification,
   };
   const git = await computeGitBriefState(paths, withProof, options?.signal);
   const proofDataUrls = await buildProofDataUrlMap(paths.briefRoot, withProof, repo);

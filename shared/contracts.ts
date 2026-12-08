@@ -13,6 +13,7 @@ import {
   projectStageSchema,
   repoBaselineSchema,
   resultCardSchema,
+  verificationTableSchema,
 } from "./schema";
 
 export const inboxAgentRefSchema = z.object({
@@ -332,6 +333,7 @@ export const requestRefreshRpc = defineRpc({
     briefId: z.string().optional(),
     agentId: z.string().optional(),
     includeRepoBaseline: z.boolean().default(false),
+    focus: z.enum(["sync", "proof"]).default("sync"),
   }),
   output: z.object({
     sent: z.boolean(),
@@ -432,6 +434,118 @@ export const completeGrillRpc = defineRpc({
     agentId: z.string().nullable(),
     message: z.string(),
     compacted: z.boolean().optional(),
+  }),
+});
+
+export const monitorCheckStatusSchema = z.enum(["ok", "warn", "error", "unknown"]);
+export type MonitorCheckStatus = z.infer<typeof monitorCheckStatusSchema>;
+
+export const monitorRowSchema = z.object({
+  label: z.string(),
+  status: monitorCheckStatusSchema,
+  value: z.string(),
+  detail: z.string().optional(),
+});
+export type MonitorRow = z.infer<typeof monitorRowSchema>;
+
+export const monitorAlertSchema = z.object({
+  severity: z.enum(["critical", "warning", "info"]),
+  title: z.string(),
+  detail: z.string().optional(),
+  monitorId: z.string().optional(),
+  repoName: z.string().optional(),
+});
+export type MonitorAlert = z.infer<typeof monitorAlertSchema>;
+
+export const monitorResultSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  repoName: z.string(),
+  repoPath: z.string(),
+  status: monitorCheckStatusSchema,
+  headline: z.string(),
+  checkedAt: z.string(),
+  durationMs: z.number().int().nonnegative(),
+  rows: z.array(monitorRowSchema).default([]),
+  alerts: z.array(monitorAlertSchema).default([]),
+  tables: z.array(verificationTableSchema).default([]),
+  rawOutput: z.string().optional(),
+  error: z.string().optional(),
+});
+export type MonitorResult = z.infer<typeof monitorResultSchema>;
+
+export const getMonitorsRpc = defineRpc({
+  name: "brief.monitors",
+  input: z.object({
+    refresh: z.boolean().default(false),
+  }),
+  output: z.object({
+    monitors: z.array(monitorResultSchema),
+    criticalAlerts: z.array(monitorAlertSchema),
+    checkedAt: z.string().nullable(),
+  }),
+});
+
+export const inboxCitationSchema = z.object({
+  workspaceId: z.string(),
+  briefId: z.string().optional(),
+  agentId: z.string().optional(),
+  label: z.string(),
+  repoBranch: z.string().optional(),
+});
+export type InboxCitation = z.infer<typeof inboxCitationSchema>;
+
+export const inboxRecentChangeSchema = z.object({
+  workspaceId: z.string(),
+  briefId: z.string(),
+  title: z.string(),
+  repoBranch: z.string(),
+  agentTitle: z.string().nullable(),
+  stageLabel: z.string(),
+  summary: z.string(),
+  updatedAt: z.string().nullable(),
+});
+export type InboxRecentChange = z.infer<typeof inboxRecentChangeSchema>;
+
+export const getInboxIndexSummaryRpc = defineRpc({
+  name: "brief.inbox-index",
+  input: z.object({
+    refresh: z.boolean().default(false),
+  }),
+  output: z.object({
+    indexedAt: z.string(),
+    workspaceCount: z.number().int().nonnegative(),
+    agentCount: z.number().int().nonnegative(),
+    recentChanges: z.array(inboxRecentChangeSchema),
+  }),
+});
+
+export const askInboxRpc = defineRpc({
+  name: "brief.ask-inbox",
+  input: z.object({
+    question: z.string().min(1).max(2000),
+    history: z
+      .array(
+        z.object({
+          role: z.enum(["user", "assistant"]),
+          text: z.string(),
+        }),
+      )
+      .max(12)
+      .default([]),
+    provider: z.enum(["claude", "codex"]).optional(),
+    model: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    answer: z.string(),
+    citations: z.array(inboxCitationSchema).default([]),
+    provider: z.string(),
+    model: z.string(),
+    durationMs: z.number().int().nonnegative(),
+    indexedWorkspaces: z.number().int().nonnegative(),
+    indexedAgents: z.number().int().nonnegative(),
+    error: z.string().optional(),
   }),
 });
 
