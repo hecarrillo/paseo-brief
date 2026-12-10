@@ -49,10 +49,12 @@ import {
 import {
   DecisionRow,
   formatShortTime,
+  grillActionToCompletePayload,
   GrillBanner,
   HistoryList,
   PartRow,
   QuestionCard,
+  ReadyToBuildBar,
   ResultList,
   ShareBlurbCard,
 } from "./components";
@@ -1381,11 +1383,12 @@ function BriefPanelCore({
                       reason: "Dismissed by user",
                     })
                   }
-                  onCompleteGrill={({ startBuilding, cancel, note, forceCompact }) =>
+                  onCompleteGrill={({ startBuilding, executionMode, cancel, note, forceCompact }) =>
                     completeGrillMutation.mutate({
                       workspaceId,
                       briefId: activeBriefId,
                       startBuilding,
+                      executionMode: executionMode ?? "subagents",
                       cancel: cancel ?? false,
                       note,
                       compactBeforeSend: forceCompact ? true : compactBeforeSend,
@@ -1558,13 +1561,7 @@ function BriefPanelCore({
                         completeGrillMutation.mutate({
                           workspaceId,
                           briefId: activeBriefId,
-                          startBuilding:
-                            action === "lock_and_build" || action === "compact_and_build",
-                          cancel: action === "cancel",
-                          note: finalNote,
-                          compactBeforeSend:
-                            action === "compact_and_build" ? true : compactBeforeSend,
-                          forceCompact: action === "compact_and_build",
+                          ...grillActionToCompletePayload(action, finalNote, compactBeforeSend),
                         })
                       }
                     />
@@ -1584,13 +1581,7 @@ function BriefPanelCore({
                           completeGrillMutation.mutate({
                             workspaceId,
                             briefId: activeBriefId,
-                            startBuilding:
-                              action === "lock_and_build" || action === "compact_and_build",
-                            cancel: action === "cancel",
-                            note: finalNote,
-                            compactBeforeSend:
-                              action === "compact_and_build" ? true : compactBeforeSend,
-                            forceCompact: action === "compact_and_build",
+                            ...grillActionToCompletePayload(action, finalNote, compactBeforeSend),
                           })
                         }
                       />
@@ -1862,8 +1853,27 @@ function BriefPanelCore({
                   />
                 </View>
               ) : (
-                /* Batch bar still renders if user queued part/decision notes with 0 open questions */
-                <BatchSendBar
+                <View style={{ gap: SPACE.md }}>
+                  {branch.stage === "planning" &&
+                  (branch.decisions.length > 0 || branch.architecture.nodes.length > 0) ? (
+                    <ReadyToBuildBar
+                      settledDecisionCount={
+                        branch.decisions.filter((d) => d.status !== "superseded").length
+                      }
+                      partCount={branch.architecture.nodes.length}
+                      theme={theme}
+                      busy={completeGrillMutation.isPending}
+                      onComplete={(action, finalNote) =>
+                        completeGrillMutation.mutate({
+                          workspaceId,
+                          briefId: activeBriefId,
+                          ...grillActionToCompletePayload(action, finalNote, compactBeforeSend),
+                        })
+                      }
+                    />
+                  ) : null}
+                  {/* Batch bar still renders if user queued part/decision notes with 0 open questions */}
+                  <BatchSendBar
                   theme={theme}
                   queuedQuestions={Object.values(queuedQuestions)}
                   queuedDecisions={Object.values(queuedDecisions)}
@@ -1931,6 +1941,7 @@ function BriefPanelCore({
                     });
                   }}
                 />
+                </View>
               );
 
               if (isTwoColumn) {

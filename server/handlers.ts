@@ -3251,16 +3251,22 @@ export async function handleCompleteGrill(
         }
       }
 
+      const execMode = input.executionMode ?? "subagents";
+      const buildInstruction =
+        execMode === "subagents"
+          ? "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then execute using **subagent-driven development** (dispatch focused subagents per independent part in parallel or wave order, review each subagent's diff and verification evidence before integrating). Testing and validation is priority #1: prove every part works with real checks, `/statechart` formal verification where state machines are touched, and screenshots in `.brief/proofs/*.png`, and populate the Shared Brief Report tab (`verification: { status, summary, checks[], statecharts[], tables[], screenshots[] }`) before moving `stage` to `ready_to_test`."
+          : "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then start inline implementation in this session. Testing and validation is priority #1: prove every part works with real checks, `/statechart` formal verification where state machines are touched, and screenshots in `.brief/proofs/*.png`, and populate the Shared Brief Report tab (`verification: { status, summary, checks[], statecharts[], tables[], screenshots[] }`) before moving `stage` to `ready_to_test`.";
+
       const promptLines = input.cancel
         ? [
             `Grill-me session on the Shared Brief was ended by the user.${note ? ` Note: ${note}` : ""}`,
           ]
         : [
             ...(compactHintLine ? [compactHintLine, ""] : []),
-            `Shared understanding confirmed on the Shared Brief (grill-with-docs session complete after Round ${state.round}).`,
+            `Shared understanding confirmed on the Shared Brief (plan locked after Round ${state.round}).`,
             note ? `Final note: ${note}` : null,
             input.startBuilding
-              ? "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"building\"`), then start implementation. Keep the Shared Brief updated with delivery stages and proofs as you build."
+              ? buildInstruction
               : "Ensure every warranted ADR in `docs/adr/` and resolved term in `GLOSSARY.md` is written and preserved, lock settled decisions as `agreed` with accurate diagram + `impactSummary` via `brief_update_branch` (`grillSession: { status: \"completed\" }`, `stage: \"planning\"`), then pause before writing code until I say go.",
           ].filter((line): line is string => line !== null);
 
@@ -3273,11 +3279,12 @@ export async function handleCompleteGrill(
           : compactWarning
             ? ` (${compactWarning})`
             : "";
+        const modeSuffix = execMode === "subagents" ? " with subagents" : " inline";
         message = input.cancel
           ? `Ended grill-me session and notified ${targetTitle}.`
           : input.startBuilding
-            ? `Grill-me locked! Told ${targetTitle} to start building${compactSuffix}.`
-            : `Grill-me locked! Told ${targetTitle} to finalize the plan and wait${compactSuffix}.`;
+            ? `Plan locked! Told ${targetTitle} to start building${modeSuffix}${compactSuffix}.`
+            : `Plan locked! Told ${targetTitle} to finalize the plan and wait${compactSuffix}.`;
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         message = `Grill-me locked, but failed to notify agent: ${errMsg}`;

@@ -32,6 +32,7 @@ import {
 } from "./batch-bar";
 import {
   formatShortTime,
+  grillActionToCompletePayload,
   GrillBanner,
   QuestionCard,
   ShareBlurbCard,
@@ -952,13 +953,7 @@ export function BriefInboxScreen({
               completeGrillMutation.mutate({
                 workspaceId: entry.workspaceId,
                 briefId: entry.briefId,
-                startBuilding:
-                  action === "lock_and_build" || action === "compact_and_build",
-                cancel: action === "cancel",
-                note: finalNote,
-                compactBeforeSend:
-                  action === "compact_and_build" ? true : compactBeforeSend,
-                forceCompact: action === "compact_and_build",
+                ...grillActionToCompletePayload(action, finalNote, compactBeforeSend),
               })
             }
           />

@@ -1229,6 +1229,42 @@ export function QuestionCard({
   );
 }
 
+export type GrillCompleteAction =
+  | "compact_and_build_subagents"
+  | "build_subagents"
+  | "compact_and_build_inline"
+  | "lock_only"
+  | "cancel";
+
+export function grillActionToCompletePayload(
+  action: GrillCompleteAction,
+  note: string | undefined,
+  compactBeforeSend: boolean,
+): {
+  startBuilding: boolean;
+  executionMode: "subagents" | "inline";
+  cancel: boolean;
+  note?: string;
+  compactBeforeSend: boolean;
+  forceCompact: boolean;
+} {
+  const startBuilding =
+    action === "compact_and_build_subagents" ||
+    action === "build_subagents" ||
+    action === "compact_and_build_inline";
+  const forceCompact =
+    action === "compact_and_build_subagents" || action === "compact_and_build_inline";
+  const executionMode = action === "compact_and_build_inline" ? "inline" : "subagents";
+  return {
+    startBuilding,
+    executionMode,
+    cancel: action === "cancel",
+    note,
+    compactBeforeSend: forceCompact ? true : compactBeforeSend,
+    forceCompact,
+  };
+}
+
 /**
  * Calm grill-me status/lock card. Appears inside "Needs you" when ready_to_lock,
  * or as a quiet single-row indicator when active.
@@ -1246,10 +1282,7 @@ export function GrillBanner({
   partCount: number;
   theme: Theme;
   busy?: boolean;
-  onComplete: (
-    action: "lock_and_build" | "compact_and_build" | "lock_only" | "cancel",
-    note?: string,
-  ) => void;
+  onComplete: (action: GrillCompleteAction, note?: string) => void;
 }) {
   const [finalNote, setFinalNote] = useState("");
 
@@ -1343,20 +1376,28 @@ export function GrillBanner({
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: SPACE.sm }}>
         <ActionButton
-          label={busy ? "Locking..." : "Lock & start building"}
-          icon="Play"
+          label={busy ? "Starting..." : "Compact & build (subagents)"}
+          icon="Layers"
           variant="primary"
           theme={theme}
           disabled={busy}
-          onPress={() => onComplete("lock_and_build", finalNote.trim() || undefined)}
+          onPress={() => onComplete("compact_and_build_subagents", finalNote.trim() || undefined)}
         />
         <ActionButton
-          label="Compact & start building"
+          label="Build (subagents)"
+          icon="Play"
+          variant="text"
+          theme={theme}
+          disabled={busy}
+          onPress={() => onComplete("build_subagents", finalNote.trim() || undefined)}
+        />
+        <ActionButton
+          label="Compact & build inline"
           icon="Minimize2"
           variant="text"
           theme={theme}
           disabled={busy}
-          onPress={() => onComplete("compact_and_build", finalNote.trim() || undefined)}
+          onPress={() => onComplete("compact_and_build_inline", finalNote.trim() || undefined)}
         />
         <ActionButton
           label="Lock plan only"
@@ -1364,6 +1405,84 @@ export function GrillBanner({
           theme={theme}
           disabled={busy}
           onPress={() => onComplete("lock_only", finalNote.trim() || undefined)}
+        />
+      </View>
+    </SurfaceCard>
+  );
+}
+
+/**
+ * Compact launch bar shown on Overview whenever stage is "planning" with 0 open questions
+ * (even after grill is completed or when planning without grill), so "Compact & build (subagents)"
+ * is always one click away.
+ */
+export function ReadyToBuildBar({
+  settledDecisionCount,
+  partCount,
+  theme,
+  busy = false,
+  onComplete,
+}: {
+  settledDecisionCount: number;
+  partCount: number;
+  theme: Theme;
+  busy?: boolean;
+  onComplete: (action: GrillCompleteAction, note?: string) => void;
+}) {
+  const [note, setNote] = useState("");
+  return (
+    <SurfaceCard theme={theme}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: SPACE.sm }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+          <StatusDot color={theme.colors.statusSuccess} />
+          <Text style={{ fontSize: TYPE.body, fontWeight: "600", color: theme.colors.foreground }}>
+            Ready to build
+          </Text>
+        </View>
+        <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+          {settledDecisionCount} decisions · {partCount} parts
+        </Text>
+      </View>
+      <TextInput
+        value={note}
+        onChangeText={setNote}
+        placeholder="Optional note before building..."
+        placeholderTextColor={theme.colors.foregroundMuted}
+        style={{
+          color: theme.colors.foreground,
+          fontSize: TYPE.body,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: RADIUS.sm,
+          paddingHorizontal: SPACE.sm,
+          paddingVertical: 6,
+        }}
+      />
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: SPACE.sm }}>
+        <ActionButton
+          label={busy ? "Starting..." : "Compact & build (subagents)"}
+          icon="Layers"
+          variant="primary"
+          theme={theme}
+          disabled={busy}
+          onPress={() => onComplete("compact_and_build_subagents", note.trim() || undefined)}
+        />
+        <ActionButton
+          label="Build (subagents)"
+          icon="Play"
+          variant="text"
+          theme={theme}
+          disabled={busy}
+          onPress={() => onComplete("build_subagents", note.trim() || undefined)}
+        />
+        <ActionButton
+          label="Compact & build inline"
+          icon="Minimize2"
+          variant="text"
+          theme={theme}
+          disabled={busy}
+          onPress={() => onComplete("compact_and_build_inline", note.trim() || undefined)}
         />
       </View>
     </SurfaceCard>

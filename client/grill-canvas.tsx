@@ -9,7 +9,7 @@ import type {
 } from "../shared/schema";
 import { compareQuestionsInOrder } from "../shared/schema";
 import type { QueuedQuestionAnswer } from "./batch-bar";
-import { GrillBanner, QuestionCard } from "./components";
+import { GrillBanner, grillActionToCompletePayload, QuestionCard } from "./components";
 import {
   ActionButton,
   BadgePill,
@@ -82,6 +82,7 @@ export function GrillModeCanvas({
   onCloseQuestion: (questionId: string) => void;
   onCompleteGrill: (args: {
     startBuilding: boolean;
+    executionMode?: "subagents" | "inline";
     cancel?: boolean;
     note?: string;
     forceCompact?: boolean;
@@ -452,14 +453,16 @@ export function GrillModeCanvas({
           partCount={branch.architecture.nodes.length}
           theme={theme}
           busy={completingGrill}
-          onComplete={(action, finalNote) =>
+          onComplete={(action, finalNote) => {
+            const payload = grillActionToCompletePayload(action, finalNote, false);
             onCompleteGrill({
-              startBuilding: action === "lock_and_build" || action === "compact_and_build",
-              cancel: action === "cancel",
-              note: finalNote,
-              forceCompact: action === "compact_and_build",
-            })
-          }
+              startBuilding: payload.startBuilding,
+              executionMode: payload.executionMode,
+              cancel: payload.cancel,
+              note: payload.note,
+              forceCompact: payload.forceCompact,
+            });
+          }}
         />
       ) : null}
 

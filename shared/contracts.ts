@@ -426,6 +426,7 @@ export const completeGrillRpc = defineRpc({
     workspaceId: z.string().min(1),
     briefId: z.string().optional(),
     startBuilding: z.boolean().default(true),
+    executionMode: z.enum(["subagents", "inline"]).default("subagents"),
     cancel: z.boolean().default(false),
     note: z.string().optional(),
     agentId: z.string().optional(),
