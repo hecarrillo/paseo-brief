@@ -5,7 +5,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type {
+  InboxAgentRef,
   InboxCitation,
+  InboxCitationProof,
+  InboxCitationStatechart,
   InboxRecentChange,
   MonitorResult,
 } from "../shared/contracts";
@@ -13,6 +16,9 @@ import {
   computeBriefProgress,
   computeVerificationSummary,
   type BranchBrief,
+  type ProofItem,
+  type VerificationCheck,
+  type VerificationReportStatus,
 } from "../shared/schema";
 import { resolveBriefPurpose } from "../shared/share-copy";
 import { getCachedMonitorsSnapshot } from "./monitors";
@@ -48,12 +54,17 @@ export interface IndexedBriefEntry {
   oneLiner: string | null;
   stage: string;
   completionPercent: number | null;
-  verificationStatus: string;
+  verificationStatus: VerificationReportStatus;
+  verificationSummary: string | null;
   passingChecks: number;
   failingChecks: number;
+  checks: VerificationCheck[];
+  statecharts: InboxCitationStatechart[];
+  proofs: InboxCitationProof[];
+  screenshots: ProofItem[];
   ownerAgentId: string | null;
   ownerAgentTitle: string | null;
-  agents: Array<{ id: string; title: string; provider: string; status: string }>;
+  agents: InboxAgentRef[];
   parts: Array<{
     id: string;
     label: string;
@@ -173,6 +184,61 @@ function summarizeBriefEntry(
   const progress = brief ? computeBriefProgress(brief) : null;
   const verification = brief ? computeVerificationSummary(brief) : null;
 
+  const proofs: InboxCitationProof[] = [];
+  const seenProof = new Set<string>();
+  const addProof = (p: InboxCitationProof) => {
+    const key = `${p.label}::${p.path ?? ""}::${p.detail ?? ""}`;
+    if (seenProof.has(key) || proofs.length >= 8) return;
+    seenProof.add(key);
+    proofs.push(p);
+  };
+
+  if (brief) {
+    for (const res of brief.results ?? []) {
+      addProof({
+        label: res.metric ? `${res.title}: ${res.metric}` : res.title,
+        detail: res.summary,
+        source: "Result",
+      });
+    }
+    for (const node of brief.architecture.nodes) {
+      if (node.verifiedSummary) {
+        addProof({
+          label: `${node.label}${node.deliveryStage ? ` (${node.deliveryStage})` : ""}`,
+          detail: node.verifiedSummary,
+          source: "Part",
+        });
+      }
+      for (const p of node.proof) {
+        if (p.kind !== "screenshot") {
+          addProof({ label: p.label, detail: p.detail, path: p.path, source: node.label });
+        }
+      }
+    }
+    for (const dec of brief.decisions) {
+      if (dec.status === "superseded") continue;
+      for (const p of dec.proof) {
+        if (p.kind !== "screenshot") {
+          addProof({ label: p.label, detail: p.detail, path: p.path, source: dec.title });
+        }
+      }
+    }
+  }
+
+  const agentRefs: InboxAgentRef[] = wsAgents.map((a) => ({
+    id: a.id,
+    title: a.title,
+    provider: a.provider,
+    status: a.status,
+    isRunning: a.status === "running" || a.status === "initializing",
+  }));
+
+  // Prefer an active (non-archived) agent in this workspace as the clickable owner link.
+  const activeOwner =
+    (brief?.ownerAgentId ? agentRefs.find((a) => a.id === brief.ownerAgentId) : undefined) ??
+    (brief?.updatedByAgentId ? agentRefs.find((a) => a.id === brief.updatedByAgentId) : undefined) ??
+    agentRefs[0];
+
   return {
     workspaceId,
     briefId,
@@ -185,16 +251,25 @@ function summarizeBriefEntry(
     stage: brief?.stage ?? "planning",
     completionPercent: progress?.completionPercent ?? null,
     verificationStatus: verification?.status ?? "unverified",
+    verificationSummary: verification?.summary ?? null,
     passingChecks: verification?.passCount ?? 0,
     failingChecks: verification?.failCount ?? 0,
-    ownerAgentId: brief?.ownerAgentId ?? brief?.updatedByAgentId ?? wsAgents[0]?.id ?? null,
-    ownerAgentTitle: brief?.ownerAgentTitle ?? brief?.updatedByAgentTitle ?? wsAgents[0]?.title ?? null,
-    agents: wsAgents.map((a) => ({
-      id: a.id,
-      title: a.title,
-      provider: a.provider,
-      status: a.status,
+    checks: (verification?.checks ?? []).slice(0, 6),
+    statecharts: (verification?.statecharts ?? []).slice(0, 3).map((sc) => ({
+      id: sc.id,
+      title: sc.title,
+      kind: sc.kind,
+      status: sc.status,
+      statesExplored: sc.statesExplored,
+      invariantsPassed: sc.invariants.filter((i) => i.status === "pass").length,
+      invariantsTotal: sc.invariants.length,
+      bugPathsCount: sc.bugPaths.length,
     })),
+    proofs,
+    screenshots: (verification?.screenshots ?? []).slice(0, 4).map((s) => s.item),
+    ownerAgentId: activeOwner?.id ?? brief?.ownerAgentId ?? brief?.updatedByAgentId ?? null,
+    ownerAgentTitle: activeOwner?.title ?? brief?.ownerAgentTitle ?? brief?.updatedByAgentTitle ?? null,
+    agents: agentRefs,
     parts: (brief?.architecture.nodes ?? []).slice(0, 12).map((n) => ({
       id: n.id,
       label: n.label,
@@ -381,8 +456,10 @@ export async function handleGetInboxIndexSummary(
     briefId: w.briefId,
     title: w.title,
     repoBranch: `${w.repoName}/${w.branchName}`,
+    agentId: w.ownerAgentId ?? w.agents[0]?.id ?? null,
     agentTitle: w.ownerAgentTitle ?? w.agents[0]?.title ?? null,
     stageLabel: w.stage,
+    verificationStatus: w.verificationStatus,
     summary:
       w.recentUpdates[0]?.summary ||
       w.oneLiner ||
@@ -400,7 +477,36 @@ export async function handleGetInboxIndexSummary(
   };
 }
 
-function buildCompactContextDigest(snapshot: InboxIndexSnapshot): string {
+function scoreWorkspaceForQuestion(w: IndexedBriefEntry, terms: string[]): number {
+  if (terms.length === 0) return 0;
+  const haystack = [
+    w.title,
+    w.workspaceName,
+    w.repoName,
+    w.branchName,
+    w.purpose,
+    w.oneLiner ?? "",
+    w.verificationSummary ?? "",
+    w.ownerAgentTitle ?? "",
+    ...w.agents.map((a) => a.title),
+    ...w.parts.map((p) => `${p.label} ${p.verifiedSummary ?? ""} ${p.files.join(" ")}`),
+    ...w.decisions.map((d) => d.title),
+    ...w.checks.map((c) => `${c.name} ${c.actual ?? ""} ${c.command ?? ""}`),
+    ...w.proofs.map((p) => `${p.label} ${p.detail ?? ""}`),
+    ...w.recentUpdates.map((u) => u.summary),
+    ...w.recentCommits,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  let score = 0;
+  for (const term of terms) {
+    if (haystack.includes(term)) score += 1;
+  }
+  return score;
+}
+
+function buildCompactContextDigest(snapshot: InboxIndexSnapshot, question = ""): string {
   const lines: string[] = [];
   lines.push(`# Workspace & Agent Index (indexed at ${snapshot.indexedAt})`);
   lines.push(`Total briefs/workspaces: ${snapshot.workspaces.length}, Active agents: ${snapshot.agents.length}`);
@@ -418,8 +524,26 @@ function buildCompactContextDigest(snapshot: InboxIndexSnapshot): string {
     }
   }
 
-  lines.push("\n## Workspaces, Briefs, and Agents");
-  for (const w of snapshot.workspaces.slice(0, 28)) {
+  const queryTerms = Array.from(
+    new Set(
+      question
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, " ")
+        .split(/\s+/)
+        .filter((t) => t.length >= 3 && !["the", "and", "for", "are", "was", "that", "this", "with", "from", "have", "what", "which", "who", "did", "not", "into", "about", "there", "their", "other", "fixed", "prod"].includes(t)),
+    ),
+  );
+
+  // Rank keyword-matching workspaces first so older relevant workspaces never get truncated out of the digest.
+  const rankedWorkspaces = [...snapshot.workspaces].sort((a, b) => {
+    const sa = scoreWorkspaceForQuestion(a, queryTerms);
+    const sb = scoreWorkspaceForQuestion(b, queryTerms);
+    if (sa !== sb) return sb - sa;
+    return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+  });
+
+  lines.push("\n## Workspaces, Briefs, Agents, and Proofs");
+  for (const w of rankedWorkspaces.slice(0, 36)) {
     const agentList =
       w.agents.length > 0
         ? w.agents.map((a) => `${a.title} (${a.provider}, ${a.status}, id=${a.id})`).join("; ")
@@ -428,11 +552,41 @@ function buildCompactContextDigest(snapshot: InboxIndexSnapshot): string {
       `\n### ${w.title} | ref: workspaceId=${w.workspaceId} briefId=${w.briefId} | repo=${w.repoName}/${w.branchName}`,
     );
     lines.push(
-      `Stage: ${w.stage}${w.completionPercent !== null ? ` (${w.completionPercent}%)` : ""} | Verification: ${w.verificationStatus} (${w.passingChecks} pass, ${w.failingChecks} fail) | Updated: ${w.updatedAt ?? "unknown"}`,
+      `Stage: ${w.stage}${w.completionPercent !== null ? ` (${w.completionPercent}%)` : ""} | Verification: ${w.verificationStatus} (${w.passingChecks} pass, ${w.failingChecks} fail, ${w.statecharts.length} statecharts, ${w.screenshots.length} screenshots) | Updated: ${w.updatedAt ?? "unknown"}`,
     );
     if (w.purpose) lines.push(`Purpose: ${w.purpose}`);
     if (w.oneLiner) lines.push(`One-liner: ${w.oneLiner}`);
-    lines.push(`Owner agent: ${w.ownerAgentTitle ?? "none"}${w.ownerAgentId ? ` (${w.ownerAgentId})` : ""} | Workspace agents: ${agentList}`);
+    if (w.verificationSummary) lines.push(`Verification summary: ${w.verificationSummary}`);
+    lines.push(`Owner agent: ${w.ownerAgentTitle ?? "none"}${w.ownerAgentId ? ` (id=${w.ownerAgentId})` : ""} | Workspace agents: ${agentList}`);
+    if (w.checks.length > 0) {
+      lines.push(
+        `Checks: ${w.checks
+          .slice(0, 5)
+          .map(
+            (c) =>
+              `[${c.status.toUpperCase()} ${c.env}] ${c.name}${c.actual ? `: ${c.actual}` : ""}`,
+          )
+          .join(" | ")}`,
+      );
+    }
+    if (w.statecharts.length > 0) {
+      lines.push(
+        `Statecharts: ${w.statecharts
+          .map(
+            (sc) =>
+              `[${sc.status.toUpperCase()} ${sc.kind}] ${sc.title} (${sc.invariantsPassed}/${sc.invariantsTotal} invariants, ${sc.bugPathsCount} bugs)`,
+          )
+          .join(" | ")}`,
+      );
+    }
+    if (w.proofs.length > 0) {
+      lines.push(
+        `Proofs: ${w.proofs
+          .slice(0, 5)
+          .map((p) => `${p.label}${p.detail ? ` — ${p.detail}` : ""}`)
+          .join(" | ")}`,
+      );
+    }
     if (w.parts.length > 0) {
       const partSummary = w.parts
         .map(
@@ -474,7 +628,7 @@ function buildCompactContextDigest(snapshot: InboxIndexSnapshot): string {
     }
   }
 
-  return lines.join("\n").slice(0, 48_000);
+  return lines.join("\n").slice(0, 58_000);
 }
 
 function runHeadlessProcess(
@@ -526,12 +680,50 @@ function runHeadlessProcess(
   });
 }
 
+function buildRichCitation(
+  entry: IndexedBriefEntry,
+  rawAgentId: string | undefined,
+  rawLabel: string | undefined,
+  activeAgentsById: Map<string, IndexedAgentEntry>,
+): InboxCitation {
+  const requestedId = rawAgentId?.trim() || "";
+  const resolvedAgent =
+    (requestedId ? activeAgentsById.get(requestedId) : undefined) ??
+    (entry.ownerAgentId ? activeAgentsById.get(entry.ownerAgentId) : undefined) ??
+    (entry.agents[0] ? activeAgentsById.get(entry.agents[0].id) : undefined);
+
+  return {
+    workspaceId: entry.workspaceId,
+    briefId: entry.briefId,
+    agentId: resolvedAgent?.id ?? entry.ownerAgentId ?? undefined,
+    agentTitle: resolvedAgent?.title ?? entry.ownerAgentTitle ?? undefined,
+    agentProvider: resolvedAgent?.provider ?? entry.agents[0]?.provider ?? undefined,
+    agentStatus: resolvedAgent?.status ?? entry.agents[0]?.status ?? undefined,
+    agents: entry.agents,
+    label: rawLabel?.trim() || entry.title,
+    repoBranch: `${entry.repoName}/${entry.branchName}`,
+    stage: entry.stage,
+    completionPercent: entry.completionPercent,
+    verificationStatus: entry.verificationStatus,
+    verificationSummary: entry.verificationSummary ?? undefined,
+    checks: entry.checks,
+    statecharts: entry.statecharts,
+    proofs: entry.proofs,
+    screenshots: entry.screenshots,
+    recentCommits: entry.recentCommits.slice(0, 3),
+  };
+}
+
 function extractCitations(
   rawText: string,
   snapshot: InboxIndexSnapshot,
 ): { cleanText: string; citations: InboxCitation[] } {
   const byWsBrief = new Map<string, IndexedBriefEntry>();
   const byWs = new Map<string, IndexedBriefEntry>();
+  const activeAgentsById = new Map<string, IndexedAgentEntry>();
+  for (const ag of snapshot.agents) {
+    activeAgentsById.set(ag.id, ag);
+  }
   for (const w of snapshot.workspaces) {
     byWsBrief.set(`${w.workspaceId}::${w.briefId}`, w);
     if (!byWs.has(w.workspaceId)) byWs.set(w.workspaceId, w);
@@ -540,51 +732,51 @@ function extractCitations(
   const seen = new Set<string>();
   const citations: InboxCitation[] = [];
 
-  const cleanText = rawText.replace(
-    /\[\[cite:([^|\]]+)(?:\|([^|\]]*))?(?:\|([^|\]]*))?(?:\|([^\]]*))?\]\]/g,
-    (_full, rawWsId: string, rawBriefId?: string, rawAgentId?: string, rawLabel?: string) => {
-      const wsId = rawWsId.trim();
-      const briefId = rawBriefId?.trim() || DEFAULT_BRIEF_ID;
-      const entry = byWsBrief.get(`${wsId}::${briefId}`) ?? byWs.get(wsId);
-      const label = rawLabel?.trim() || entry?.title || wsId;
-      if (entry) {
-        const key = `${entry.workspaceId}::${entry.briefId}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          citations.push({
-            workspaceId: entry.workspaceId,
-            briefId: entry.briefId,
-            agentId: rawAgentId?.trim() || entry.ownerAgentId || undefined,
-            label,
-            repoBranch: `${entry.repoName}/${entry.branchName}`,
-          });
+  const cleanText = rawText
+    .replace(
+      /[ \t]*\[\[cite:([^|\]]+)(?:\|([^|\]]*))?(?:\|([^|\]]*))?(?:\|([^\]]*))?\]\]/g,
+      (_full, rawWsId: string, rawBriefId?: string, rawAgentId?: string, rawLabel?: string) => {
+        const wsId = rawWsId.trim();
+        const briefId = rawBriefId?.trim() || DEFAULT_BRIEF_ID;
+        let entry = byWsBrief.get(`${wsId}::${briefId}`) ?? byWs.get(wsId);
+        // Also allow matching by agentId if the model put agentId first.
+        if (!entry && activeAgentsById.has(wsId)) {
+          const ag = activeAgentsById.get(wsId)!;
+          if (ag.workspaceId) entry = byWs.get(ag.workspaceId);
         }
-      }
-      return `**${label}**`;
-    },
-  );
+        if (entry) {
+          const key = `${entry.workspaceId}::${entry.briefId}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            citations.push(buildRichCitation(entry, rawAgentId, rawLabel, activeAgentsById));
+          }
+        }
+        // Strip raw inline tag cleanly; rich clickable agent & proof cards render below the markdown body.
+        return "";
+      },
+    )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n");
 
-  // Fallback: match explicitly mentioned project titles or repo/branch pairs so user still gets jump pills.
+  // Fallback: match explicitly mentioned project titles, agent titles, or repo/branch pairs.
   if (citations.length === 0) {
     const lower = cleanText.toLowerCase();
     for (const w of snapshot.workspaces) {
-      if (citations.length >= 5) break;
+      if (citations.length >= 6) break;
       const branchNeedle = w.branchName.toLowerCase();
       const titleNeedle = w.title.toLowerCase();
+      const agentMatched = w.agents.find(
+        (a) => a.title.length >= 6 && lower.includes(a.title.toLowerCase()),
+      );
       const matched =
+        Boolean(agentMatched) ||
         (titleNeedle.length >= 6 && lower.includes(titleNeedle)) ||
         (branchNeedle.length >= 6 && branchNeedle !== "main" && branchNeedle !== "dev" && lower.includes(branchNeedle));
       if (matched) {
         const key = `${w.workspaceId}::${w.briefId}`;
         if (!seen.has(key)) {
           seen.add(key);
-          citations.push({
-            workspaceId: w.workspaceId,
-            briefId: w.briefId,
-            agentId: w.ownerAgentId ?? undefined,
-            label: w.title,
-            repoBranch: `${w.repoName}/${w.branchName}`,
-          });
+          citations.push(buildRichCitation(w, agentMatched?.id, w.title, activeAgentsById));
         }
       }
     }
@@ -618,14 +810,15 @@ export async function handleAskInbox(
   const model = input.model?.trim() || defaults.model || (provider === "claude" ? "sonnet" : "default");
 
   const snapshot = await buildInboxIndex(paseo, false);
-  const digest = buildCompactContextDigest(snapshot);
+  const digest = buildCompactContextDigest(snapshot, input.question);
 
   const systemPrompt = [
     "You are the headless Paseo Brief Inbox assistant.",
-    "Answer the user's question strictly from the Workspace, Agent, Git, and Environment Health Index provided.",
-    "Be direct, concise, and factual. Name the exact agent title, project title, repo/branch, and changed files/commits when known.",
-    "When referencing a specific workspace or project from the index, include an inline citation tag using its exact IDs: [[cite:workspaceId|briefId|agentId|Short Project Title]].",
-    "If the index does not show who made a change, say so plainly instead of guessing.",
+    "Answer the user's question strictly from the Workspace, Agent, Proofs, Git, and Environment Health Index provided.",
+    "Format your response in clean GitHub-flavored Markdown (short bullets, bold key verdicts, inline code for branches/commits/files).",
+    "Always include concrete proof for every claim: cite exact verification status, passing/failing checks and environment (local/dev/prod), delivery stage, commit hashes, or explicitly state when proof is missing.",
+    "For every referenced project or agent, append a citation tag at the end of the bullet or sentence using its exact IDs from the index: [[cite:workspaceId|briefId|agentId|Short Project Title]]. Pick the exact active agentId from `Workspace agents:` when known.",
+    "If the index does not show proof that a fix is deployed in prod or who made a change, say so plainly instead of guessing.",
   ].join("\n");
 
   const historyBlock =

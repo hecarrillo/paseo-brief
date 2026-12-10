@@ -1531,6 +1531,11 @@ export function BriefInboxScreen({
             navigation?.openWorkspace({ workspaceId: wsId, focusHost: true });
             openBriefForWorkspace(wsId, bId, agId);
           }}
+          onOpenAgent={
+            navigation?.openAgent
+              ? (agentId) => navigation.openAgent({ agentId, focusHost: true })
+              : undefined
+          }
         />
       )}
     </View>

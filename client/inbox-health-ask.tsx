@@ -1,4 +1,4 @@
-import { Icon, Loading, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, Markdown, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type {
@@ -8,6 +8,7 @@ import type {
   MonitorCheckStatus,
   MonitorResult,
 } from "../shared/contracts";
+import type { VerificationCheckStatus, VerificationReportStatus } from "../shared/schema";
 import { formatShortTime } from "./components";
 import {
   ActionButton,
@@ -17,6 +18,7 @@ import {
   StatusDot,
   SurfaceCard,
 } from "./primitives";
+import { ProofGallery, ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
 import { RADIUS, SPACE, TYPE, type Theme } from "./tokens";
 
 function monitorStatusColor(status: MonitorCheckStatus, theme: Theme): string {
@@ -505,6 +507,343 @@ const SUGGESTED_QUESTIONS = [
   "Which projects claim done or ready to test without verification proof?",
 ];
 
+function verificationTone(
+  status: VerificationReportStatus | undefined,
+  theme: Theme,
+): { color: string; label: string } {
+  switch (status) {
+    case "verified":
+      return { color: theme.colors.statusSuccess, label: "Verified" };
+    case "partial":
+      return { color: theme.colors.statusWarning, label: "Partial proof" };
+    case "failed":
+      return { color: theme.colors.statusDanger, label: "Checks failing" };
+    default:
+      return { color: theme.colors.foregroundMuted, label: "Unverified" };
+  }
+}
+
+function checkTone(status: VerificationCheckStatus, theme: Theme): string {
+  switch (status) {
+    case "pass":
+      return theme.colors.statusSuccess;
+    case "fail":
+      return theme.colors.statusDanger;
+    case "warn":
+      return theme.colors.statusWarning;
+    default:
+      return theme.colors.foregroundMuted;
+  }
+}
+
+function CitationProofCard({
+  citation,
+  theme,
+  onOpenAgent,
+  onOpenBrief,
+  onPreviewImage,
+}: {
+  citation: InboxCitation;
+  theme: Theme;
+  onOpenAgent?: (agentId: string) => void;
+  onOpenBrief: (workspaceId: string, briefId?: string, agentId?: string) => void;
+  onPreviewImage: (img: ProofLightboxImage) => void;
+}) {
+  const verdict = verificationTone(citation.verificationStatus, theme);
+  const agents = citation.agents ?? [];
+  const primaryAgentId = citation.agentId ?? agents[0]?.id;
+  const primaryAgentTitle = citation.agentTitle ?? agents[0]?.title;
+  const checks = citation.checks ?? [];
+  const statecharts = citation.statecharts ?? [];
+  const proofs = citation.proofs ?? [];
+  const screenshots = citation.screenshots ?? [];
+  const commits = citation.recentCommits ?? [];
+  const hasAnyProof =
+    checks.length > 0 ||
+    statecharts.length > 0 ||
+    proofs.length > 0 ||
+    screenshots.length > 0 ||
+    commits.length > 0;
+
+  return (
+    <View
+      style={{
+        backgroundColor: theme.colors.surface0,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: RADIUS.md,
+        padding: SPACE.md,
+        gap: SPACE.sm,
+      }}
+    >
+      {/* Top row: project + repo/branch + verdict + direct actions */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: SPACE.sm,
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs, flexWrap: "wrap" }}>
+            <Text style={{ fontSize: TYPE.body, fontWeight: "700", color: theme.colors.foreground }}>
+              {citation.label}
+            </Text>
+            <BadgePill
+              label={verdict.label}
+              color={verdict.color}
+              backgroundColor={theme.colors.surface2}
+            />
+            {citation.completionPercent !== null && citation.completionPercent !== undefined ? (
+              <BadgePill
+                label={`${citation.completionPercent}%`}
+                color={theme.colors.foregroundMuted}
+                backgroundColor={theme.colors.surface2}
+              />
+            ) : null}
+          </View>
+          {citation.repoBranch ? (
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              {citation.repoBranch}
+              {citation.stage ? ` · ${citation.stage}` : ""}
+            </Text>
+          ) : null}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs, flexWrap: "wrap" }}>
+          {primaryAgentId && onOpenAgent ? (
+            <ActionButton
+              label={primaryAgentTitle ? `Open agent` : "Open agent"}
+              icon="MessageSquare"
+              variant="primary"
+              theme={theme}
+              onPress={() => onOpenAgent(primaryAgentId)}
+            />
+          ) : null}
+          <ActionButton
+            label="Open brief"
+            icon="Compass"
+            variant="text"
+            theme={theme}
+            onPress={() => onOpenBrief(citation.workspaceId, citation.briefId, primaryAgentId)}
+          />
+        </View>
+      </View>
+
+      {/* Direct agent links (shows exact agent title/provider/status, and all active agents if multiple) */}
+      {agents.length > 0 && onOpenAgent ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          {agents.map((ag) => (
+            <Pressable
+              key={ag.id}
+              accessibilityRole="button"
+              onPress={() => onOpenAgent(ag.id)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: RADIUS.full,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor:
+                  ag.id === primaryAgentId ? theme.colors.accent : theme.colors.border,
+                opacity: pressed ? 0.72 : 1,
+              })}
+            >
+              <StatusDot
+                color={ag.isRunning ? theme.colors.accent : theme.colors.statusSuccess}
+                size={6}
+              />
+              <Icon name="MessageSquare" size={11} color={theme.colors.accent} />
+              <Text
+                style={{
+                  fontSize: TYPE.meta,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                  maxWidth: 260,
+                }}
+                numberOfLines={1}
+              >
+                {ag.title}
+              </Text>
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                {ag.provider}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : primaryAgentId && primaryAgentTitle && onOpenAgent ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => onOpenAgent(primaryAgentId)}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            alignSelf: "flex-start",
+            gap: 5,
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: RADIUS.full,
+            backgroundColor: theme.colors.surface2,
+            opacity: pressed ? 0.72 : 1,
+          })}
+        >
+          <Icon name="MessageSquare" size={11} color={theme.colors.accent} />
+          <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.accent }}>
+            {primaryAgentTitle}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {citation.verificationSummary ? (
+        <Text style={{ fontSize: TYPE.meta, color: theme.colors.foreground }}>
+          {citation.verificationSummary}
+        </Text>
+      ) : null}
+
+      {/* Verification checks */}
+      {checks.length > 0 ? (
+        <View style={{ gap: 4 }}>
+          <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+            Verification checks ({checks.length})
+          </Text>
+          {checks.map((chk) => {
+            const cColor = checkTone(chk.status, theme);
+            return (
+              <View
+                key={chk.id}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  gap: SPACE.xs,
+                }}
+              >
+                <View
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: RADIUS.sm,
+                    borderWidth: 1,
+                    borderColor: cColor,
+                    marginTop: 1,
+                  }}
+                >
+                  <Text style={{ fontSize: 9, fontWeight: "700", color: cColor }}>
+                    {chk.status.toUpperCase()}
+                  </Text>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foreground }}>
+                    {chk.name}{" "}
+                    <Text style={{ fontWeight: "400", color: theme.colors.foregroundMuted }}>
+                      ({chk.env})
+                    </Text>
+                  </Text>
+                  {chk.actual ? (
+                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                      {chk.actual}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {/* Formal statecharts */}
+      {statecharts.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {statecharts.map((sc) => {
+            const sColor =
+              sc.status === "fail" || sc.bugPathsCount > 0
+                ? theme.colors.statusDanger
+                : sc.status === "pass"
+                  ? theme.colors.statusSuccess
+                  : theme.colors.statusWarning;
+            return (
+              <BadgePill
+                key={sc.id}
+                label={`${sc.kind.toUpperCase()}: ${sc.title} · ${sc.status.toUpperCase()}${
+                  sc.invariantsTotal > 0 ? ` (${sc.invariantsPassed}/${sc.invariantsTotal})` : ""
+                }`}
+                color={sColor}
+                backgroundColor={theme.colors.surface2}
+              />
+            );
+          })}
+        </View>
+      ) : null}
+
+      {/* Part / decision / result proofs */}
+      {proofs.length > 0 ? (
+        <View style={{ gap: 3 }}>
+          <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+            Recorded proofs ({proofs.length})
+          </Text>
+          {proofs.slice(0, 5).map((p, idx) => (
+            <View key={idx} style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+              <View style={{ paddingTop: 5 }}>
+                <StatusDot color={theme.colors.statusSuccess} size={5} />
+              </View>
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foreground, flex: 1 }}>
+                <Text style={{ fontWeight: "600" }}>{p.label}</Text>
+                {p.detail ? (
+                  <Text style={{ color: theme.colors.foregroundMuted }}> — {p.detail}</Text>
+                ) : null}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {/* Inline screenshot proofs with lightbox zoom */}
+      {screenshots.length > 0 ? (
+        <ProofGallery
+          workspaceId={citation.workspaceId}
+          proofs={screenshots}
+          theme={theme}
+          compact
+          onPreviewImage={onPreviewImage}
+        />
+      ) : null}
+
+      {/* Recent commits */}
+      {commits.length > 0 ? (
+        <View style={{ gap: 2 }}>
+          <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+            Recent commits
+          </Text>
+          {commits.map((c, idx) => (
+            <Text
+              key={idx}
+              selectable
+              style={{
+                fontSize: TYPE.meta,
+                fontFamily: "monospace",
+                color: theme.colors.foregroundMuted,
+              }}
+              numberOfLines={1}
+            >
+              {c}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+
+      {!hasAnyProof ? (
+        <Text style={{ fontSize: TYPE.meta, color: theme.colors.statusWarning }}>
+          No verification checks, proofs, or screenshots recorded on this brief yet.
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 export function InboxAskView({
   turns,
   asking,
@@ -517,6 +856,7 @@ export function InboxAskView({
   onClearHistory,
   onRefreshIndex,
   onOpenBrief,
+  onOpenAgent,
 }: {
   turns: AskTurn[];
   asking: boolean;
@@ -529,8 +869,10 @@ export function InboxAskView({
   onClearHistory: () => void;
   onRefreshIndex: () => void;
   onOpenBrief: (workspaceId: string, briefId?: string, agentId?: string) => void;
+  onOpenAgent?: (agentId: string) => void;
 }) {
   const [draft, setDraft] = useState("");
+  const [previewImage, setPreviewImage] = useState<ProofLightboxImage | null>(null);
 
   const handleSubmit = () => {
     const q = draft.trim();
@@ -540,259 +882,306 @@ export function InboxAskView({
   };
 
   return (
-    <ScrollView
-      style={{ flex: 1 }}
-      contentContainerStyle={{
-        padding: SPACE.lg,
-        gap: SPACE.lg,
-        maxWidth: 960,
-        paddingBottom: 48,
-      }}
-    >
-      {/* Header + Composer */}
-      <SurfaceCard theme={theme}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: SPACE.sm,
-            flexWrap: "wrap",
-          }}
-        >
-          <View style={{ gap: 2 }}>
-            <Text
-              style={{
-                fontSize: TYPE.heading,
-                fontWeight: "700",
-                color: theme.colors.foreground,
-              }}
-            >
-              Ask across all projects & agents
-            </Text>
-            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-              Headless {providerLabel} over {indexedWorkspaces} workspace
-              {indexedWorkspaces === 1 ? "" : "s"}, {indexedAgents} agent
-              {indexedAgents === 1 ? "" : "s"}, git commits, and health monitors
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
-            <ActionButton
-              label="Refresh index"
-              icon="RefreshCw"
-              variant="text"
-              theme={theme}
-              onPress={onRefreshIndex}
-            />
-            {turns.length > 0 ? (
-              <ActionButton
-                label="Clear"
-                variant="text"
-                theme={theme}
-                onPress={onClearHistory}
-              />
-            ) : null}
-          </View>
-        </View>
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
-          <TextInput
-            value={draft}
-            onChangeText={setDraft}
-            placeholder="e.g. Which agent touched the migration ledger or deal checklist?"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            editable={!asking}
-            onSubmitEditing={handleSubmit}
-            style={{
-              flex: 1,
-              color: theme.colors.foreground,
-              fontSize: TYPE.body,
-              backgroundColor: theme.colors.surface0,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              borderRadius: RADIUS.sm,
-              paddingHorizontal: SPACE.md,
-              paddingVertical: 9,
-            }}
-          />
-          <ActionButton
-            label={asking ? "Thinking..." : "Ask"}
-            icon="Sparkles"
-            variant="primary"
-            theme={theme}
-            disabled={asking || !draft.trim()}
-            onPress={handleSubmit}
-          />
-        </View>
-
-        {/* Suggested prompts */}
-        {turns.length === 0 ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {SUGGESTED_QUESTIONS.map((q) => (
-              <Pressable
-                key={q}
-                accessibilityRole="button"
-                disabled={asking}
-                onPress={() => onAsk(q)}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: RADIUS.full,
-                  backgroundColor: theme.colors.surface0,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  opacity: pressed || asking ? 0.65 : 1,
-                })}
-              >
-                <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>{q}</Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
-      </SurfaceCard>
-
-      {/* Active loading card */}
-      {asking ? (
+    <View style={{ flex: 1 }}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          padding: SPACE.lg,
+          gap: SPACE.lg,
+          maxWidth: 960,
+          paddingBottom: 48,
+        }}
+      >
+        {/* Header + Composer */}
         <SurfaceCard theme={theme}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
-            <Loading />
-            <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
-              Querying {providerLabel} against the live workspace & agent index...
-            </Text>
-          </View>
-        </SurfaceCard>
-      ) : null}
-
-      {/* Q&A turns (newest first) */}
-      {turns.map((turn) => (
-        <SurfaceCard key={turn.id} theme={theme}>
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
               gap: SPACE.sm,
+              flexWrap: "wrap",
             }}
           >
-            <Text
-              style={{
-                fontSize: TYPE.body,
-                fontWeight: "700",
-                color: theme.colors.foreground,
-                flex: 1,
-              }}
-            >
-              {turn.question}
-            </Text>
-            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-              {turn.provider}/{turn.model} · {(turn.durationMs / 1000).toFixed(1)}s
-            </Text>
+            <View style={{ gap: 2 }}>
+              <Text
+                style={{
+                  fontSize: TYPE.heading,
+                  fontWeight: "700",
+                  color: theme.colors.foreground,
+                }}
+              >
+                Ask across all projects & agents
+              </Text>
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                Headless {providerLabel} over {indexedWorkspaces} workspace
+                {indexedWorkspaces === 1 ? "" : "s"}, {indexedAgents} agent
+                {indexedAgents === 1 ? "" : "s"}, proofs, git commits, and health monitors
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+              <ActionButton
+                label="Refresh index"
+                icon="RefreshCw"
+                variant="text"
+                theme={theme}
+                onPress={onRefreshIndex}
+              />
+              {turns.length > 0 ? (
+                <ActionButton
+                  label="Clear"
+                  variant="text"
+                  theme={theme}
+                  onPress={onClearHistory}
+                />
+              ) : null}
+            </View>
           </View>
 
-          <HairlineDivider theme={theme} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+            <TextInput
+              value={draft}
+              onChangeText={setDraft}
+              placeholder="e.g. Which agent touched the migration ledger or deal checklist?"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              editable={!asking}
+              onSubmitEditing={handleSubmit}
+              style={{
+                flex: 1,
+                color: theme.colors.foreground,
+                fontSize: TYPE.body,
+                backgroundColor: theme.colors.surface0,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                borderRadius: RADIUS.sm,
+                paddingHorizontal: SPACE.md,
+                paddingVertical: 9,
+              }}
+            />
+            <ActionButton
+              label={asking ? "Thinking..." : "Ask"}
+              icon="Sparkles"
+              variant="primary"
+              theme={theme}
+              disabled={asking || !draft.trim()}
+              onPress={handleSubmit}
+            />
+          </View>
 
-          {turn.error ? (
-            <Text style={{ fontSize: TYPE.body, color: theme.colors.statusDanger }}>
-              {turn.error}
-            </Text>
-          ) : (
-            <Text selectable style={{ fontSize: TYPE.body, color: theme.colors.foreground, lineHeight: 20 }}>
-              {turn.answer}
-            </Text>
-          )}
-
-          {turn.citations.length > 0 ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
-              {turn.citations.map((cit, idx) => (
+          {/* Suggested prompts */}
+          {turns.length === 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {SUGGESTED_QUESTIONS.map((q) => (
                 <Pressable
-                  key={`${cit.workspaceId}-${cit.briefId ?? ""}-${idx}`}
+                  key={q}
                   accessibilityRole="button"
-                  onPress={() => onOpenBrief(cit.workspaceId, cit.briefId, cit.agentId)}
+                  disabled={asking}
+                  onPress={() => onAsk(q)}
                   style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    paddingHorizontal: 9,
-                    paddingVertical: 4,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
                     borderRadius: RADIUS.full,
-                    backgroundColor: theme.colors.surface2,
-                    opacity: pressed ? 0.75 : 1,
+                    backgroundColor: theme.colors.surface0,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    opacity: pressed || asking ? 0.65 : 1,
                   })}
                 >
-                  <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
-                  <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.accent }}>
-                    {cit.label}
-                  </Text>
-                  {cit.repoBranch ? (
-                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-                      ({cit.repoBranch})
-                    </Text>
-                  ) : null}
+                  <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>{q}</Text>
                 </Pressable>
               ))}
             </View>
           ) : null}
         </SurfaceCard>
-      ))}
 
-      {/* Indexed recent changes snapshot */}
-      {recentChanges.length > 0 ? (
-        <View style={{ gap: SPACE.sm }}>
-          <SectionHeader
-            title="Indexed recent activity"
-            count={recentChanges.length}
-            theme={theme}
-          />
+        {/* Active loading card */}
+        {asking ? (
           <SurfaceCard theme={theme}>
-            {recentChanges.map((item, idx) => (
-              <View key={`${item.workspaceId}-${item.briefId}-${idx}`}>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => onOpenBrief(item.workspaceId, item.briefId)}
-                  style={({ pressed }) => ({
-                    paddingVertical: SPACE.sm,
-                    gap: 2,
-                    opacity: pressed ? 0.78 : 1,
-                  })}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: SPACE.sm,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontSize: TYPE.body,
-                        fontWeight: "600",
-                        color: theme.colors.foreground,
-                        flex: 1,
-                      }}
-                      numberOfLines={1}
-                    >
-                      {item.title}
-                    </Text>
-                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-                      {item.repoBranch}
-                      {item.agentTitle ? ` · ${item.agentTitle}` : ""}
-                      {item.updatedAt ? ` · ${formatShortTime(item.updatedAt)}` : ""}
-                    </Text>
-                  </View>
-                  <Text
-                    style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
-                    numberOfLines={2}
-                  >
-                    {item.summary}
-                  </Text>
-                </Pressable>
-                {idx < recentChanges.length - 1 ? <HairlineDivider theme={theme} /> : null}
-              </View>
-            ))}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+              <Loading />
+              <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
+                Querying {providerLabel} against the live workspace, proof, & agent index...
+              </Text>
+            </View>
           </SurfaceCard>
-        </View>
-      ) : null}
-    </ScrollView>
+        ) : null}
+
+        {/* Q&A turns (newest first) */}
+        {turns.map((turn) => (
+          <SurfaceCard key={turn.id} theme={theme}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: SPACE.sm,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: TYPE.body,
+                  fontWeight: "700",
+                  color: theme.colors.foreground,
+                  flex: 1,
+                }}
+              >
+                {turn.question}
+              </Text>
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                {turn.provider}/{turn.model} · {(turn.durationMs / 1000).toFixed(1)}s
+              </Text>
+            </View>
+
+            <HairlineDivider theme={theme} />
+
+            {turn.error ? (
+              <Text style={{ fontSize: TYPE.body, color: theme.colors.statusDanger }}>
+                {turn.error}
+              </Text>
+            ) : (
+              <View style={{ gap: SPACE.xs }}>
+                <Markdown>{turn.answer}</Markdown>
+              </View>
+            )}
+
+            {turn.citations.length > 0 ? (
+              <View style={{ gap: SPACE.sm, paddingTop: SPACE.xs }}>
+                <Text
+                  style={{
+                    fontSize: TYPE.meta,
+                    fontWeight: "600",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  Linked agents & proofs ({turn.citations.length})
+                </Text>
+                {turn.citations.map((cit, idx) => (
+                  <CitationProofCard
+                    key={`${cit.workspaceId}-${cit.briefId ?? ""}-${idx}`}
+                    citation={cit}
+                    theme={theme}
+                    onOpenAgent={onOpenAgent}
+                    onOpenBrief={onOpenBrief}
+                    onPreviewImage={(img) => setPreviewImage(img)}
+                  />
+                ))}
+              </View>
+            ) : null}
+          </SurfaceCard>
+        ))}
+
+        {/* Indexed recent changes snapshot */}
+        {recentChanges.length > 0 ? (
+          <View style={{ gap: SPACE.sm }}>
+            <SectionHeader
+              title="Indexed recent activity"
+              count={recentChanges.length}
+              theme={theme}
+            />
+            <SurfaceCard theme={theme}>
+              {recentChanges.map((item, idx) => {
+                const vTone = verificationTone(item.verificationStatus, theme);
+                return (
+                  <View key={`${item.workspaceId}-${item.briefId}-${idx}`}>
+                    <View
+                      style={{
+                        paddingVertical: SPACE.sm,
+                        gap: 4,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: SPACE.sm,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            onOpenBrief(item.workspaceId, item.briefId, item.agentId ?? undefined)
+                          }
+                          style={({ pressed }) => ({
+                            flex: 1,
+                            minWidth: 160,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: SPACE.xs,
+                            opacity: pressed ? 0.78 : 1,
+                          })}
+                        >
+                          <StatusDot color={vTone.color} size={6} />
+                          <Text
+                            style={{
+                              fontSize: TYPE.body,
+                              fontWeight: "600",
+                              color: theme.colors.foreground,
+                              flexShrink: 1,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {item.title}
+                          </Text>
+                        </Pressable>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm }}>
+                          <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                            {item.repoBranch}
+                            {item.updatedAt ? ` · ${formatShortTime(item.updatedAt)}` : ""}
+                          </Text>
+                          {item.agentId && onOpenAgent ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => onOpenAgent(item.agentId!)}
+                              style={({ pressed }) => ({
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 4,
+                                paddingHorizontal: 7,
+                                paddingVertical: 2,
+                                borderRadius: RADIUS.full,
+                                backgroundColor: theme.colors.surface2,
+                                opacity: pressed ? 0.72 : 1,
+                              })}
+                            >
+                              <Icon name="MessageSquare" size={10} color={theme.colors.accent} />
+                              <Text
+                                style={{
+                                  fontSize: TYPE.meta,
+                                  fontWeight: "600",
+                                  color: theme.colors.accent,
+                                  maxWidth: 140,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {item.agentTitle || "Agent"}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      </View>
+                      <Text
+                        style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
+                        numberOfLines={2}
+                      >
+                        {item.summary}
+                      </Text>
+                    </View>
+                    {idx < recentChanges.length - 1 ? <HairlineDivider theme={theme} /> : null}
+                  </View>
+                );
+              })}
+            </SurfaceCard>
+          </View>
+        ) : null}
+      </ScrollView>
+
+      <ProofImageLightbox
+        image={previewImage}
+        onClose={() => setPreviewImage(null)}
+        theme={theme}
+      />
+    </View>
   );
 }

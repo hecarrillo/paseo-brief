@@ -11,8 +11,13 @@ import {
   mapVisualSchema,
   openQuestionSchema,
   projectStageSchema,
+  proofItemSchema,
   repoBaselineSchema,
   resultCardSchema,
+  verificationCheckSchema,
+  verificationReportStatusSchema,
+  verificationStatechartKindSchema,
+  verificationStatechartStatusSchema,
   verificationTableSchema,
 } from "./schema";
 
@@ -486,12 +491,45 @@ export const getMonitorsRpc = defineRpc({
   }),
 });
 
+export const inboxCitationStatechartSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  kind: verificationStatechartKindSchema,
+  status: verificationStatechartStatusSchema,
+  statesExplored: z.number().int().min(0).optional(),
+  invariantsPassed: z.number().int().min(0).default(0),
+  invariantsTotal: z.number().int().min(0).default(0),
+  bugPathsCount: z.number().int().min(0).default(0),
+});
+export type InboxCitationStatechart = z.infer<typeof inboxCitationStatechartSchema>;
+
+export const inboxCitationProofSchema = z.object({
+  label: z.string(),
+  detail: z.string().optional(),
+  path: z.string().optional(),
+  source: z.string().optional(),
+});
+export type InboxCitationProof = z.infer<typeof inboxCitationProofSchema>;
+
 export const inboxCitationSchema = z.object({
   workspaceId: z.string(),
   briefId: z.string().optional(),
   agentId: z.string().optional(),
+  agentTitle: z.string().optional(),
+  agentProvider: z.string().optional(),
+  agentStatus: z.string().optional(),
+  agents: z.array(inboxAgentRefSchema).default([]),
   label: z.string(),
   repoBranch: z.string().optional(),
+  stage: z.string().optional(),
+  completionPercent: z.number().int().min(0).max(100).nullable().optional(),
+  verificationStatus: verificationReportStatusSchema.default("unverified"),
+  verificationSummary: z.string().optional(),
+  checks: z.array(verificationCheckSchema).default([]),
+  statecharts: z.array(inboxCitationStatechartSchema).default([]),
+  proofs: z.array(inboxCitationProofSchema).default([]),
+  screenshots: z.array(proofItemSchema).default([]),
+  recentCommits: z.array(z.string()).default([]),
 });
 export type InboxCitation = z.infer<typeof inboxCitationSchema>;
 
@@ -500,8 +538,10 @@ export const inboxRecentChangeSchema = z.object({
   briefId: z.string(),
   title: z.string(),
   repoBranch: z.string(),
+  agentId: z.string().nullable().optional(),
   agentTitle: z.string().nullable(),
   stageLabel: z.string(),
+  verificationStatus: verificationReportStatusSchema.optional(),
   summary: z.string(),
   updatedAt: z.string().nullable(),
 });
