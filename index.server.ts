@@ -116,13 +116,13 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
-    // Same-project delegated subagents (stamped with `paseo.parent-agent-id` inside the parent's
-    // workspace or a same-repo child worktree) stay read-only (`brief_get` only) so they report
-    // back to their main agent instead of mutating the Shared Brief.
-    // Cross-repo spawned agents (different Paseo `projectId`, e.g. repo A spawning a dedicated
-    // worktree agent in repo B) own their own Shared Brief and keep full write tools.
+    // Same-workspace delegated subagents (stamped with `paseo.parent-agent-id` inside the
+    // parent's own workspace) stay read-only (`brief_get` only) so they report back to their
+    // coordinator instead of mutating the Shared Brief.
+    // Agents spawned into a distinct workspace/worktree (even within the same repo or folder)
+    // own that workspace's Shared Brief and receive full write tools.
     const parentAgentId = getParentAgentIdFromLabels(request.labels);
-    let isSameProjectSubagent = Boolean(parentAgentId);
+    let isSameWorkspaceSubagent = Boolean(parentAgentId);
     if (parentAgentId && request.workspaceId) {
       try {
         const [{ entries: allWorkspaces }, { entries: allAgents }] = await Promise.all([
@@ -131,13 +131,9 @@ export default function contribute(server: PluginServerContext) {
         ]);
         const myWs = allWorkspaces.find((w) => w.id === request.workspaceId);
         const parentAgent = allAgents.find((e) => e.agent.id === parentAgentId)?.agent;
-        const parentWs = parentAgent?.workspaceId
-          ? allWorkspaces.find((w) => w.id === parentAgent.workspaceId)
-          : myWs?.parentWorkspaceId
-            ? allWorkspaces.find((w) => w.id === myWs.parentWorkspaceId)
-            : undefined;
-        if (myWs?.projectId && parentWs?.projectId && myWs.projectId !== parentWs.projectId) {
-          isSameProjectSubagent = false;
+        const parentWsId = parentAgent?.workspaceId ?? myWs?.parentWorkspaceId ?? null;
+        if (parentWsId && request.workspaceId !== parentWsId) {
+          isSameWorkspaceSubagent = false;
         }
       } catch {
         // Default conservatively to read-only if lookup fails.
@@ -145,7 +141,7 @@ export default function contribute(server: PluginServerContext) {
     }
 
     const isReadOnlyAgent =
-      isSameProjectSubagent ||
+      isSameWorkspaceSubagent ||
       Boolean(request.title?.startsWith("[Advisor]")) ||
       request.labels["brief/readonly"] === "true";
 

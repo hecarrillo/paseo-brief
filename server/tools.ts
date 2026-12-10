@@ -11,13 +11,9 @@ import {
   computeVerificationSummary,
   decisionProofSchema,
   decisionStatusSchema,
-  entityNodeSchema,
-  entityRelationSchema,
   glossaryEntrySchema,
   grillSessionStatusSchema,
   isScreenshotProof,
-  mapVisualEdgeSchema,
-  mapVisualGroupSchema,
   nodeDeliveryStageSchema,
   nodeStatusSchema,
   projectStageSchema,
@@ -27,13 +23,6 @@ import {
   questionOptionSchema,
   repoInvariantSchema,
   resultCardSchema,
-  sequenceActorSchema,
-  sequenceMessageSchema,
-  stateNodeSchema,
-  stateTransitionSchema,
-  stepVisualItemSchema,
-  tableVisualRowSchema,
-  treeVisualNodeSchema,
   verificationCheckSchema,
   verificationReportStatusSchema,
   verificationStatechartSchema,
@@ -95,34 +84,19 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
 ].join("\n");
 
 /**
- * Flat, provider-safe input schema for structured visuals.
- * Avoids JSON Schema `oneOf` / `anyOf` / `const` emitted by `z.discriminatedUnion`,
- * which strict MCP tool converters (such as Gemini / Antigravity) drop silently.
- * Runtime execution parses through strict `briefVisualSchema` for full validation.
+ * Compact, provider-safe wildcard object schema for nested payloads on MCP tool inputs.
+ * Strict MCP converters (e.g. Gemini / Antigravity) drop tools whose JSON Schema is large
+ * (> ~4 KB) or contains `oneOf` / `anyOf` / `const` / `minItems`.
+ * Tool `execute()` parses every call through the full strict Zod runtime schema.
  */
-const briefVisualInputSchema = z.object({
-  kind: z
-    .enum(["map", "steps", "tree", "table", "sequence", "states", "entities", "mermaid"])
-    .describe("Visual kind: map | steps | tree | table | sequence | states | entities | mermaid"),
-  id: z.string().min(1).optional(),
-  title: z.string().min(1).optional(),
-  caption: z.string().min(1).optional(),
-  groups: z.array(mapVisualGroupSchema).optional().describe("Required for kind=map"),
-  edges: z.array(mapVisualEdgeSchema).optional().describe("Optional edges for kind=map"),
-  steps: z.array(stepVisualItemSchema).optional().describe("Required for kind=steps"),
-  nodes: z.array(treeVisualNodeSchema).optional().describe("Required for kind=tree"),
-  columns: z.array(z.string().min(1)).optional().describe("Required for kind=table (2-5 columns)"),
-  rows: z.array(tableVisualRowSchema).optional().describe("Required for kind=table"),
-  actors: z.array(sequenceActorSchema).optional().describe("Required for kind=sequence (2+ actors)"),
-  messages: z.array(sequenceMessageSchema).optional().describe("Required for kind=sequence"),
-  states: z.array(stateNodeSchema).optional().describe("Required for kind=states (2+ states)"),
-  transitions: z.array(stateTransitionSchema).optional().describe("Required for kind=states"),
-  initial: z.string().min(1).optional().describe("Optional initial state ID for kind=states"),
-  entities: z.array(entityNodeSchema).optional().describe("Required for kind=entities (2+ entities)"),
-  relations: z.array(entityRelationSchema).optional().describe("Optional relations for kind=entities"),
-  source: z.string().min(1).optional().describe("Required Mermaid diagram source for kind=mermaid"),
-  partIds: z.array(z.string().min(1)).optional().describe("Optional linked part IDs for kind=mermaid"),
-});
+const anyRecordSchema = z.record(z.string(), z.unknown());
+
+function formatZodIssues(err: z.ZodError): string {
+  return err.issues
+    .slice(0, 6)
+    .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+    .join("\n- ");
+}
 
 function parseBriefVisualInput(
   raw: unknown,
@@ -429,133 +403,89 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
     },
   });
 
+  const briefUpdateBranchRuntimeSchema = z.object({
+    title: z.string().min(1).optional(),
+    summary: z.string().min(1).optional(),
+    impactSummary: z.string().min(1).optional(),
+    oneLiner: z.string().min(1).max(240).optional(),
+    releaseBlurb: z.string().min(1).max(2400).optional(),
+    stage: projectStageSchema.optional(),
+    grillSession: z
+      .object({
+        status: grillSessionStatusSchema,
+        round: z.number().int().min(1).optional(),
+        goal: z.string().optional(),
+        frontierSummary: z.string().optional(),
+      })
+      .optional(),
+    nonGoals: z.array(z.string()).optional(),
+    results: z.array(resultCardSchema).optional(),
+    verification: z
+      .object({
+        status: verificationReportStatusSchema.optional(),
+        summary: z.string().optional(),
+        checks: z.array(verificationCheckSchema).optional(),
+        tables: z.array(verificationTableSchema).optional(),
+        statecharts: z.array(verificationStatechartSchema).optional(),
+        screenshots: z.array(proofItemSchema).optional(),
+        replaceVerification: z.boolean().optional(),
+      })
+      .optional(),
+    briefId: z.string().optional(),
+    visuals: z.array(anyRecordSchema).optional(),
+    architecture: z
+      .object({
+        summary: z.string().optional(),
+        upsertNodes: z.array(architectureNodeInputSchema).optional(),
+        removeNodeIds: z.array(z.string()).optional(),
+        upsertEdges: z.array(architectureEdgeSchema).optional(),
+        removeEdges: z.array(z.object({ from: z.string(), to: z.string() })).optional(),
+        nodes: z.array(architectureNodeInputSchema).optional(),
+        edges: z.array(architectureEdgeSchema).optional(),
+        replaceArchitecture: z.boolean().optional(),
+      })
+      .optional(),
+    upsertDecisions: z.array(decisionInputSchema).optional(),
+    changeNote: z.string().min(1).optional(),
+    verifyHead: z.boolean().default(false),
+    confirmBranchSwitch: z.boolean().default(false),
+    allowNonGit: z.boolean().default(false),
+  });
+
   const briefUpdateBranch = defineAgentTool({
     name: "brief_update_branch",
     title: "Update Branch Brief",
     description:
-      "Create or update this worktree's Shared Brief and regenerate `.brief/board.html`. Upserts nodes, edges, and decisions. Protects locked decision text, requires proof for `built`, enforces ASD-STE100 limits and ID checks, and only advances lastVerifiedCommit when verifyHead is true (or on initial creation).",
+      "Update this worktree's Shared Brief (architecture, decisions, visuals, verification Report tab). Protects locked decisions and enforces STE limits.",
     input: z.object({
-      title: z.string().min(1).optional().describe("Short title (max 10 words)"),
-      summary: z
-        .string()
-        .min(1)
-        .optional()
-        .describe("What this work is, for a reader who has never seen it. No status. (max 2 sentences, 20 words each)"),
-      impactSummary: z
-        .string()
-        .min(1)
-        .optional()
-        .describe("Short STE summary of user or system impact shown in Brief Inbox (max 2 sentences, 20 words each)"),
-      oneLiner: z
-        .string()
-        .min(1)
-        .max(240)
-        .optional()
-        .describe("One crisp plain-English sentence to tell teammates what you are doing (no file paths or code jargon)."),
-      releaseBlurb: z
-        .string()
-        .min(1)
-        .max(2400)
-        .optional()
-        .describe("Ready-to-paste release blurb selling the feature for teammates (plain language, what users notice, before vs now, and any user action needed; no file paths or code jargon; never claim more than shipped)."),
-      stage: projectStageSchema
-        .optional()
-        .describe("Delivery stage shown in Brief Inbox: planning | building | ready_to_test | done"),
-      grillSession: z
-        .object({
-          status: grillSessionStatusSchema,
-          round: z.number().int().min(1).optional(),
-          goal: z.string().optional(),
-          frontierSummary: z.string().optional(),
-        })
-        .optional()
-        .describe("Track a brief-native grill-me session: active | ready_to_lock | completed"),
-      nonGoals: z.array(z.string()).optional().describe("Out-of-scope items"),
-      results: z
-        .array(resultCardSchema)
-        .optional()
-        .describe("Key result/finding cards (eval scores, bug examples, dry-run metrics) shown prominently on the Brief. Each card supports title, metric, tone (neutral|good|warn|bad), summary, concrete example snippet, and optional nodeId linking to the diagram."),
-      verification: z
-        .object({
-          status: verificationReportStatusSchema
-            .optional()
-            .describe("Overall verdict: unverified | partial | verified | failed"),
-          summary: z
-            .string()
-            .optional()
-            .describe("1-2 sentences on what was tested, where, and outcome."),
-          checks: z
-            .array(verificationCheckSchema)
-            .optional()
-            .describe("Test/validation checks upserted by id (or replaced when replaceVerification is true)."),
-          tables: z
-            .array(verificationTableSchema)
-            .optional()
-            .describe("Result tables (metrics, counts, matrices) for the Report tab."),
-          statecharts: z
-            .array(verificationStatechartSchema)
-            .optional()
-            .describe("Formal or property statecharts (/statechart TLA+/Lean 4 or UI property runs) upserted by id."),
-          screenshots: z
-            .array(proofItemSchema)
-            .optional()
-            .describe("Screenshot proofs (.brief/proofs/*.png) for the Report tab."),
-          replaceVerification: z
-            .boolean()
-            .optional()
-            .describe("Replace entire verification report instead of merging by id."),
-        })
-        .optional()
-        .describe("Isolated Verification Report tab data: checks, statecharts, tables, and screenshots."),
-      briefId: z
-        .string()
-        .optional()
-        .describe("Optional explicit briefId (e.g. 'branch' when taking over an existing workspace brief); omit to target this tab's resolved brief."),
-      visuals: z
-        .array(briefVisualInputSchema)
-        .optional()
-        .describe("Optional structured visuals (max 4) rendered natively or as safe Mermaid. Pick the kind that fits: map (groups/edges) | steps (steps) | tree (nodes) | table (columns/rows) | sequence (actors/messages) | states (states/transitions) | entities (entities/relations) | mermaid (source). Link items to tracked parts with partId."),
-      architecture: z
-        .object({
-          summary: z.string().optional(),
-          upsertNodes: z.array(architectureNodeInputSchema).optional().describe("Nodes to add or update by id (preserves existing proof/files if omitted)"),
-          removeNodeIds: z.array(z.string()).optional().describe("Node IDs to remove"),
-          upsertEdges: z.array(architectureEdgeSchema).optional().describe("Edges to add or update by (from, to)"),
-          removeEdges: z
-            .array(z.object({ from: z.string(), to: z.string() }))
-            .optional()
-            .describe("Edges to remove by (from, to)"),
-          nodes: z.array(architectureNodeInputSchema).optional().describe("Alias for upsertNodes (or full replacement when replaceArchitecture is true)"),
-          edges: z.array(architectureEdgeSchema).optional().describe("Alias for upsertEdges (or full replacement when replaceArchitecture is true)"),
-          replaceArchitecture: z
-            .boolean()
-            .optional()
-            .describe("Set true only when intentionally replacing the entire node/edge list"),
-        })
-        .optional(),
-      upsertDecisions: z
-        .array(decisionInputSchema)
-        .optional()
-        .describe("Decisions to add or update by id. Cannot rewrite locked title/decision/rationale unless unlocked by an answered question."),
-      changeNote: z
-        .string()
-        .min(1)
-        .optional()
-        .describe("Optional short STE summary of what changed in this update (shown in Latest updates)"),
-      verifyHead: z
-        .boolean()
-        .default(false)
-        .describe("Set true ONLY when you verified the full brief against current git HEAD; advances lastVerifiedCommit"),
-      confirmBranchSwitch: z
-        .boolean()
-        .default(false)
-        .describe("Required if git branch changed since the brief was written; archives the old branch brief first"),
-      allowNonGit: z
-        .boolean()
-        .default(false)
-        .describe("Only for non-git directories when the user explicitly requests a directory brief"),
+      title: z.string().min(1).optional(),
+      summary: z.string().min(1).optional().describe("Purpose (max 2 STE sentences)"),
+      impactSummary: z.string().min(1).optional(),
+      oneLiner: z.string().min(1).optional().describe("Plain 1-line teammate update"),
+      releaseBlurb: z.string().min(1).optional().describe("Plain release pitch"),
+      stage: projectStageSchema.optional().describe("planning|building|ready_to_test|done"),
+      grillSession: anyRecordSchema.optional().describe("{status,round?,goal?,frontierSummary?}"),
+      nonGoals: z.array(z.string()).optional(),
+      results: z.array(anyRecordSchema).optional().describe("[{title,summary,metric?,tone?,example?,nodeId?}]"),
+      verification: anyRecordSchema.optional().describe("{status?,summary?,checks?,statecharts?,tables?,screenshots?,replaceVerification?}"),
+      briefId: z.string().optional(),
+      visuals: z.array(anyRecordSchema).optional().describe("[{kind,title?,...}] max 4"),
+      architecture: anyRecordSchema.optional().describe("{summary?,upsertNodes?,removeNodeIds?,upsertEdges?,removeEdges?,replaceArchitecture?}"),
+      upsertDecisions: z.array(anyRecordSchema).optional().describe("[{id,title,decision,rationale?,status?,affectsNodes?,proof?,driftNote?}]"),
+      changeNote: z.string().min(1).optional(),
+      verifyHead: z.boolean().default(false).describe("True only after verifying HEAD"),
+      confirmBranchSwitch: z.boolean().default(false),
+      allowNonGit: z.boolean().default(false),
     }),
-    async execute(input, { agent, paseo, signal }) {
+    async execute(rawInput, { agent, paseo, signal }) {
+      const parsedInput = briefUpdateBranchRuntimeSchema.safeParse(rawInput);
+      if (!parsedInput.success) {
+        return {
+          isError: true,
+          text: `Invalid brief_update_branch input:\n- ${formatZodIssues(parsedInput.error)}`,
+        };
+      }
+      const input = parsedInput.data;
       const { paths, briefId, effectiveOwnerAgentId } = await resolveToolBriefPaths(
         agent,
         paseo,
@@ -1342,48 +1272,55 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
     },
   });
 
+  const briefAskQuestionRuntimeSchema = z.object({
+    id: z.string().min(1).optional(),
+    kind: questionKindSchema.default("decision"),
+    title: z.string().min(1),
+    prompt: z.string().min(1),
+    whyNow: z.string().min(1),
+    affectedDecisionIds: z.array(z.string()).default([]),
+    affectedNodeIds: z.array(z.string()).default([]),
+    options: z.array(questionOptionSchema).min(1),
+    commands: z.array(questionCommandSchema).optional(),
+    cards: z.array(resultCardSchema).optional(),
+    visual: anyRecordSchema.optional(),
+    diagram: z.string().optional(),
+    flagDecisionsNeedsCall: z.boolean().optional(),
+    briefId: z.string().optional(),
+    allowNonGit: z.boolean().default(false),
+  });
+
   const briefAskQuestion = defineAgentTool({
     name: "brief_ask_question",
     title: "Post Waiting-on-User Card",
     description:
-      "Post a self-contained STE card to the Shared Brief WHENEVER you are waiting on the user OR leaving manual follow-up steps/commands — design/schema questions (kind: decision), PR merge/deploy/flag approvals (kind: approval), or manual actions/backfill commands (kind: action). Attach shell commands via commands[] so the user can copy or approve them from Brief Inbox.",
+      "Post a STE card to the Shared Brief when waiting on the user (decision, approval, or action with commands).",
     input: z.object({
-      id: z.string().min(1).optional().describe("Optional new question ID (auto-generated if omitted)"),
-      kind: questionKindSchema
-        .default("decision")
-        .describe("decision (design/schema fork) | approval (PR merge, deploy, flag, sign-off) | action (manual step or runnable command needed from user)"),
-      title: z.string().min(1).describe("Short headline (max 10 words)"),
-      prompt: z.string().min(1).describe("Self-contained STE question or approval request (max 3 sentences, 20 words each)"),
-      whyNow: z.string().min(1).describe("What triggered this or what is blocked (max 2 sentences, 20 words each)"),
-      affectedDecisionIds: z.array(z.string()).default([]).describe("Existing decision IDs affected by this card"),
-      affectedNodeIds: z.array(z.string()).default([]).describe("Existing diagram node IDs affected by this card"),
-      options: z.array(questionOptionSchema).min(1).describe("Concrete options with STE summaries, impacts, and one recommended choice"),
-      commands: z
-        .array(questionCommandSchema)
-        .optional()
-        .describe("Optional runnable shell commands for kind=action or kind=approval (e.g. backfill, migration, deploy). Rendered as copyable code blocks."),
-      cards: z
-        .array(resultCardSchema)
-        .optional()
-        .describe("Optional findings/results/example cards shown right inside this prompt so the user sees concrete numbers, bugs, and examples without opening external files. Each card can link to a diagram nodeId."),
-      visual: briefVisualInputSchema
-        .optional()
-        .describe("Optional structured visual rendered directly inside this prompt. Pick the right kind: table (columns/rows) | steps (steps) | tree (nodes) | map (groups/edges) | sequence (actors/messages) | states (states/transitions) | entities (entities/relations) | mermaid (source)."),
-      diagram: z
-        .string()
-        .optional()
-        .describe("Legacy Mermaid diagram string (prefer structured `visual` instead)."),
-      flagDecisionsNeedsCall: z
-        .boolean()
-        .optional()
-        .describe("Mark affected decisions as needs_call until resolved (defaults to true for kind=decision, false for approval/action)"),
-      briefId: z
-        .string()
-        .optional()
-        .describe("Optional explicit briefId (e.g. 'branch'); omit to target this tab's resolved brief."),
+      id: z.string().min(1).optional(),
+      kind: questionKindSchema.default("decision").describe("decision|approval|action"),
+      title: z.string().min(1),
+      prompt: z.string().min(1),
+      whyNow: z.string().min(1),
+      affectedDecisionIds: z.array(z.string()).default([]),
+      affectedNodeIds: z.array(z.string()).default([]),
+      options: z.array(questionOptionSchema).describe("[{id,label,summary,impact?,recommended?}]"),
+      commands: z.array(questionCommandSchema).optional().describe("[{label,command}]"),
+      cards: z.array(anyRecordSchema).optional().describe("[{title,summary,metric?,tone?,example?,nodeId?}]"),
+      visual: anyRecordSchema.optional().describe("{kind,title?,...}"),
+      diagram: z.string().optional(),
+      flagDecisionsNeedsCall: z.boolean().optional(),
+      briefId: z.string().optional(),
       allowNonGit: z.boolean().default(false),
     }),
-    async execute(input, { agent, paseo, signal }) {
+    async execute(rawInput, { agent, paseo, signal }) {
+      const parsedInput = briefAskQuestionRuntimeSchema.safeParse(rawInput);
+      if (!parsedInput.success) {
+        return {
+          isError: true,
+          text: `Invalid brief_ask_question input:\n- ${formatZodIssues(parsedInput.error)}`,
+        };
+      }
+      const input = parsedInput.data;
       const { paths, briefId, effectiveOwnerAgentId } = await resolveToolBriefPaths(
         agent,
         paseo,
@@ -1681,25 +1618,41 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
     },
   });
 
+  const briefUpdateRepoBaselineRuntimeSchema = z.object({
+    summary: z.string().min(1).optional(),
+    architecture: z
+      .object({
+        summary: z.string().optional(),
+        nodes: z.array(architectureNodeSchema).optional(),
+        edges: z.array(architectureEdgeSchema).optional(),
+      })
+      .optional(),
+    invariants: z.array(repoInvariantSchema).optional(),
+    glossary: z.array(glossaryEntrySchema).optional(),
+    allowNonGit: z.boolean().default(false),
+  });
+
   const briefUpdateRepoBaseline = defineAgentTool({
     name: "brief_update_repo_baseline",
     title: "Update Repo Architecture Baseline",
     description:
-      "Create or update the shared repo baseline (`<main-repo>/.brief/repo.json`), inherited by every worktree of this repo. Enforces STE limits and ID checks.",
+      "Update the shared repo baseline (`<main-repo>/.brief/repo.json`) inherited by every worktree.",
     input: z.object({
       summary: z.string().min(1).optional(),
-      architecture: z
-        .object({
-          summary: z.string().optional(),
-          nodes: z.array(architectureNodeSchema).optional(),
-          edges: z.array(architectureEdgeSchema).optional(),
-        })
-        .optional(),
-      invariants: z.array(repoInvariantSchema).optional(),
-      glossary: z.array(glossaryEntrySchema).optional(),
+      architecture: anyRecordSchema.optional().describe("{summary?,nodes?,edges?}"),
+      invariants: z.array(anyRecordSchema).optional().describe("[{id,title,detail}]"),
+      glossary: z.array(anyRecordSchema).optional().describe("[{term,meaning}]"),
       allowNonGit: z.boolean().default(false),
     }),
-    async execute(input, { agent, paseo, signal }) {
+    async execute(rawInput, { agent, paseo, signal }) {
+      const parsedInput = briefUpdateRepoBaselineRuntimeSchema.safeParse(rawInput);
+      if (!parsedInput.success) {
+        return {
+          isError: true,
+          text: `Invalid brief_update_repo_baseline input:\n- ${formatZodIssues(parsedInput.error)}`,
+        };
+      }
+      const input = parsedInput.data;
       const { paths } = await resolveToolBriefPaths(agent, paseo, signal);
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
