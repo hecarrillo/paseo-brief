@@ -820,6 +820,63 @@ function BriefPanelCore({
                 />
               ) : null}
             </View>
+            {availableBriefs.filter((b) => b.briefId !== activeBriefId && b.updatedAt).length > 0 ? (
+              <SurfaceCard theme={theme}>
+                <Text
+                  style={{
+                    fontSize: TYPE.meta,
+                    fontWeight: "600",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  Existing briefs in this worktree
+                </Text>
+                {availableBriefs
+                  .filter((b) => b.briefId !== activeBriefId && b.updatedAt)
+                  .map((item) => {
+                    const waiting = item.openQuestions + (item.grillReadyToLock ? 1 : 0);
+                    return (
+                      <Pressable
+                        key={item.briefId}
+                        accessibilityRole="button"
+                        onPress={() => setTabState({ ...tabState, briefId: item.briefId })}
+                        style={({ pressed }) => ({
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: SPACE.sm,
+                          paddingVertical: SPACE.xs,
+                          opacity: pressed ? 0.75 : 1,
+                        })}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text
+                            style={{
+                              fontSize: TYPE.body,
+                              fontWeight: "600",
+                              color: theme.colors.foreground,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {item.title}
+                          </Text>
+                          <Text
+                            style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
+                            numberOfLines={1}
+                          >
+                            {item.ownerAgentTitle || item.briefId}
+                            {item.completionPercent !== null ? ` · ${item.completionPercent}%` : ""}
+                            {waiting > 0 ? ` · ${waiting} waiting` : ""}
+                          </Text>
+                        </View>
+                        <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent, fontWeight: "500" }}>
+                          Open
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+              </SurfaceCard>
+            ) : null}
             {grillPromptOpen ? (
               <SurfaceCard theme={theme}>
                 <TextInput

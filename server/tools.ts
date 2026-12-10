@@ -11,9 +11,13 @@ import {
   computeVerificationSummary,
   decisionProofSchema,
   decisionStatusSchema,
+  entityNodeSchema,
+  entityRelationSchema,
   glossaryEntrySchema,
   grillSessionStatusSchema,
   isScreenshotProof,
+  mapVisualEdgeSchema,
+  mapVisualGroupSchema,
   nodeDeliveryStageSchema,
   nodeStatusSchema,
   projectStageSchema,
@@ -23,6 +27,13 @@ import {
   questionOptionSchema,
   repoInvariantSchema,
   resultCardSchema,
+  sequenceActorSchema,
+  sequenceMessageSchema,
+  stateNodeSchema,
+  stateTransitionSchema,
+  stepVisualItemSchema,
+  tableVisualRowSchema,
+  treeVisualNodeSchema,
   verificationCheckSchema,
   verificationReportStatusSchema,
   verificationStatechartSchema,
@@ -31,6 +42,7 @@ import {
   type ArchitectureNode,
   type BranchBrief,
   type BriefUpdateKind,
+  type BriefVisual,
   type Decision,
   type DecisionHistoryEntry,
   type GrillSession,
@@ -81,6 +93,51 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- If the user answers an open question in chat or the fork disappears, call `brief_close_question` so the card closes.",
   `- ASD-STE100 standard (enforced by tools): active voice, simple tenses, one idea per sentence, max ${STE_LIMITS.maxSentenceWords} words per sentence, max ${STE_LIMITS.maxNodeRoleWords} words per part role, max ${STE_LIMITS.maxSummarySentences} sentences for summary/decision, max ${STE_LIMITS.maxNodes} parts, no invented shorthand labels.`,
 ].join("\n");
+
+/**
+ * Flat, provider-safe input schema for structured visuals.
+ * Avoids JSON Schema `oneOf` / `anyOf` / `const` emitted by `z.discriminatedUnion`,
+ * which strict MCP tool converters (such as Gemini / Antigravity) drop silently.
+ * Runtime execution parses through strict `briefVisualSchema` for full validation.
+ */
+const briefVisualInputSchema = z.object({
+  kind: z
+    .enum(["map", "steps", "tree", "table", "sequence", "states", "entities", "mermaid"])
+    .describe("Visual kind: map | steps | tree | table | sequence | states | entities | mermaid"),
+  id: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  caption: z.string().min(1).optional(),
+  groups: z.array(mapVisualGroupSchema).optional().describe("Required for kind=map"),
+  edges: z.array(mapVisualEdgeSchema).optional().describe("Optional edges for kind=map"),
+  steps: z.array(stepVisualItemSchema).optional().describe("Required for kind=steps"),
+  nodes: z.array(treeVisualNodeSchema).optional().describe("Required for kind=tree"),
+  columns: z.array(z.string().min(1)).optional().describe("Required for kind=table (2-5 columns)"),
+  rows: z.array(tableVisualRowSchema).optional().describe("Required for kind=table"),
+  actors: z.array(sequenceActorSchema).optional().describe("Required for kind=sequence (2+ actors)"),
+  messages: z.array(sequenceMessageSchema).optional().describe("Required for kind=sequence"),
+  states: z.array(stateNodeSchema).optional().describe("Required for kind=states (2+ states)"),
+  transitions: z.array(stateTransitionSchema).optional().describe("Required for kind=states"),
+  initial: z.string().min(1).optional().describe("Optional initial state ID for kind=states"),
+  entities: z.array(entityNodeSchema).optional().describe("Required for kind=entities (2+ entities)"),
+  relations: z.array(entityRelationSchema).optional().describe("Optional relations for kind=entities"),
+  source: z.string().min(1).optional().describe("Required Mermaid diagram source for kind=mermaid"),
+  partIds: z.array(z.string().min(1)).optional().describe("Optional linked part IDs for kind=mermaid"),
+});
+
+function parseBriefVisualInput(
+  raw: unknown,
+  label: string,
+): { ok: true; value: BriefVisual } | { ok: false; error: string } {
+  const parsed = briefVisualSchema.safeParse(raw);
+  if (parsed.success) {
+    return { ok: true, value: parsed.data };
+  }
+  const issues = parsed.error.issues
+    .slice(0, 4)
+    .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+    .join("; ");
+  return { ok: false, error: `${label} is invalid (${issues}).` };
+}
 
 const architectureNodeInputSchema = z.object({
   id: z.string().min(1),
@@ -422,46 +479,42 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .object({
           status: verificationReportStatusSchema
             .optional()
-            .describe("Overall verification verdict: unverified | partial | verified | failed"),
+            .describe("Overall verdict: unverified | partial | verified | failed"),
           summary: z
             .string()
             .optional()
-            .describe("1-2 sentences stating what was tested, in which environment, and the outcome."),
-          upsertChecks: z
-            .array(verificationCheckSchema)
-            .optional()
-            .describe("Structured test/validation checks to add or update by id (shown in the isolated Report tab table)."),
+            .describe("1-2 sentences on what was tested, where, and outcome."),
           checks: z
             .array(verificationCheckSchema)
             .optional()
-            .describe("Alias for upsertChecks (or full replacement when replaceVerification is true)."),
+            .describe("Test/validation checks upserted by id (or replaced when replaceVerification is true)."),
           tables: z
             .array(verificationTableSchema)
             .optional()
-            .describe("Structured result tables (before/after metrics, migration counts, test matrices) shown in the Report tab."),
-          upsertStatecharts: z
-            .array(verificationStatechartSchema)
-            .optional()
-            .describe("Formal or behavioral statecharts (/statechart TLA+ chart.mmd, Lean 4 lemmas.mmd/proof.mmd, or property-based UI exploration) merged by id and rendered in the Report tab."),
+            .describe("Result tables (metrics, counts, matrices) for the Report tab."),
           statecharts: z
             .array(verificationStatechartSchema)
             .optional()
-            .describe("Alias for upsertStatecharts (or full replacement when replaceVerification is true)."),
+            .describe("Formal or property statecharts (/statechart TLA+/Lean 4 or UI property runs) upserted by id."),
           screenshots: z
             .array(proofItemSchema)
             .optional()
-            .describe("Screenshot proof items (`.brief/proofs/*.png`) shown in the Report tab gallery."),
+            .describe("Screenshot proofs (.brief/proofs/*.png) for the Report tab."),
           replaceVerification: z
             .boolean()
             .optional()
-            .describe("Set true to replace the entire verification report instead of merging checks by id."),
+            .describe("Replace entire verification report instead of merging by id."),
         })
         .optional()
-        .describe("Isolated Verification Report tab data: structured test checks, result tables, and screenshots proving the implementation works."),
-      visuals: z
-        .array(briefVisualSchema)
+        .describe("Isolated Verification Report tab data: checks, statecharts, tables, and screenshots."),
+      briefId: z
+        .string()
         .optional()
-        .describe("Optional structured visuals (max 4) rendered natively or as safe Mermaid. Pick the kind that fits: map (components exchanging data; not linear chains) | steps (rollout/migration/pipeline/UI journey) | tree (root-cause/breakdown) | table (comparison/fields) | sequence (calls over time) | states (state machine) | entities (data model) | mermaid (allowlisted escape hatch). Link items to tracked parts with partId."),
+        .describe("Optional explicit briefId (e.g. 'branch' when taking over an existing workspace brief); omit to target this tab's resolved brief."),
+      visuals: z
+        .array(briefVisualInputSchema)
+        .optional()
+        .describe("Optional structured visuals (max 4) rendered natively or as safe Mermaid. Pick the kind that fits: map (groups/edges) | steps (steps) | tree (nodes) | table (columns/rows) | sequence (actors/messages) | states (states/transitions) | entities (entities/relations) | mermaid (source). Link items to tracked parts with partId."),
       architecture: z
         .object({
           summary: z.string().optional(),
@@ -507,6 +560,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         agent,
         paseo,
         signal,
+        input.briefId,
       );
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
@@ -760,10 +814,22 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             ...validateResultCards("results", input.results, new Set(nodes.map((n) => n.id)), 12),
           );
         }
-        if (input.visuals && input.visuals.length > 0) {
-          validationErrors.push(
-            ...validateVisuals(input.visuals, new Set(nodes.map((n) => n.id))),
-          );
+        let parsedVisuals: BriefVisual[] | undefined;
+        if (input.visuals) {
+          parsedVisuals = [];
+          for (let i = 0; i < input.visuals.length; i += 1) {
+            const res = parseBriefVisualInput(input.visuals[i], `visuals[${i}]`);
+            if (res.ok) {
+              parsedVisuals.push(res.value);
+            } else {
+              validationErrors.push(res.error);
+            }
+          }
+          if (parsedVisuals.length > 0) {
+            validationErrors.push(
+              ...validateVisuals(parsedVisuals, new Set(nodes.map((n) => n.id))),
+            );
+          }
         }
 
         if (validationErrors.length > 0) {
@@ -802,7 +868,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           const vIn = input.verification;
           const prevV = vIn.replaceVerification ? undefined : existing?.verification;
           const mergedChecks = [...(prevV?.checks ?? [])];
-          const incomingChecks = vIn.upsertChecks ?? vIn.checks ?? [];
+          const incomingChecks = vIn.checks ?? [];
           if (vIn.replaceVerification) {
             mergedChecks.length = 0;
           }
@@ -817,7 +883,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             }
           }
           const mergedStatecharts = [...(prevV?.statecharts ?? [])];
-          const incomingStatecharts = vIn.upsertStatecharts ?? vIn.statecharts ?? [];
+          const incomingStatecharts = vIn.statecharts ?? [];
           if (vIn.replaceVerification) {
             mergedStatecharts.length = 0;
           }
@@ -961,7 +1027,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           nonGoals: input.nonGoals ?? existing?.nonGoals ?? [],
           results: input.results ?? existing?.results ?? [],
           verification: nextVerification,
-          visuals: input.visuals ?? existing?.visuals,
+          visuals: parsedVisuals ?? existing?.visuals,
           architecture: {
             summary: input.architecture?.summary ?? existing?.architecture.summary,
             nodes,
@@ -1098,7 +1164,10 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
       affectsNodes: z.array(z.string()).optional(),
       proof: z.array(decisionProofSchema).optional(),
       appendProof: z.array(decisionProofSchema).optional(),
-      driftNote: z.string().nullable().optional(),
+      driftNote: z
+        .string()
+        .optional()
+        .describe("Optional drift note; pass empty string to clear an existing drift note."),
     }),
     async execute(input, { agent, paseo, signal }) {
       const { paths, briefId } = await resolveToolBriefPaths(agent, paseo, signal);
@@ -1186,11 +1255,11 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             affectsNodes: input.affectsNodes ?? prev.affectsNodes,
             proof: nextProof,
             driftNote:
-              input.driftNote === null
-                ? undefined
-                : input.driftNote !== undefined
-                  ? input.driftNote
-                  : prev.driftNote,
+              input.driftNote === undefined
+                ? prev.driftNote
+                : input.driftNote.trim()
+                  ? input.driftNote.trim()
+                  : undefined,
             history: [...prev.history],
             updatedAt: now,
             updatedByAgentId: agent.id,
@@ -1297,9 +1366,9 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .array(resultCardSchema)
         .optional()
         .describe("Optional findings/results/example cards shown right inside this prompt so the user sees concrete numbers, bugs, and examples without opening external files. Each card can link to a diagram nodeId."),
-      visual: briefVisualSchema
+      visual: briefVisualInputSchema
         .optional()
-        .describe("Optional structured visual rendered directly inside this prompt. Pick the right kind: table (option comparison) | steps (rollout/journey) | tree (root-cause) | map (component data flow) | sequence (calls over time) | states (state machine) | entities (data model) | mermaid (allowlisted escape hatch)."),
+        .describe("Optional structured visual rendered directly inside this prompt. Pick the right kind: table (columns/rows) | steps (steps) | tree (nodes) | map (groups/edges) | sequence (actors/messages) | states (states/transitions) | entities (entities/relations) | mermaid (source)."),
       diagram: z
         .string()
         .optional()
@@ -1308,6 +1377,10 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         .boolean()
         .optional()
         .describe("Mark affected decisions as needs_call until resolved (defaults to true for kind=decision, false for approval/action)"),
+      briefId: z
+        .string()
+        .optional()
+        .describe("Optional explicit briefId (e.g. 'branch'); omit to target this tab's resolved brief."),
       allowNonGit: z.boolean().default(false),
     }),
     async execute(input, { agent, paseo, signal }) {
@@ -1315,6 +1388,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         agent,
         paseo,
         signal,
+        input.briefId,
       );
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
@@ -1367,6 +1441,15 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         const shouldFlagDecisions =
           input.flagDecisionsNeedsCall ?? kind === "decision";
 
+        let parsedVisual: BriefVisual | undefined;
+        if (input.visual !== undefined) {
+          const parsed = parseBriefVisualInput(input.visual, "visual");
+          if (!parsed.ok) {
+            return { error: `Question validation failed:\n- ${parsed.error}` };
+          }
+          parsedVisual = parsed.value;
+        }
+
         const question: OpenQuestion = {
           id: questionId,
           kind,
@@ -1378,7 +1461,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           options: input.options,
           commands: input.commands ?? [],
           cards: input.cards ?? [],
-          visual: input.visual,
+          visual: parsedVisual,
           diagram: input.diagram?.trim() ? sanitizeMermaidSource(input.diagram) : undefined,
           status: "open",
           askedByAgentId: agent.id,
@@ -1617,11 +1700,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
       allowNonGit: z.boolean().default(false),
     }),
     async execute(input, { agent, paseo, signal }) {
-      const { paths, briefId, effectiveOwnerAgentId } = await resolveToolBriefPaths(
-        agent,
-        paseo,
-        signal,
-      );
+      const { paths } = await resolveToolBriefPaths(agent, paseo, signal);
       if (!paths.isGitRepo && !input.allowNonGit) {
         return {
           isError: true,

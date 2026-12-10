@@ -15,7 +15,8 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify:schemas": "npx tsx scripts/verify-tool-schemas.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "^0.19.1",
