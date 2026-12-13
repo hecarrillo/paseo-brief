@@ -77,6 +77,8 @@ type WaitingEntry =
       kindLabel: string;
       kindColor: string;
       age: string;
+      timestampMs: number;
+      timestampIso: string;
       item: InboxQuestionItem;
     }
   | {
@@ -90,6 +92,8 @@ type WaitingEntry =
       kindLabel: string;
       kindColor: string;
       age: string;
+      timestampMs: number;
+      timestampIso: string;
       item: InboxReadyGrill;
     }
   | {
@@ -103,6 +107,8 @@ type WaitingEntry =
       kindLabel: string;
       kindColor: string;
       age: string;
+      timestampMs: number;
+      timestampIso: string;
       item: InboxPendingDecision;
     };
 
@@ -114,7 +120,15 @@ interface WaitingGroup {
   repoBranch: string;
   agentId: string | null;
   project: InboxProjectItem | null;
+  latestTimestampMs: number;
+  latestAge: string;
   entries: WaitingEntry[];
+}
+
+function parseTimestampMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 interface ProjectQueueState {
@@ -178,6 +192,7 @@ export function BriefInboxScreen({
   const [segment, setSegment] = useState<InboxSegment>("waiting");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [compactShowPartsKey, setCompactShowPartsKey] = useState<string | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [queuesByGroup, setQueuesByGroup] = useState<Record<string, ProjectQueueState>>({});
   const [sendingAll, setSendingAll] = useState(false);
   const [askTurns, setAskTurns] = useState<AskTurn[]>([]);
@@ -486,7 +501,6 @@ export function BriefInboxScreen({
 
   const { groups, allEntries } = useMemo(() => {
     const groupMap = new Map<string, WaitingGroup>();
-    const flat: WaitingEntry[] = [];
 
     const projectByKey = new Map<string, InboxProjectItem>();
     for (const p of data?.projects ?? []) {
@@ -513,11 +527,20 @@ export function BriefInboxScreen({
           repoBranch: `${repoName}/${branchName}`,
           agentId: agentId ?? proj?.primaryAgentId ?? null,
           project: proj ?? null,
+          latestTimestampMs: 0,
+          latestAge: "",
           entries: [],
         };
         groupMap.set(gk, g);
       }
       return g;
+    };
+
+    const recordGroupTimestamp = (g: WaitingGroup, tsMs: number, tsIso: string) => {
+      if (tsMs > g.latestTimestampMs) {
+        g.latestTimestampMs = tsMs;
+        g.latestAge = formatShortTime(tsIso);
+      }
     };
 
     for (const grill of data?.readyGrills ?? []) {
@@ -529,6 +552,8 @@ export function BriefInboxScreen({
         grill.branchName,
         grill.agentId,
       );
+      const tsIso = grill.grill.startedAt;
+      const tsMs = parseTimestampMs(tsIso);
       const entry: WaitingEntry = {
         key: `grill:${g.groupKey}`,
         groupKey: g.groupKey,
@@ -539,11 +564,13 @@ export function BriefInboxScreen({
         subtitle: `Round ${grill.grill.round} · ${grill.settledDecisionsCount} decisions`,
         kindLabel: "Lock plan",
         kindColor: theme.colors.statusSuccess,
-        age: formatShortTime(grill.grill.startedAt),
+        age: formatShortTime(tsIso),
+        timestampMs: tsMs,
+        timestampIso: tsIso,
         item: grill,
       };
       g.entries.push(entry);
-      flat.push(entry);
+      recordGroupTimestamp(g, tsMs, tsIso);
     }
 
     const seenQuestions = new Set<string>();
@@ -563,6 +590,8 @@ export function BriefInboxScreen({
         q.branchName,
         q.agentId,
       );
+      const tsIso = q.question.askedAt;
+      const tsMs = parseTimestampMs(tsIso);
       const entry: WaitingEntry = {
         key: `q:${g.groupKey}:${q.question.id}`,
         groupKey: g.groupKey,
@@ -579,11 +608,13 @@ export function BriefInboxScreen({
           q.question.deliveryStatus === "failed"
             ? theme.colors.statusDanger
             : questionKindColor(q.question.kind, theme),
-        age: formatShortTime(q.question.askedAt),
+        age: formatShortTime(tsIso),
+        timestampMs: tsMs,
+        timestampIso: tsIso,
         item: q,
       };
       g.entries.push(entry);
-      flat.push(entry);
+      recordGroupTimestamp(g, tsMs, tsIso);
     }
 
     for (const d of data?.pendingDecisions ?? []) {
@@ -595,6 +626,8 @@ export function BriefInboxScreen({
         d.branchName,
         d.agentId,
       );
+      const tsIso = d.decision.updatedAt;
+      const tsMs = parseTimestampMs(tsIso);
       const entry: WaitingEntry = {
         key: `d:${g.groupKey}:${d.decision.id}`,
         groupKey: g.groupKey,
@@ -605,14 +638,26 @@ export function BriefInboxScreen({
         subtitle: d.decision.driftNote || d.decision.decision,
         kindLabel: "Needs call",
         kindColor: theme.colors.statusDanger,
-        age: formatShortTime(d.decision.updatedAt),
+        age: formatShortTime(tsIso),
+        timestampMs: tsMs,
+        timestampIso: tsIso,
         item: d,
       };
       g.entries.push(entry);
-      flat.push(entry);
+      recordGroupTimestamp(g, tsMs, tsIso);
     }
 
-    return { groups: [...groupMap.values()], allEntries: flat };
+    // Order project/grilling sessions by most recent activity first while preserving
+    // natural question order (Q1, Q2, ...) inside each session.
+    const sortedGroups = [...groupMap.values()].sort((a, b) => {
+      if (b.latestTimestampMs !== a.latestTimestampMs) {
+        return b.latestTimestampMs - a.latestTimestampMs;
+      }
+      return a.projectTitle.localeCompare(b.projectTitle);
+    });
+
+    const flat = sortedGroups.flatMap((g) => g.entries);
+    return { groups: sortedGroups, allEntries: flat };
   }, [data, theme]);
 
   // Keep a valid item selected on wide master-detail view.
@@ -719,6 +764,28 @@ export function BriefInboxScreen({
   if (inboxQuery.isLoading && !data) {
     return <Loading />;
   }
+
+  const toggleGroupCollapsed = (groupKey: string) => {
+    setCollapsedGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  };
+
+  const allGroupsCollapsed =
+    groups.length > 0 && groups.every((g) => Boolean(collapsedGroups[g.groupKey]));
+
+  const toggleAllGroupsCollapsed = () => {
+    if (allGroupsCollapsed) {
+      setCollapsedGroups({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const g of groups) {
+        next[g.groupKey] = true;
+      }
+      setCollapsedGroups(next);
+    }
+  };
 
   const isMasterDetail = !layout.compact && screenWidth >= 820;
   const selectedEntry = allEntries.find((e) => e.key === selectedKey) ?? null;
@@ -1265,10 +1332,36 @@ export function BriefInboxScreen({
             >
               <ScrollView
                 style={{ flex: 1 }}
-                contentContainerStyle={{ padding: SPACE.md, gap: SPACE.lg, paddingBottom: 40 }}
+                contentContainerStyle={{ padding: SPACE.md, gap: SPACE.md, paddingBottom: 40 }}
               >
+                {groups.length > 1 ? (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingHorizontal: SPACE.xs,
+                    }}
+                  >
+                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                      {groups.length} sessions · Newest first
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={toggleAllGroupsCollapsed}
+                      style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+                    >
+                      <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
+                        {allGroupsCollapsed ? "Expand all" : "Compact all"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+
                 {groups.map((group) => {
                   const qCount = projectQueueCount(queuesByGroup[group.groupKey]);
+                  const isCollapsed = Boolean(collapsedGroups[group.groupKey]);
+                  const hasSelected = selectedEntry?.groupKey === group.groupKey;
                   return (
                     <View key={group.groupKey} style={{ gap: SPACE.xs }}>
                       <View
@@ -1277,23 +1370,65 @@ export function BriefInboxScreen({
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: SPACE.sm,
-                          paddingHorizontal: SPACE.xs,
+                          paddingHorizontal: isCollapsed ? SPACE.sm : SPACE.xs,
+                          paddingVertical: isCollapsed ? SPACE.sm : 2,
+                          borderRadius: RADIUS.sm,
+                          backgroundColor: isCollapsed ? theme.colors.surface1 : "transparent",
+                          borderWidth: isCollapsed && hasSelected ? 1.5 : 0,
+                          borderColor:
+                            isCollapsed && hasSelected ? theme.colors.accent : "transparent",
                         }}
                       >
-                        <Text
-                          style={{
-                            fontSize: TYPE.meta,
-                            fontWeight: "600",
-                            color: theme.colors.foregroundMuted,
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded: !isCollapsed }}
+                          onPress={() => toggleGroupCollapsed(group.groupKey)}
+                          style={({ pressed }) => ({
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
                             flex: 1,
-                          }}
-                          numberOfLines={1}
+                            minWidth: 0,
+                            opacity: pressed ? 0.72 : 1,
+                          })}
                         >
-                          {group.projectTitle}
-                        </Text>
+                          <Icon
+                            name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                            size={13}
+                            color={
+                              isCollapsed && hasSelected
+                                ? theme.colors.accent
+                                : theme.colors.foregroundMuted
+                            }
+                          />
+                          <Text
+                            style={{
+                              fontSize: TYPE.meta,
+                              fontWeight: "600",
+                              color: isCollapsed
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                              flexShrink: 1,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {group.projectTitle}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: TYPE.meta,
+                              color: theme.colors.foregroundMuted,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {group.entries.length}
+                            {isCollapsed && group.latestAge ? ` · ${group.latestAge}` : ""}
+                          </Text>
+                        </Pressable>
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => queueRecommendedForGroup(group)}
+                          style={({ pressed }) => ({ flexShrink: 0, opacity: pressed ? 0.72 : 1 })}
                         >
                           <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
                             {qCount > 0 ? `Queued (${qCount})` : "Queue rec."}
@@ -1301,68 +1436,70 @@ export function BriefInboxScreen({
                         </Pressable>
                       </View>
 
-                      {group.entries.map((entry) => {
-                        const isSelected = entry.key === selectedEntry?.key;
-                        const groupQ = queuesByGroup[entry.groupKey];
-                        const isQueued =
-                          entry.type === "question"
-                            ? Boolean(groupQ?.questions[entry.item.question.id])
-                            : entry.type === "decision"
-                              ? Boolean(groupQ?.decisions[entry.item.decision.id])
-                              : false;
+                      {!isCollapsed
+                        ? group.entries.map((entry) => {
+                            const isSelected = entry.key === selectedEntry?.key;
+                            const groupQ = queuesByGroup[entry.groupKey];
+                            const isQueued =
+                              entry.type === "question"
+                                ? Boolean(groupQ?.questions[entry.item.question.id])
+                                : entry.type === "decision"
+                                  ? Boolean(groupQ?.decisions[entry.item.decision.id])
+                                  : false;
 
-                        return (
-                          <Pressable
-                            key={entry.key}
-                            accessibilityRole="button"
-                            onPress={() => setSelectedKey(entry.key)}
-                            style={({ pressed }) => ({
-                              padding: SPACE.sm,
-                              borderRadius: RADIUS.sm,
-                              backgroundColor: isSelected ? theme.colors.surface1 : "transparent",
-                              borderWidth: isSelected ? 1.5 : 0,
-                              borderColor: isSelected ? theme.colors.accent : "transparent",
-                              gap: 4,
-                              opacity: pressed ? 0.8 : 1,
-                            })}
-                          >
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: SPACE.xs,
-                              }}
-                            >
-                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                                <StatusDot color={isQueued ? theme.colors.accent : entry.kindColor} />
-                                <Text
+                            return (
+                              <Pressable
+                                key={entry.key}
+                                accessibilityRole="button"
+                                onPress={() => setSelectedKey(entry.key)}
+                                style={({ pressed }) => ({
+                                  padding: SPACE.sm,
+                                  borderRadius: RADIUS.sm,
+                                  backgroundColor: isSelected ? theme.colors.surface1 : "transparent",
+                                  borderWidth: isSelected ? 1.5 : 0,
+                                  borderColor: isSelected ? theme.colors.accent : "transparent",
+                                  gap: 4,
+                                  opacity: pressed ? 0.8 : 1,
+                                })}
+                              >
+                                <View
                                   style={{
-                                    fontSize: TYPE.meta,
-                                    color: isQueued ? theme.colors.accent : entry.kindColor,
-                                    fontWeight: "600",
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: SPACE.xs,
                                   }}
                                 >
-                                  {isQueued ? "Queued" : entry.kindLabel}
+                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                    <StatusDot color={isQueued ? theme.colors.accent : entry.kindColor} />
+                                    <Text
+                                      style={{
+                                        fontSize: TYPE.meta,
+                                        color: isQueued ? theme.colors.accent : entry.kindColor,
+                                        fontWeight: "600",
+                                      }}
+                                    >
+                                      {isQueued ? "Queued" : entry.kindLabel}
+                                    </Text>
+                                  </View>
+                                  <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                                    {entry.age}
+                                  </Text>
+                                </View>
+                                <Text
+                                  style={{
+                                    fontSize: TYPE.body,
+                                    fontWeight: "600",
+                                    color: theme.colors.foreground,
+                                  }}
+                                  numberOfLines={2}
+                                >
+                                  {entry.title}
                                 </Text>
-                              </View>
-                              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-                                {entry.age}
-                              </Text>
-                            </View>
-                            <Text
-                              style={{
-                                fontSize: TYPE.body,
-                                fontWeight: "600",
-                                color: theme.colors.foreground,
-                              }}
-                              numberOfLines={2}
-                            >
-                              {entry.title}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
+                              </Pressable>
+                            );
+                          })
+                        : null}
                     </View>
                   );
                 })}
@@ -1387,78 +1524,146 @@ export function BriefInboxScreen({
           /* Compact single-list view with inline expandable detail */
           <ScrollView
             style={{ flex: 1 }}
-            contentContainerStyle={{ padding: SPACE.lg, gap: SPACE.lg, paddingBottom: 48 }}
+            contentContainerStyle={{ padding: SPACE.lg, gap: SPACE.md, paddingBottom: 48 }}
           >
-            {groups.map((group) => (
-              <View key={group.groupKey} style={{ gap: SPACE.sm }}>
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: SPACE.sm,
-                  }}
+            {groups.length > 1 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                  {groups.length} sessions · Newest first
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={toggleAllGroupsCollapsed}
+                  style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
                 >
-                  <Text
-                    style={{
-                      fontSize: TYPE.meta,
-                      fontWeight: "600",
-                      color: theme.colors.foregroundMuted,
-                      flex: 1,
-                    }}
-                    numberOfLines={1}
-                  >
-                    {group.projectTitle} · {group.repoBranch}
+                  <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
+                    {allGroupsCollapsed ? "Expand all" : "Compact all"}
                   </Text>
-                  <Pressable onPress={() => queueRecommendedForGroup(group)}>
-                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
-                      Queue rec.
-                    </Text>
-                  </Pressable>
-                </View>
-
-                {group.entries.map((entry) => {
-                  const open = selectedKey === entry.key;
-                  return (
-                    <View key={entry.key} style={{ gap: SPACE.sm }}>
-                      <Pressable
-                        onPress={() => setSelectedKey(open ? null : entry.key)}
-                        style={{ paddingVertical: SPACE.sm, gap: 4 }}
-                      >
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: SPACE.sm,
-                          }}
-                        >
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                            <StatusDot color={entry.kindColor} />
-                            <Text
-                              style={{
-                                fontSize: TYPE.body,
-                                fontWeight: "600",
-                                color: theme.colors.foreground,
-                                flex: 1,
-                              }}
-                              numberOfLines={2}
-                            >
-                              {entry.title}
-                            </Text>
-                          </View>
-                          <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
-                            {entry.age}
-                          </Text>
-                        </View>
-                      </Pressable>
-                      {open ? renderDetail(entry, Math.max(300, screenWidth - 32)) : null}
-                      <HairlineDivider theme={theme} />
-                    </View>
-                  );
-                })}
+                </Pressable>
               </View>
-            ))}
+            ) : null}
+
+            {groups.map((group) => {
+              const qCount = projectQueueCount(queuesByGroup[group.groupKey]);
+              const isCollapsed = Boolean(collapsedGroups[group.groupKey]);
+              return (
+                <View key={group.groupKey} style={{ gap: SPACE.sm }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: SPACE.sm,
+                      paddingHorizontal: isCollapsed ? SPACE.sm : 0,
+                      paddingVertical: isCollapsed ? SPACE.sm : 2,
+                      borderRadius: RADIUS.sm,
+                      backgroundColor: isCollapsed ? theme.colors.surface1 : "transparent",
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: !isCollapsed }}
+                      onPress={() => toggleGroupCollapsed(group.groupKey)}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                        flex: 1,
+                        minWidth: 0,
+                        opacity: pressed ? 0.72 : 1,
+                      })}
+                    >
+                      <Icon
+                        name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                        size={13}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={{
+                          fontSize: TYPE.meta,
+                          fontWeight: "600",
+                          color: isCollapsed
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                          flexShrink: 1,
+                        }}
+                        numberOfLines={1}
+                      >
+                        {group.projectTitle}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: TYPE.meta,
+                          color: theme.colors.foregroundMuted,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {group.entries.length}
+                        {group.latestAge ? ` · ${group.latestAge}` : ""}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => queueRecommendedForGroup(group)}
+                      style={({ pressed }) => ({ flexShrink: 0, opacity: pressed ? 0.72 : 1 })}
+                    >
+                      <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
+                        {qCount > 0 ? `Queued (${qCount})` : "Queue rec."}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {!isCollapsed
+                    ? group.entries.map((entry) => {
+                        const open = selectedKey === entry.key;
+                        return (
+                          <View key={entry.key} style={{ gap: SPACE.sm }}>
+                            <Pressable
+                              onPress={() => setSelectedKey(open ? null : entry.key)}
+                              style={{ paddingVertical: SPACE.sm, gap: 4 }}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: SPACE.sm,
+                                }}
+                              >
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+                                  <StatusDot color={entry.kindColor} />
+                                  <Text
+                                    style={{
+                                      fontSize: TYPE.body,
+                                      fontWeight: "600",
+                                      color: theme.colors.foreground,
+                                      flex: 1,
+                                    }}
+                                    numberOfLines={2}
+                                  >
+                                    {entry.title}
+                                  </Text>
+                                </View>
+                                <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                                  {entry.age}
+                                </Text>
+                              </View>
+                            </Pressable>
+                            {open ? renderDetail(entry, Math.max(300, screenWidth - 32)) : null}
+                            <HairlineDivider theme={theme} />
+                          </View>
+                        );
+                      })
+                    : null}
+                </View>
+              );
+            })}
           </ScrollView>
         )
       ) : segment === "projects" ? (

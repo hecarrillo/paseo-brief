@@ -1749,7 +1749,7 @@ export async function handleGetInbox(
   }
 
   openQuestions.sort((a, b) => compareQuestionsInOrder(a.question, b.question));
-  readyGrills.sort((a, b) => a.grill.startedAt.localeCompare(b.grill.startedAt));
+  readyGrills.sort((a, b) => b.grill.startedAt.localeCompare(a.grill.startedAt));
   pendingDecisions.sort((a, b) => {
     const prioA = a.decision.status === "needs_call" ? 0 : 1;
     const prioB = b.decision.status === "needs_call" ? 0 : 1;
