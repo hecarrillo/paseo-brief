@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RpcInput, RpcOutput, SubscriptionInput } from "@getpaseo/plugin";
@@ -17,6 +18,7 @@ import type {
   InboxChildWorkspace,
   InboxPendingDecision,
   InboxProjectItem,
+  InboxQaItem,
   InboxQuestionItem,
   InboxReadyGrill,
   listBriefSummariesRpc,
@@ -26,6 +28,7 @@ import type {
   ProjectSubagentRef,
   readProofImageRpc,
   requestRefreshRpc,
+  resolveQaRpc,
   setProjectStageRpc,
   startGrillRpc,
   submitBatchRpc,
@@ -33,7 +36,12 @@ import type {
   watchBriefSubscription,
 } from "../shared/contracts";
 import { deriveMapVisualFromArchitecture } from "../shared/diagram";
-import { compareQuestionsInOrder, isScreenshotProof, type BriefSummary } from "../shared/schema";
+import {
+  compareQuestionsInOrder,
+  isBriefQaReady,
+  isScreenshotProof,
+  type BriefSummary,
+} from "../shared/schema";
 import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import { renderBriefHtml } from "./html";
 import {
@@ -750,6 +758,9 @@ export async function handleListSummaries(
         let builtDecisions = 0;
         let totalActiveDecisions = 0;
         let grillReadyToLock = false;
+        let qaReady = false;
+        let qaEnv: string | undefined;
+        let qaGatedTo: string | undefined;
         let hasBrief = false;
         let hasRepoBaseline = false;
         let isStale = false;
@@ -770,6 +781,11 @@ export async function handleListSummaries(
           builtDecisions += s.builtDecisions;
           totalActiveDecisions += s.totalActiveDecisions;
           if (s.grillReadyToLock) grillReadyToLock = true;
+          if (s.qaReady) {
+            qaReady = true;
+            if (!qaEnv && s.qaEnv) qaEnv = s.qaEnv;
+            if (!qaGatedTo && s.qaGatedTo) qaGatedTo = s.qaGatedTo;
+          }
           if (s.isStale) isStale = true;
           if (s.hasUnseenChanges) hasUnseenChanges = true;
           if (s.updatedAt && (!latestUpdatedAt || s.updatedAt > latestUpdatedAt)) {
@@ -778,7 +794,8 @@ export async function handleListSummaries(
           dirWaiting +=
             Math.max(s.openQuestions, s.needsCallDecisions) +
             s.failedDeliveries +
-            (s.grillReadyToLock ? 1 : 0);
+            (s.grillReadyToLock ? 1 : 0) +
+            (s.qaReady ? 1 : 0);
         }
 
         const first = activePayloads[0]?.summary;
@@ -793,6 +810,9 @@ export async function handleListSummaries(
             needsCallDecisions,
             driftedDecisions,
             grillReadyToLock,
+            qaReady,
+            qaEnv,
+            qaGatedTo,
             builtDecisions,
             totalActiveDecisions,
             isStale,
@@ -835,10 +855,27 @@ export async function handleGetInbox(
   paseo: PaseoServerApi,
   signal?: AbortSignal,
 ): Promise<RpcOutput<typeof getInboxRpc>> {
-  const [{ entries: workspaces }, { entries: agentEntries }] = await Promise.all([
+  const [{ entries: workspaces }, { entries: agentEntries }, hostDirectory] = await Promise.all([
     paseo.workspaces.list(),
     paseo.agents.list(),
+    paseo.hosts.list().catch(() => null),
   ]);
+  const selfHost = {
+    id: hostDirectory?.self?.serverId ?? "local",
+    label: hostDirectory?.self?.label?.trim() || os.hostname(),
+  };
+  const knownHosts: Array<{ id: string; label: string; status: string }> = [
+    { id: selfHost.id, label: selfHost.label, status: "online" },
+    ...(hostDirectory?.hosts ?? [])
+      .filter((h): h is typeof h & { serverId: string } =>
+        Boolean(h.serverId && h.serverId !== selfHost.id),
+      )
+      .map((h) => ({
+        id: h.serverId,
+        label: h.label?.trim() || h.serverId,
+        status: h.status ?? "offline",
+      })),
+  ];
 
   // Index live non-archived agents by workspaceId and resolved cwd.
   const agentsByWorkspaceId = new Map<string, typeof agentEntries>();
@@ -939,6 +976,7 @@ export async function handleGetInbox(
   const projects: InboxProjectItem[] = [];
   const openQuestions: InboxQuestionItem[] = [];
   const readyGrills: InboxReadyGrill[] = [];
+  const qaReadyItems: InboxQaItem[] = [];
   const pendingDecisions: InboxPendingDecision[] = [];
   const failedDeliveries: InboxQuestionItem[] = [];
   const attentionWorkspaces: InboxAttentionWorkspace[] = [];
@@ -1214,6 +1252,9 @@ export async function handleGetInbox(
               workspaceId: workspace.id,
               briefId,
               workspaceName,
+              projectName: workspace.projectCustomName || workspace.projectDisplayName || repoName,
+              hostId: selfHost.id,
+              hostLabel: selfHost.label,
               repoName,
               branchName,
               agentId: resolvedAgentId,
@@ -1228,6 +1269,9 @@ export async function handleGetInbox(
               workspaceId: workspace.id,
               briefId,
               workspaceName,
+              projectName: workspace.projectCustomName || workspace.projectDisplayName || repoName,
+              hostId: selfHost.id,
+              hostLabel: selfHost.label,
               repoName,
               branchName,
               agentId: resolvedAgentId,
@@ -1247,6 +1291,9 @@ export async function handleGetInbox(
               workspaceId: workspace.id,
               briefId,
               workspaceName,
+              projectName: workspace.projectCustomName || workspace.projectDisplayName || repoName,
+              hostId: selfHost.id,
+              hostLabel: selfHost.label,
               repoName,
               branchName,
               agentId: decAgent?.id ?? primaryAgent?.id ?? null,
@@ -1263,6 +1310,9 @@ export async function handleGetInbox(
               workspaceId: workspace.id,
               briefId,
               workspaceName,
+              projectName: workspace.projectCustomName || workspace.projectDisplayName || repoName,
+              hostId: selfHost.id,
+              hostLabel: selfHost.label,
               repoName,
               branchName,
               agentId: decAgent?.id ?? primaryAgent?.id ?? null,
@@ -1298,6 +1348,9 @@ export async function handleGetInbox(
             workspaceId: workspace.id,
             briefId,
             workspaceName,
+            projectName: workspace.projectCustomName || workspace.projectDisplayName || repoName,
+            hostId: selfHost.id,
+            hostLabel: selfHost.label,
             repoName,
             branchName,
             projectTitle: branch.title,
@@ -1315,6 +1368,34 @@ export async function handleGetInbox(
           });
           if (!pendingItemSummary) {
             pendingItemSummary = `Grill Round ${grill.round} ready to lock`;
+          }
+        }
+
+        if (isBriefQaReady(branch)) {
+          const qa = branch.qaHandoff ?? {
+            status: "ready" as const,
+            env: "dev",
+            testSteps: [],
+            flaggedAt: branch.updatedAt,
+          };
+          qaReadyItems.push({
+            workspaceId: workspace.id,
+            briefId,
+            workspaceName,
+            projectName: workspace.projectCustomName || workspace.projectDisplayName || repoName,
+            hostId: selfHost.id,
+            hostLabel: selfHost.label,
+            repoName,
+            branchName,
+            projectTitle: branch.title,
+            agentId: primaryAgent?.id ?? null,
+            agentTitle: primaryAgent?.title ?? branch.updatedByAgentTitle ?? null,
+            qa,
+            updatedAt: qa.flaggedAt ?? branch.updatedAt,
+          });
+          if (!pendingItemSummary) {
+            const target = qa.gatedTo ? ` (${qa.gatedTo})` : "";
+            pendingItemSummary = `Ready for ${qa.env || "dev"} QA${target}`;
           }
         }
       }
@@ -1696,6 +1777,12 @@ export async function handleGetInbox(
       workspaceId: root.canonicalWorkspace.id,
       briefId: root.briefId,
       workspaceName: root.workspaceName,
+      projectName:
+        root.canonicalWorkspace.projectCustomName ||
+        root.canonicalWorkspace.projectDisplayName ||
+        root.repoName,
+      hostId: selfHost.id,
+      hostLabel: selfHost.label,
       repoName: root.repoName,
       branchName: root.branchName,
       title: branch?.title ?? root.workspaceName,
@@ -1703,6 +1790,7 @@ export async function handleGetInbox(
       impactSummary,
       oneLiner: shareCopy?.oneLiner,
       releaseBlurb: shareCopy?.releaseBlurb,
+      qaHandoff: branch?.qaHandoff,
       partLabels,
       overview,
       status,
@@ -1750,6 +1838,7 @@ export async function handleGetInbox(
 
   openQuestions.sort((a, b) => compareQuestionsInOrder(a.question, b.question));
   readyGrills.sort((a, b) => b.grill.startedAt.localeCompare(a.grill.startedAt));
+  qaReadyItems.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   pendingDecisions.sort((a, b) => {
     const prioA = a.decision.status === "needs_call" ? 0 : 1;
     const prioB = b.decision.status === "needs_call" ? 0 : 1;
@@ -1777,12 +1866,132 @@ export async function handleGetInbox(
   });
 
   return {
+    host: selfHost,
+    knownHosts,
     projects,
     openQuestions,
     readyGrills,
+    qaReadyItems,
     pendingDecisions,
     failedDeliveries,
     attentionWorkspaces,
+  };
+}
+
+export async function handleResolveQa(
+  input: RpcInput<typeof resolveQaRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof resolveQaRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, input.workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal, input.briefId);
+  let briefTitle = paths.branchName;
+  let ownerAgentId: string | undefined;
+
+  await withFileLock(paths.branchJsonPath, async () => {
+    const readRes = await readBranchBriefSafe(paths);
+    if (readRes.status === "invalid") {
+      throw new Error(readRes.error);
+    }
+    if (!readRes.brief) {
+      throw new Error("No branch brief exists for this workspace yet.");
+    }
+    const existing = readRes.brief;
+    briefTitle = existing.title;
+    ownerAgentId = getBriefOwnerAgentId(existing, paths.briefId) ?? undefined;
+    const now = new Date().toISOString();
+    const prevQa = existing.qaHandoff;
+    const nextQa = {
+      status: input.status,
+      env: prevQa?.env ?? "dev",
+      branch: prevQa?.branch,
+      url: prevQa?.url,
+      featureFlag: prevQa?.featureFlag,
+      gatedTo: prevQa?.gatedTo,
+      prUrl: prevQa?.prUrl,
+      testSteps: prevQa?.testSteps ?? [],
+      notes: prevQa?.notes,
+      flaggedAt: prevQa?.flaggedAt ?? existing.updatedAt,
+      resolvedAt: input.status === "ready" ? undefined : now,
+      resolutionNote: input.note?.trim() || undefined,
+    };
+
+    const nextStage =
+      input.status === "passed"
+        ? "done"
+        : input.status === "issues_found"
+          ? "building"
+          : "ready_to_test";
+
+    const summary =
+      input.status === "passed"
+        ? "Dev QA passed — marked done."
+        : input.status === "issues_found"
+          ? `Dev QA found issues${input.note?.trim() ? `: ${input.note.trim()}` : "."}`
+          : "Re-flagged for Dev QA.";
+
+    await saveBranchBrief(
+      cwd,
+      {
+        ...existing,
+        stage: nextStage,
+        qaHandoff: nextQa,
+        updates: prependBriefUpdate(existing.updates ?? [], {
+          at: now,
+          by: "User",
+          kind: input.status === "ready" ? "qa_flagged" : "qa_resolved",
+          summary,
+          targetDecisionIds: [],
+          targetNodeIds: [],
+        }),
+        lastSeenByUserAt: now,
+        updatedAt: now,
+        updatedByAgentTitle: "User",
+      },
+      { briefId: paths.briefId, advanceVerifiedCommit: false, signal },
+    );
+  });
+
+  let notifiedAgentId: string | null = null;
+  if (input.notifyAgent && input.status !== "ready") {
+    const targetId = await pickWorkspaceBuilderAgentId(paseo, input.workspaceId, ownerAgentId);
+    if (targetId) {
+      const promptLines =
+        input.status === "passed"
+          ? [
+              `Shared Brief Dev QA update on "${briefTitle}": PASSED.`,
+              ...(input.note?.trim() ? [`User note: ${input.note.trim()}`] : []),
+              "The user verified this on dev and marked QA passed. Proceed with any follow-up rollout/cleanup steps and keep the Shared Brief updated.",
+            ]
+          : [
+              `Shared Brief Dev QA update on "${briefTitle}": ISSUES FOUND during functional testing on dev.`,
+              ...(input.note?.trim() ? [`QA feedback: ${input.note.trim()}`] : []),
+              "Investigate and fix the QA issue, verify locally, merge the fix to dev (still gated for the user's account), and re-flag `qaHandoff: { status: \"ready\" }` on the Shared Brief.",
+            ];
+      try {
+        await paseo.agents.ref(targetId).send(promptLines.join("\n"));
+        notifiedAgentId = targetId;
+      } catch {
+        // Best-effort agent notification.
+      }
+    }
+  }
+
+  const brief = await loadWorkspaceBriefWithAgent(paseo, input.workspaceId, cwd, signal, {
+    briefId: paths.briefId,
+  });
+  return {
+    brief,
+    status: input.status,
+    notifiedAgentId,
+    note:
+      input.status === "passed"
+        ? "Marked Dev QA passed."
+        : input.status === "issues_found"
+          ? notifiedAgentId
+            ? "Sent QA feedback to agent."
+            : "Recorded QA feedback."
+          : "Flagged for Dev QA.",
   };
 }
 

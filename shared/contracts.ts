@@ -12,6 +12,8 @@ import {
   openQuestionSchema,
   projectStageSchema,
   proofItemSchema,
+  qaHandoffSchema,
+  qaHandoffStatusSchema,
   repoBaselineSchema,
   resultCardSchema,
   verificationCheckSchema,
@@ -57,6 +59,24 @@ export const briefTabOptionSchema = z.object({
 });
 export type BriefTabOption = z.infer<typeof briefTabOptionSchema>;
 
+export const projectAdrChangeStatusSchema = z.enum(["added", "modified", "existing"]);
+export type ProjectAdrChangeStatus = z.infer<typeof projectAdrChangeStatusSchema>;
+
+export const projectAdrSchema = z.object({
+  id: z.string(),
+  fileName: z.string(),
+  relativePath: z.string(),
+  title: z.string(),
+  status: z.string().optional(),
+  date: z.string().optional(),
+  summary: z.string(),
+  content: z.string(),
+  changeStatus: projectAdrChangeStatusSchema.default("existing"),
+  referencedInBrief: z.boolean().default(false),
+  updatedAt: z.string().optional(),
+});
+export type ProjectAdr = z.infer<typeof projectAdrSchema>;
+
 export const workspaceBriefPayloadSchema = z.object({
   workspaceId: z.string(),
   briefId: z.string().default("branch"),
@@ -72,6 +92,7 @@ export const workspaceBriefPayloadSchema = z.object({
     .optional(),
   availableBriefs: z.array(briefTabOptionSchema).default([]),
   subagents: z.array(projectSubagentRefSchema).default([]),
+  adrs: z.array(projectAdrSchema).default([]),
   branch: branchBriefSchema.nullable(),
   repo: repoBaselineSchema.nullable(),
   git: gitBriefStateSchema,
@@ -97,6 +118,9 @@ export const inboxQuestionItemSchema = z.object({
   workspaceId: z.string(),
   briefId: z.string().default("branch"),
   workspaceName: z.string(),
+  projectName: z.string().optional(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
   repoName: z.string(),
   branchName: z.string(),
   agentId: z.string().nullable(),
@@ -112,6 +136,9 @@ export const inboxPendingDecisionSchema = z.object({
   workspaceId: z.string(),
   briefId: z.string().default("branch"),
   workspaceName: z.string(),
+  projectName: z.string().optional(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
   repoName: z.string(),
   branchName: z.string(),
   agentId: z.string().nullable(),
@@ -124,6 +151,9 @@ export const inboxReadyGrillSchema = z.object({
   workspaceId: z.string(),
   briefId: z.string().default("branch"),
   workspaceName: z.string(),
+  projectName: z.string().optional(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
   repoName: z.string(),
   branchName: z.string(),
   projectTitle: z.string(),
@@ -136,6 +166,23 @@ export const inboxReadyGrillSchema = z.object({
   results: z.array(resultCardSchema).default([]),
 });
 export type InboxReadyGrill = z.infer<typeof inboxReadyGrillSchema>;
+
+export const inboxQaItemSchema = z.object({
+  workspaceId: z.string(),
+  briefId: z.string().default("branch"),
+  workspaceName: z.string(),
+  projectName: z.string().optional(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
+  repoName: z.string(),
+  branchName: z.string(),
+  projectTitle: z.string(),
+  agentId: z.string().nullable(),
+  agentTitle: z.string().nullable(),
+  qa: qaHandoffSchema,
+  updatedAt: z.string(),
+});
+export type InboxQaItem = z.infer<typeof inboxQaItemSchema>;
 
 export const projectDeliveryStatusSchema = z.enum([
   "needs_input",
@@ -152,6 +199,9 @@ export const inboxProjectItemSchema = z.object({
   workspaceId: z.string(),
   briefId: z.string().default("branch"),
   workspaceName: z.string(),
+  projectName: z.string().optional(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
   repoName: z.string(),
   branchName: z.string(),
   title: z.string(),
@@ -159,6 +209,7 @@ export const inboxProjectItemSchema = z.object({
   impactSummary: z.string(),
   oneLiner: z.string().optional(),
   releaseBlurb: z.string().optional(),
+  qaHandoff: qaHandoffSchema.optional(),
   partLabels: z.array(z.string()).default([]),
   overview: mapVisualSchema.optional(),
   status: projectDeliveryStatusSchema,
@@ -221,12 +272,45 @@ export const getInboxRpc = defineRpc({
   name: "brief.inbox",
   input: z.object({}),
   output: z.object({
+    host: z
+      .object({
+        id: z.string(),
+        label: z.string(),
+      })
+      .optional(),
+    knownHosts: z
+      .array(
+        z.object({
+          id: z.string(),
+          label: z.string(),
+          status: z.string(),
+        }),
+      )
+      .default([]),
     projects: z.array(inboxProjectItemSchema),
     openQuestions: z.array(inboxQuestionItemSchema),
     readyGrills: z.array(inboxReadyGrillSchema).default([]),
+    qaReadyItems: z.array(inboxQaItemSchema).default([]),
     pendingDecisions: z.array(inboxPendingDecisionSchema),
     failedDeliveries: z.array(inboxQuestionItemSchema),
     attentionWorkspaces: z.array(inboxAttentionWorkspaceSchema),
+  }),
+});
+
+export const resolveQaRpc = defineRpc({
+  name: "brief.resolve-qa",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
+    status: qaHandoffStatusSchema,
+    note: z.string().optional(),
+    notifyAgent: z.boolean().default(true),
+  }),
+  output: z.object({
+    brief: workspaceBriefPayloadSchema,
+    status: qaHandoffStatusSchema,
+    notifiedAgentId: z.string().nullable(),
+    note: z.string(),
   }),
 });
 

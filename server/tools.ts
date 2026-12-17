@@ -18,6 +18,7 @@ import {
   nodeStatusSchema,
   projectStageSchema,
   proofItemSchema,
+  qaHandoffSchema,
   questionCommandSchema,
   questionKindSchema,
   questionOptionSchema,
@@ -36,6 +37,7 @@ import {
   type DecisionHistoryEntry,
   type GrillSession,
   type OpenQuestion,
+  type QaHandoff,
   type RepoBaseline,
   type VerificationReport,
 } from "../shared/schema";
@@ -76,6 +78,7 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- TESTING AND VALIDATION IS PRIORITY #1 WHEN IMPLEMENTING A PLAN. Never claim work is done or move stage to `ready_to_test` without proving it works. Populate the isolated Report tab via `brief_update_branch({ verification: { status, summary, checks[], statecharts[], tables[], screenshots[] } })` with every test command run, expected vs actual output, `/statechart` TLA+/Lean 4 or UI property-based statecharts (mermaid, invariants, shortest bug paths, bounds, regenerate command), result tables (before/after metrics, row counts, evals), and `.brief/proofs/*.png` screenshots for UI or visual changes so the user can verify correctness at a glance without asking.",
   "- On every changed/added architecture part (`architecture.upsertNodes`), set `deliveryStage` (`planned`=0% | `implementing`=25% | `implemented`=50% | `tested_dev`=75% | `prod_gated`=90% | `shipped_prod`=100%), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). NEVER report 100% unless live in prod and working for real users with no gates (implementation done = 50%, tested in dev = 75%). Use `results[]` cards for benchmark scores, eval findings, or concrete bug examples.",
   "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
+  "- When code is verified and deployed/merged to dev (gated for the user's account) for functional QA, flag the brief with `qaHandoff: { status: \"ready\", env: \"dev\", branch: \"dev\", featureFlag?, gatedTo?, url?, prUrl?, testSteps?: [...] }` and `stage: \"ready_to_test\"` so it surfaces in Brief Inbox -> Needs you.",
   "- When running a grill-me session, run `/grill-with-docs` (`grilling` + `domain-modeling`) through the Shared Brief so the user stays on the visual view AND ADRs/glossary are preserved: read existing `docs/adr/` and `GLOSSARY.md` first, map parts + visuals via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` anchored to `affectedNodeIds` (1-line chat pointer), update visuals + `agreed` decisions + `GLOSSARY.md` + `docs/adr/` ADRs after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
   "- Never rewrite locked decision title, text, or rationale directly. Call `brief_ask_question` to propose a change (answering unlocks one rewrite), or mark the old decision `superseded` and add a new decision after user approval.",
   "- Whenever you are waiting on the human OR finishing work that leaves manual follow-up steps for the human (design/schema fork, PR merge approval, deploy/flag/migration sign-off, backfill/--apply commands, or manual QA/actions), you MUST call `brief_ask_question` first (use `kind: \"approval\"` or `kind: \"action\"`, attach runnable snippets in `commands[]`, attach concrete findings/examples in `cards[]`, and attach a structured `visual` matching the fork — e.g. `table` for option tradeoffs, `sequence` for protocol flows, `states` for lifecycles, `steps` for rollout plans, `tree` for bug root causes). NEVER write \"Waiting on you\" or dump follow-up commands only in chat without an open card on the Shared Brief. Keep the chat reply to one short line.",
@@ -418,6 +421,7 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
         frontierSummary: z.string().optional(),
       })
       .optional(),
+    qaHandoff: qaHandoffSchema.optional(),
     nonGoals: z.array(z.string()).optional(),
     results: z.array(resultCardSchema).optional(),
     verification: z
@@ -456,22 +460,23 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
     name: "brief_update_branch",
     title: "Update Branch Brief",
     description:
-      "Update this worktree's Shared Brief (architecture, decisions, visuals, verification Report tab). Protects locked decisions and enforces STE limits.",
+      "Update this worktree's Shared Brief (architecture, decisions, visuals, Report tab, Dev QA). Protects locked decisions and STE limits.",
     input: z.object({
       title: z.string().min(1).optional(),
-      summary: z.string().min(1).optional().describe("Purpose (max 2 STE sentences)"),
+      summary: z.string().min(1).optional().describe("Max 2 STE sentences"),
       impactSummary: z.string().min(1).optional(),
-      oneLiner: z.string().min(1).optional().describe("Plain 1-line teammate update"),
+      oneLiner: z.string().min(1).optional().describe("1-line teammate update"),
       releaseBlurb: z.string().min(1).optional().describe("Plain release pitch"),
-      stage: projectStageSchema.optional().describe("planning|building|ready_to_test|done"),
+      stage: projectStageSchema.optional(),
       grillSession: anyRecordSchema.optional().describe("{status,round?,goal?,frontierSummary?}"),
+      qaHandoff: anyRecordSchema.optional().describe("{status,env?,branch?,url?,featureFlag?,gatedTo?,prUrl?,testSteps?}"),
       nonGoals: z.array(z.string()).optional(),
       results: z.array(anyRecordSchema).optional().describe("[{title,summary,metric?,tone?,example?,nodeId?}]"),
-      verification: anyRecordSchema.optional().describe("{status?,summary?,checks?,statecharts?,tables?,screenshots?,replaceVerification?}"),
+      verification: anyRecordSchema.optional().describe("{status?,summary?,checks?,statecharts?,tables?,screenshots?}"),
       briefId: z.string().optional(),
       visuals: z.array(anyRecordSchema).optional().describe("[{kind,title?,...}] max 4"),
-      architecture: anyRecordSchema.optional().describe("{summary?,upsertNodes?,removeNodeIds?,upsertEdges?,removeEdges?,replaceArchitecture?}"),
-      upsertDecisions: z.array(anyRecordSchema).optional().describe("[{id,title,decision,rationale?,status?,affectsNodes?,proof?,driftNote?}]"),
+      architecture: anyRecordSchema.optional().describe("{summary?,upsertNodes?,removeNodeIds?,upsertEdges?,removeEdges?}"),
+      upsertDecisions: z.array(anyRecordSchema).optional().describe("[{id,title,decision,status?,affectsNodes?,proof?}]"),
       changeNote: z.string().min(1).optional(),
       verifyHead: z.boolean().default(false).describe("True only after verifying HEAD"),
       confirmBranchSwitch: z.boolean().default(false),
@@ -851,6 +856,28 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           };
         }
 
+        let nextQaHandoff: QaHandoff | undefined = existing?.qaHandoff;
+        const prevQaStatus = existing?.qaHandoff?.status;
+        if (input.qaHandoff) {
+          const prevQ = existing?.qaHandoff;
+          nextQaHandoff = {
+            ...prevQ,
+            ...input.qaHandoff,
+            env: input.qaHandoff.env || prevQ?.env || "dev",
+            testSteps: input.qaHandoff.testSteps.length > 0
+              ? input.qaHandoff.testSteps
+              : (prevQ?.testSteps ?? []),
+            flaggedAt:
+              input.qaHandoff.status === "ready"
+                ? (input.qaHandoff.flaggedAt ?? now)
+                : (input.qaHandoff.flaggedAt ?? prevQ?.flaggedAt),
+            resolvedAt:
+              input.qaHandoff.status === "passed" || input.qaHandoff.status === "issues_found"
+                ? (input.qaHandoff.resolvedAt ?? now)
+                : undefined,
+          };
+        }
+
         const totalNewShots =
           addedNodeScreenshots + addedDecisionScreenshots + addedVerificationScreenshots;
         const summaryParts: string[] = [];
@@ -862,6 +889,16 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
               `Created brief with ${nodes.length} parts and ${decisions.length} decisions.`,
             );
           } else {
+            if (input.qaHandoff) {
+              if (input.qaHandoff.status === "ready" && prevQaStatus !== "ready") {
+                const target = nextQaHandoff?.gatedTo ? ` for ${nextQaHandoff.gatedTo}` : "";
+                summaryParts.push(
+                  `Flagged ready for ${nextQaHandoff?.env ?? "dev"} QA${target}.`,
+                );
+              } else if (input.qaHandoff.status === "passed" && prevQaStatus !== "passed") {
+                summaryParts.push("Marked dev QA passed.");
+              }
+            }
             if (input.grillSession) {
               if (input.grillSession.status === "ready_to_lock" && prevGrillStatus !== "ready_to_lock") {
                 summaryParts.push(
@@ -919,7 +956,12 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
 
         const updateKind: BriefUpdateKind = isInitialCreate
           ? "brief_created"
-          : input.grillSession?.status === "completed" && prevGrillStatus !== "completed"
+          : input.qaHandoff?.status === "ready" && prevQaStatus !== "ready"
+            ? "qa_flagged"
+            : (input.qaHandoff?.status === "passed" || input.qaHandoff?.status === "issues_found") &&
+                prevQaStatus !== input.qaHandoff.status
+              ? "qa_resolved"
+              : input.grillSession?.status === "completed" && prevGrillStatus !== "completed"
             ? "grill_completed"
             : input.grillSession?.status === "active" && prevGrillStatus !== "active"
               ? "grill_started"
@@ -943,6 +985,14 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           commit: input.verifyHead && paths.headCommit ? paths.headCommit : undefined,
         });
 
+        const resolvedStage =
+          input.stage ??
+          (input.qaHandoff?.status === "ready"
+            ? "ready_to_test"
+            : input.qaHandoff?.status === "passed"
+              ? "done"
+              : existing?.stage);
+
         const nextBrief: BranchBrief = {
           version: 1,
           repoName: existing?.repoName ?? paths.repoName,
@@ -952,8 +1002,9 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
           impactSummary: input.impactSummary ?? existing?.impactSummary,
           oneLiner: input.oneLiner ?? existing?.oneLiner,
           releaseBlurb: input.releaseBlurb ?? existing?.releaseBlurb,
-          stage: input.stage ?? existing?.stage,
+          stage: resolvedStage,
           grillSession: nextGrillSession,
+          qaHandoff: nextQaHandoff,
           nonGoals: input.nonGoals ?? existing?.nonGoals ?? [],
           results: input.results ?? existing?.results ?? [],
           verification: nextVerification,
@@ -1080,11 +1131,23 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
     },
   });
 
+  const briefUpdateDecisionRuntimeSchema = z.object({
+    id: z.string().min(1),
+    status: decisionStatusSchema.optional(),
+    title: z.string().min(1).optional(),
+    decision: z.string().min(1).optional(),
+    rationale: z.string().optional(),
+    affectsNodes: z.array(z.string()).optional(),
+    proof: z.array(decisionProofSchema).optional(),
+    appendProof: z.array(decisionProofSchema).optional(),
+    driftNote: z.string().optional(),
+  });
+
   const briefUpdateDecision = defineAgentTool({
     name: "brief_update_decision",
     title: "Update Locked Decision",
     description:
-      "Update one decision's status, proof links, or drift note. Protects locked decision text, requires proof for `built`, and never advances lastVerifiedCommit.",
+      "Update one decision's status, proof links, or drift note. Protects locked decision text and requires proof for `built`.",
     input: z.object({
       id: z.string().min(1).describe("Decision ID"),
       status: decisionStatusSchema.optional(),
@@ -1092,14 +1155,19 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
       decision: z.string().min(1).optional(),
       rationale: z.string().optional(),
       affectsNodes: z.array(z.string()).optional(),
-      proof: z.array(decisionProofSchema).optional(),
-      appendProof: z.array(decisionProofSchema).optional(),
-      driftNote: z
-        .string()
-        .optional()
-        .describe("Optional drift note; pass empty string to clear an existing drift note."),
+      proof: z.array(anyRecordSchema).optional().describe("[{label,kind?,path?,imagePath?,detail?}]"),
+      appendProof: z.array(anyRecordSchema).optional().describe("[{label,kind?,path?,imagePath?,detail?}]"),
+      driftNote: z.string().optional().describe("Drift note; empty string clears it."),
     }),
-    async execute(input, { agent, paseo, signal }) {
+    async execute(rawInput, { agent, paseo, signal }) {
+      const parsedInput = briefUpdateDecisionRuntimeSchema.safeParse(rawInput);
+      if (!parsedInput.success) {
+        return {
+          isError: true,
+          text: `Invalid brief_update_decision input:\n- ${formatZodIssues(parsedInput.error)}`,
+        };
+      }
+      const input = parsedInput.data;
       const { paths, briefId } = await resolveToolBriefPaths(agent, paseo, signal);
 
       return withFileLock(paths.branchJsonPath, async () => {

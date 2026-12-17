@@ -572,6 +572,8 @@ export const briefUpdateKindSchema = z.enum([
   "user_note",
   "grill_started",
   "grill_completed",
+  "qa_flagged",
+  "qa_resolved",
 ]);
 export type BriefUpdateKind = z.infer<typeof briefUpdateKindSchema>;
 
@@ -614,6 +616,33 @@ export const grillSessionSchema = z.object({
 });
 export type GrillSession = z.infer<typeof grillSessionSchema>;
 
+export const qaHandoffStatusSchema = z.enum(["ready", "passed", "issues_found"]);
+export type QaHandoffStatus = z.infer<typeof qaHandoffStatusSchema>;
+
+export const qaHandoffSchema = z.object({
+  status: qaHandoffStatusSchema.default("ready"),
+  env: z.string().min(1).default("dev"),
+  branch: z.string().min(1).optional(),
+  url: z.string().min(1).optional(),
+  featureFlag: z.string().min(1).optional(),
+  gatedTo: z.string().min(1).optional(),
+  prUrl: z.string().min(1).optional(),
+  testSteps: z.array(z.string().min(1)).default([]),
+  notes: z.string().optional(),
+  flaggedAt: z.string().optional(),
+  resolvedAt: z.string().optional(),
+  resolutionNote: z.string().optional(),
+});
+export type QaHandoff = z.infer<typeof qaHandoffSchema>;
+
+export function isBriefQaReady(branch: Pick<BranchBrief, "stage" | "qaHandoff">): boolean {
+  if (branch.qaHandoff?.status === "ready") return true;
+  if (branch.qaHandoff?.status === "passed" || branch.qaHandoff?.status === "issues_found") {
+    return false;
+  }
+  return branch.stage === "ready_to_test";
+}
+
 export const branchBriefSchema = z.object({
   version: z.literal(1).default(1),
   repoName: z.string().min(1),
@@ -625,6 +654,7 @@ export const branchBriefSchema = z.object({
   releaseBlurb: z.string().optional(),
   stage: projectStageSchema.optional(),
   grillSession: grillSessionSchema.optional(),
+  qaHandoff: qaHandoffSchema.optional(),
   nonGoals: z.array(z.string()).default([]),
   results: z.array(resultCardSchema).default([]),
   verification: verificationReportSchema.optional(),
@@ -692,6 +722,9 @@ export const briefSummarySchema = z.object({
   needsCallDecisions: z.number().int().nonnegative(),
   driftedDecisions: z.number().int().nonnegative(),
   grillReadyToLock: z.boolean().optional(),
+  qaReady: z.boolean().optional(),
+  qaEnv: z.string().optional(),
+  qaGatedTo: z.string().optional(),
   builtDecisions: z.number().int().nonnegative(),
   totalActiveDecisions: z.number().int().nonnegative(),
   completionPercent: z.number().int().min(0).max(100).nullable().optional(),
@@ -1095,6 +1128,7 @@ export function summarizeBranchBrief(
       needsCallDecisions: 0,
       driftedDecisions: 0,
       grillReadyToLock: false,
+      qaReady: false,
       builtDecisions: 0,
       totalActiveDecisions: 0,
       completionPercent: null,
@@ -1137,6 +1171,9 @@ export function summarizeBranchBrief(
     needsCallDecisions: activeDecisions.filter((d) => d.status === "needs_call").length,
     driftedDecisions: activeDecisions.filter((d) => d.status === "drifted").length,
     grillReadyToLock: branch.grillSession?.status === "ready_to_lock",
+    qaReady: isBriefQaReady(branch),
+    qaEnv: branch.qaHandoff?.env ?? (branch.stage === "ready_to_test" ? "dev" : undefined),
+    qaGatedTo: branch.qaHandoff?.gatedTo,
     builtDecisions: activeDecisions.filter((d) => d.status === "built").length,
     totalActiveDecisions: activeDecisions.length,
     completionPercent: progress.completionPercent,

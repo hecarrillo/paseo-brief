@@ -13,6 +13,7 @@ import {
   openHtmlRpc,
   readProofImageRpc,
   requestRefreshRpc,
+  resolveQaRpc,
   setProjectStageRpc,
   startGrillRpc,
   submitBatchRpc,
@@ -31,6 +32,7 @@ import {
   handleOpenHtml,
   handleReadProofImage,
   handleRequestRefresh,
+  handleResolveQa,
   handleSetProjectStage,
   handleStartGrill,
   handleSubmitBatch,
@@ -103,6 +105,7 @@ export default function contribute(server: PluginServerContext) {
     handleUpdateDecisionStatus(input, paseo),
   );
   server.handle(setProjectStageRpc, (input, { paseo }) => handleSetProjectStage(input, paseo));
+  server.handle(resolveQaRpc, (input, { paseo }) => handleResolveQa(input, paseo));
   server.handle(openHtmlRpc, (input, { paseo }) => handleOpenHtml(input, paseo));
   server.handle(readProofImageRpc, (input, { paseo }) => handleReadProofImage(input, paseo));
   server.handle(submitBatchRpc, (input, { paseo }) => handleSubmitBatch(input, paseo));

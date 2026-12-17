@@ -67,6 +67,21 @@ export function BriefWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItem
     );
   }
 
+  if (summary.qaReady) {
+    return (
+      <WorkspaceRowBadge
+        icon="FlaskConical"
+        label={`${(summary.qaEnv || "dev").toUpperCase()} QA`}
+        tone="info"
+        accessibilityLabel={
+          summary.qaGatedTo
+            ? `Ready for ${summary.qaEnv || "dev"} QA (enabled for ${summary.qaGatedTo})`
+            : `Ready for ${summary.qaEnv || "dev"} QA`
+        }
+      />
+    );
+  }
+
   if (summary.driftedDecisions > 0) {
     return (
       <WorkspaceRowBadge

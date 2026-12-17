@@ -21,6 +21,7 @@ import {
   markSeenRpc,
   openHtmlRpc,
   requestRefreshRpc,
+  resolveQaRpc,
   setProjectStageRpc,
   startGrillRpc,
   submitBatchRpc,
@@ -36,8 +37,10 @@ import {
   computeBriefProgress,
   computeNodeProgress,
   computeVerificationSummary,
+  isBriefQaReady,
   type DecisionStatus,
   type ProjectStage,
+  type QaHandoffStatus,
 } from "../shared/schema";
 import { companionSettings } from "../shared/settings";
 import {
@@ -59,6 +62,7 @@ import {
   ShareBlurbCard,
 } from "./components";
 import { GrillModeCanvas } from "./grill-canvas";
+import { DevQaHandoffCard, ProjectAdrList } from "./qa-adr";
 import {
   ActionButton,
   HairlineDivider,
@@ -145,9 +149,9 @@ function BriefPanelCore({
   // Active expanded item in "Needs you" (first waiting item by default).
   const [activeWaitingKey, setActiveWaitingKey] = useState<string | null>(null);
 
-  // Collapsed-by-default bottom drawer row (Parts, Results, Decisions, History, Blurb).
+  // Collapsed-by-default bottom drawer row (Parts, Results, Decisions, ADRs, History, Blurb).
   const [openDrawer, setOpenDrawer] = useState<
-    "parts" | "results" | "decisions" | "history" | "blurb" | null
+    "parts" | "results" | "decisions" | "adrs" | "history" | "blurb" | null
   >(null);
 
   // Top-level brief mode: Overview | Report (isolated verification & proofs) | Grill (dedicated grill canvas).
@@ -187,6 +191,7 @@ function BriefPanelCore({
   const closeQuestion = useRpc(closeQuestionRpc);
   const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
   const setProjectStage = useRpc(setProjectStageRpc);
+  const resolveQa = useRpc(resolveQaRpc);
   const startGrill = useRpc(startGrillRpc);
   const completeGrill = useRpc(completeGrillRpc);
   const submitBatch = useRpc(submitBatchRpc);
@@ -313,6 +318,18 @@ function BriefPanelCore({
       toast.show("Updated decision", { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : "Could not update decision"),
+  });
+
+  const resolveQaMutation = useMutation({
+    mutationFn: resolveQa,
+    onSuccess: (res) => {
+      queryClient.setQueryData(briefQueryKey, res.brief);
+      invalidateAll();
+      toast.show(res.note, {
+        variant: res.status === "passed" ? "success" : "info",
+      });
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : "Could not update Dev QA"),
   });
 
   const stageMutation = useMutation({
@@ -1944,30 +1961,63 @@ function BriefPanelCore({
                 </View>
               );
 
+              const qaVisible = Boolean(branch.qaHandoff || isBriefQaReady(branch));
+              const effectiveQa = branch.qaHandoff ?? {
+                status: "ready" as const,
+                env: "dev",
+                testSteps: [],
+                flaggedAt: branch.updatedAt,
+              };
+              const qaBannerBlock = qaVisible ? (
+                <DevQaHandoffCard
+                  qa={effectiveQa}
+                  theme={theme}
+                  busy={resolveQaMutation.isPending}
+                  onResolve={(status: QaHandoffStatus, note?: string) =>
+                    resolveQaMutation.mutate({
+                      workspaceId,
+                      briefId: activeBriefId,
+                      status,
+                      note,
+                      notifyAgent: true,
+                    })
+                  }
+                />
+              ) : null;
+
               if (isTwoColumn) {
                 return (
-                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: SPACE.xl }}>
-                    <View style={{ flex: 1.15, minWidth: 0 }}>{diagramBlock}</View>
-                    <View style={{ flex: 1, minWidth: 0 }}>{needsYouBlock}</View>
+                  <View style={{ gap: SPACE.md }}>
+                    {qaBannerBlock}
+                    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: SPACE.xl }}>
+                      <View style={{ flex: 1.15, minWidth: 0 }}>{diagramBlock}</View>
+                      <View style={{ flex: 1, minWidth: 0 }}>{needsYouBlock}</View>
+                    </View>
                   </View>
                 );
               }
 
               return (
                 <>
+                  {qaBannerBlock}
                   {diagramBlock}
                   {needsYouBlock}
                 </>
               );
             })()}
 
-            {/* 4. Collapsed bottom drawer row: Parts, Results, Decisions, History, Blurb */}
+            {/* 4. Collapsed bottom drawer row: Parts, Results, Decisions, ADRs, History, Blurb */}
             {(() => {
               const autoShowParts = branch.architecture.nodes.length === 1;
+              const adrs = payload?.adrs ?? [];
+              const branchAdrCount = adrs.filter(
+                (a) => a.changeStatus !== "existing" || a.referencedInBrief,
+              ).length;
               const drawerItems: Array<{
-                id: "parts" | "results" | "decisions" | "history" | "blurb";
+                id: "parts" | "results" | "decisions" | "adrs" | "history" | "blurb";
                 label: string;
                 count?: number;
+                badgeText?: string;
               }> = [];
               if (branch.architecture.nodes.length > 0) {
                 drawerItems.push({
@@ -1988,6 +2038,14 @@ function BriefPanelCore({
                   id: "decisions",
                   label: "Decisions",
                   count: branch.decisions.length,
+                });
+              }
+              if (adrs.length > 0) {
+                drawerItems.push({
+                  id: "adrs",
+                  label: "ADRs",
+                  count: adrs.length,
+                  badgeText: branchAdrCount > 0 ? `${branchAdrCount} new` : undefined,
                 });
               }
               if (branch.updates.length > 0) {
@@ -2053,6 +2111,17 @@ function BriefPanelCore({
                           {typeof item.count === "number" ? (
                             <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
                               {item.count}
+                            </Text>
+                          ) : null}
+                          {item.badgeText ? (
+                            <Text
+                              style={{
+                                fontSize: TYPE.meta,
+                                fontWeight: "600",
+                                color: theme.colors.statusSuccess,
+                              }}
+                            >
+                              · {item.badgeText}
                             </Text>
                           ) : null}
                         </Pressable>
@@ -2153,6 +2222,8 @@ function BriefPanelCore({
                         </View>
                       ))}
                     </View>
+                  ) : effectiveDrawer === "adrs" ? (
+                    <ProjectAdrList adrs={adrs} theme={theme} />
                   ) : effectiveDrawer === "history" ? (
                     <HistoryList updates={branch.updates} theme={theme} />
                   ) : effectiveDrawer === "blurb" && shareCopy ? (

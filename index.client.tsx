@@ -34,7 +34,8 @@ function BriefInboxSidebarItem({
         acc +
         Math.max(s.openQuestions, s.needsCallDecisions) +
         s.failedDeliveries +
-        (s.grillReadyToLock ? 1 : 0),
+        (s.grillReadyToLock ? 1 : 0) +
+        (s.qaReady ? 1 : 0),
       0,
     );
 

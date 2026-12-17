@@ -21,6 +21,7 @@ import {
   type RepoBaseline,
   type VerificationReport,
 } from "../shared/schema";
+import { discoverProjectAdrs } from "./adrs";
 import { renderBriefHtml } from "./html";
 
 const execFileAsync = promisify(execFile);
@@ -1151,8 +1152,18 @@ export async function loadWorkspaceBrief(
   }
 
   const parseError = branchRes.error ?? repoRes.error;
-  const git = await computeGitBriefState(paths, branch, signal);
-  const htmlExists = await fileExists(paths.htmlPath);
+  const [git, htmlExists, adrs] = await Promise.all([
+    computeGitBriefState(paths, branch, signal),
+    fileExists(paths.htmlPath),
+    discoverProjectAdrs({
+      briefRoot: paths.briefRoot,
+      repoRoot: paths.repoRoot,
+      isGitRepo: paths.isGitRepo,
+      branchName: paths.branchName,
+      branch,
+      signal,
+    }),
+  ]);
   const summary = summarizeBranchBrief(branch, Boolean(repo), git, parseError);
 
   return {
@@ -1164,6 +1175,7 @@ export async function loadWorkspaceBrief(
     parseError,
     availableBriefs: [],
     subagents: [],
+    adrs,
     branch,
     repo,
     git,

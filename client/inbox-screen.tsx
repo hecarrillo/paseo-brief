@@ -1,5 +1,6 @@
 import {
   type PluginScreenProps,
+  useHosts,
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
@@ -15,15 +16,17 @@ import {
   getInboxIndexSummaryRpc,
   getInboxRpc,
   getMonitorsRpc,
+  resolveQaRpc,
   submitBatchRpc,
   updateDecisionStatusRpc,
   type AttachedImageInput,
   type InboxPendingDecision,
   type InboxProjectItem,
+  type InboxQaItem,
   type InboxQuestionItem,
   type InboxReadyGrill,
 } from "../shared/contracts";
-import { compareQuestionsInOrder } from "../shared/schema";
+import { compareQuestionsInOrder, type QaHandoffStatus } from "../shared/schema";
 import { companionSettings } from "../shared/settings";
 import {
   BatchSendBar,
@@ -52,6 +55,7 @@ import {
   SurfaceCard,
   ThinProgressBar,
 } from "./primitives";
+import { DevQaHandoffCard } from "./qa-adr";
 import {
   questionKindColor,
   questionKindLabel,
@@ -110,6 +114,21 @@ type WaitingEntry =
       timestampMs: number;
       timestampIso: string;
       item: InboxPendingDecision;
+    }
+  | {
+      key: string;
+      groupKey: string;
+      type: "qa";
+      workspaceId: string;
+      briefId: string;
+      title: string;
+      subtitle: string;
+      kindLabel: string;
+      kindColor: string;
+      age: string;
+      timestampMs: number;
+      timestampIso: string;
+      item: InboxQaItem;
     };
 
 interface WaitingGroup {
@@ -117,11 +136,15 @@ interface WaitingGroup {
   workspaceId: string;
   briefId: string;
   projectTitle: string;
+  projectName: string;
+  hostId: string;
+  hostLabel: string;
   repoBranch: string;
   agentId: string | null;
   project: InboxProjectItem | null;
   latestTimestampMs: number;
   latestAge: string;
+  hasQaReady: boolean;
   entries: WaitingEntry[];
 }
 
@@ -170,6 +193,7 @@ function makeGroupKey(workspaceId: string, briefId?: string): string {
 
 export function BriefInboxScreen({
   theme,
+  host,
   layout,
   navigation,
   openBriefForWorkspace,
@@ -178,6 +202,7 @@ export function BriefInboxScreen({
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const clientHosts = useHosts();
   const settings = useSettings(companionSettings);
   const compactBeforeSend =
     settings.status === "ready" ? settings.values.compactBeforeSendDefault : false;
@@ -193,6 +218,10 @@ export function BriefInboxScreen({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [compactShowPartsKey, setCompactShowPartsKey] = useState<string | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [hostFilter, setHostFilter] = useState<string>("all");
+  const [projectFilter, setProjectFilter] = useState<string>("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+  const [qaOnly, setQaOnly] = useState(false);
   const [queuesByGroup, setQueuesByGroup] = useState<Record<string, ProjectQueueState>>({});
   const [sendingAll, setSendingAll] = useState(false);
   const [askTurns, setAskTurns] = useState<AskTurn[]>([]);
@@ -204,6 +233,7 @@ export function BriefInboxScreen({
   const answerQuestion = useRpc(answerQuestionRpc);
   const closeQuestion = useRpc(closeQuestionRpc);
   const completeGrill = useRpc(completeGrillRpc);
+  const resolveQa = useRpc(resolveQaRpc);
   const updateDecisionStatus = useRpc(updateDecisionStatusRpc);
   const submitBatch = useRpc(submitBatchRpc);
 
@@ -497,9 +527,46 @@ export function BriefInboxScreen({
     },
   });
 
-  const data = inboxQuery.data;
+  const resolveQaMutation = useMutation({
+    mutationFn: resolveQa,
+    onMutate: async (vars) => {
+      toast.show(vars.status === "passed" ? "Marking Dev QA passed..." : "Sending QA feedback...", {
+        variant: "info",
+        durationMs: 1800,
+      });
+      await queryClient.cancelQueries({ queryKey: inboxQueryKey });
+      const prev = queryClient.getQueryData<InboxData>(inboxQueryKey);
+      if (prev && vars.status !== "ready") {
+        queryClient.setQueryData<InboxData>(inboxQueryKey, {
+          ...prev,
+          qaReadyItems: (prev.qaReadyItems ?? []).filter(
+            (q) =>
+              !(
+                q.workspaceId === vars.workspaceId &&
+                (q.briefId || "branch") === (vars.briefId || "branch")
+              ),
+          ),
+        });
+      }
+      return { prev };
+    },
+    onSuccess: (res) => {
+      invalidateAll();
+      toast.show(res.note, {
+        variant: res.status === "passed" ? "success" : "info",
+      });
+    },
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(inboxQueryKey, ctx.prev);
+      toast.error(err instanceof Error ? err.message : "Could not update Dev QA");
+    },
+  });
 
-  const { groups, allEntries } = useMemo(() => {
+  const data = inboxQuery.data;
+  const currentHostId = data?.host?.id ?? host?.id ?? "local";
+  const currentHostLabel = data?.host?.label ?? host?.label ?? "This computer";
+
+  const { rawGroups, totalWaitingCount, totalQaReadyCount } = useMemo(() => {
     const groupMap = new Map<string, WaitingGroup>();
 
     const projectByKey = new Map<string, InboxProjectItem>();
@@ -514,6 +581,9 @@ export function BriefInboxScreen({
       repoName: string,
       branchName: string,
       agentId: string | null,
+      projectName?: string,
+      itemHostId?: string,
+      itemHostLabel?: string,
     ): WaitingGroup => {
       const gk = makeGroupKey(workspaceId, briefId);
       let g = groupMap.get(gk);
@@ -524,11 +594,15 @@ export function BriefInboxScreen({
           workspaceId,
           briefId,
           projectTitle: proj?.title || fallbackName,
+          projectName: projectName || proj?.projectName || repoName,
+          hostId: itemHostId || proj?.hostId || currentHostId,
+          hostLabel: itemHostLabel || proj?.hostLabel || currentHostLabel,
           repoBranch: `${repoName}/${branchName}`,
           agentId: agentId ?? proj?.primaryAgentId ?? null,
           project: proj ?? null,
           latestTimestampMs: 0,
           latestAge: "",
+          hasQaReady: false,
           entries: [],
         };
         groupMap.set(gk, g);
@@ -551,6 +625,9 @@ export function BriefInboxScreen({
         grill.repoName,
         grill.branchName,
         grill.agentId,
+        grill.projectName,
+        grill.hostId,
+        grill.hostLabel,
       );
       const tsIso = grill.grill.startedAt;
       const tsMs = parseTimestampMs(tsIso);
@@ -573,6 +650,47 @@ export function BriefInboxScreen({
       recordGroupTimestamp(g, tsMs, tsIso);
     }
 
+    for (const qaItem of data?.qaReadyItems ?? []) {
+      const g = ensureGroup(
+        qaItem.workspaceId,
+        qaItem.briefId,
+        qaItem.workspaceName,
+        qaItem.repoName,
+        qaItem.branchName,
+        qaItem.agentId,
+        qaItem.projectName,
+        qaItem.hostId,
+        qaItem.hostLabel,
+      );
+      g.hasQaReady = true;
+      const tsIso = qaItem.updatedAt;
+      const tsMs = parseTimestampMs(tsIso);
+      const envLabel = (qaItem.qa.env || "dev").toUpperCase();
+      const entry: WaitingEntry = {
+        key: `qa:${g.groupKey}`,
+        groupKey: g.groupKey,
+        type: "qa",
+        workspaceId: qaItem.workspaceId,
+        briefId: qaItem.briefId,
+        title: qaItem.qa.gatedTo
+          ? `Test on ${qaItem.qa.env || "dev"} (${qaItem.qa.gatedTo})`
+          : `Ready for functional QA on ${qaItem.qa.env || "dev"}`,
+        subtitle: qaItem.qa.featureFlag
+          ? `Flag: ${qaItem.qa.featureFlag}`
+          : qaItem.qa.branch
+            ? `Merged to ${qaItem.qa.branch}`
+            : qaItem.projectTitle,
+        kindLabel: `${envLabel} QA`,
+        kindColor: theme.colors.accent,
+        age: formatShortTime(tsIso),
+        timestampMs: tsMs,
+        timestampIso: tsIso,
+        item: qaItem,
+      };
+      g.entries.push(entry);
+      recordGroupTimestamp(g, tsMs, tsIso);
+    }
+
     const seenQuestions = new Set<string>();
     const combinedQuestions = [
       ...(data?.openQuestions ?? []),
@@ -589,6 +707,9 @@ export function BriefInboxScreen({
         q.repoName,
         q.branchName,
         q.agentId,
+        q.projectName,
+        q.hostId,
+        q.hostLabel,
       );
       const tsIso = q.question.askedAt;
       const tsMs = parseTimestampMs(tsIso);
@@ -625,6 +746,9 @@ export function BriefInboxScreen({
         d.repoName,
         d.branchName,
         d.agentId,
+        d.projectName,
+        d.hostId,
+        d.hostLabel,
       );
       const tsIso = d.decision.updatedAt;
       const tsMs = parseTimestampMs(tsIso);
@@ -656,9 +780,143 @@ export function BriefInboxScreen({
       return a.projectTitle.localeCompare(b.projectTitle);
     });
 
-    const flat = sortedGroups.flatMap((g) => g.entries);
-    return { groups: sortedGroups, allEntries: flat };
-  }, [data, theme]);
+    const totalWaiting = sortedGroups.reduce((acc, g) => acc + g.entries.length, 0);
+    return {
+      rawGroups: sortedGroups,
+      totalWaitingCount: totalWaiting,
+      totalQaReadyCount: (data?.qaReadyItems ?? []).length,
+    };
+  }, [data, theme, currentHostId, currentHostLabel]);
+
+  const rawProjects = data?.projects ?? [];
+
+  // Build available computers (hosts) from Paseo client `useHosts()` + server `knownHosts` + current host.
+  const availableHosts = useMemo(() => {
+    const byId = new Map<string, { id: string; label: string; status: string; count: number }>();
+    const addHost = (id: string, label: string, status: string) => {
+      if (!id) return;
+      const prev = byId.get(id);
+      if (!prev) {
+        byId.set(id, { id, label: label || id, status, count: 0 });
+      } else if (status === "online" && prev.status !== "online") {
+        prev.status = "online";
+      }
+    };
+    addHost(currentHostId, currentHostLabel, "online");
+    for (const h of data?.knownHosts ?? []) {
+      addHost(h.id, h.label, h.status);
+    }
+    for (const h of clientHosts ?? []) {
+      addHost(h.serverId, h.label, h.status);
+    }
+    if (segment === "waiting") {
+      for (const g of rawGroups) {
+        addHost(g.hostId, g.hostLabel, "online");
+        const rec = byId.get(g.hostId);
+        if (rec) rec.count += g.entries.length;
+      }
+    } else {
+      for (const p of rawProjects) {
+        const hId = p.hostId || currentHostId;
+        const hLabel = p.hostLabel || currentHostLabel;
+        addHost(hId, hLabel, "online");
+        const rec = byId.get(hId);
+        if (rec) rec.count += 1;
+      }
+    }
+    return [...byId.values()].sort((a, b) => {
+      if (a.id === currentHostId && b.id !== currentHostId) return -1;
+      if (b.id === currentHostId && a.id !== currentHostId) return 1;
+      return a.label.localeCompare(b.label);
+    });
+  }, [clientHosts, data?.knownHosts, currentHostId, currentHostLabel, rawGroups, rawProjects, segment]);
+
+  // Build available project/repo buckets respecting the selected computer.
+  const availableProjects = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (segment === "waiting") {
+      for (const g of rawGroups) {
+        if (hostFilter !== "all" && g.hostId !== hostFilter) continue;
+        const name = g.projectName || g.repoBranch.split("/")[0] || "workspace";
+        counts.set(name, (counts.get(name) ?? 0) + g.entries.length);
+      }
+    } else {
+      for (const p of rawProjects) {
+        const hId = p.hostId || currentHostId;
+        if (hostFilter !== "all" && hId !== hostFilter) continue;
+        const name = p.projectName || p.repoName;
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [rawGroups, rawProjects, hostFilter, currentHostId, segment]);
+
+  // Build specific workspace/branch options when a project is selected.
+  const availableWorkspaces = useMemo(() => {
+    if (projectFilter === "all") return [];
+    const seen = new Map<string, { id: string; label: string; count: number }>();
+    if (segment === "waiting") {
+      for (const g of rawGroups) {
+        if (hostFilter !== "all" && g.hostId !== hostFilter) continue;
+        const pName = g.projectName || g.repoBranch.split("/")[0] || "workspace";
+        if (pName !== projectFilter) continue;
+        const prev = seen.get(g.workspaceId);
+        if (prev) prev.count += g.entries.length;
+        else seen.set(g.workspaceId, { id: g.workspaceId, label: g.projectTitle, count: g.entries.length });
+      }
+    } else {
+      for (const p of rawProjects) {
+        const hId = p.hostId || currentHostId;
+        if (hostFilter !== "all" && hId !== hostFilter) continue;
+        if ((p.projectName || p.repoName) !== projectFilter) continue;
+        if (!seen.has(p.workspaceId)) {
+          seen.set(p.workspaceId, { id: p.workspaceId, label: p.title || p.branchName, count: 1 });
+        }
+      }
+    }
+    return [...seen.values()];
+  }, [projectFilter, hostFilter, rawGroups, rawProjects, currentHostId, segment]);
+
+  const { groups, allEntries } = useMemo(() => {
+    const filtered: WaitingGroup[] = [];
+    for (const g of rawGroups) {
+      if (hostFilter !== "all" && g.hostId !== hostFilter) continue;
+      const pName = g.projectName || g.repoBranch.split("/")[0] || "workspace";
+      if (projectFilter !== "all" && pName !== projectFilter) continue;
+      if (workspaceFilter !== "all" && g.workspaceId !== workspaceFilter) continue;
+      const entries = qaOnly ? g.entries.filter((e) => e.type === "qa") : g.entries;
+      if (entries.length === 0) continue;
+      filtered.push(entries.length === g.entries.length ? g : { ...g, entries });
+    }
+    return {
+      groups: filtered,
+      allEntries: filtered.flatMap((g) => g.entries),
+    };
+  }, [rawGroups, hostFilter, projectFilter, workspaceFilter, qaOnly]);
+
+  const filteredProjects = useMemo(() => {
+    return rawProjects.filter((p) => {
+      const hId = p.hostId || currentHostId;
+      if (hostFilter !== "all" && hId !== hostFilter) return false;
+      const pName = p.projectName || p.repoName;
+      if (projectFilter !== "all" && pName !== projectFilter) return false;
+      if (workspaceFilter !== "all" && p.workspaceId !== workspaceFilter) return false;
+      if (qaOnly && !p.summary.qaReady) return false;
+      return true;
+    });
+  }, [rawProjects, hostFilter, projectFilter, workspaceFilter, qaOnly, currentHostId]);
+
+  const hasActiveFilters =
+    hostFilter !== "all" || projectFilter !== "all" || workspaceFilter !== "all" || qaOnly;
+
+  const clearFilters = () => {
+    setHostFilter("all");
+    setProjectFilter("all");
+    setWorkspaceFilter("all");
+    setQaOnly(false);
+  };
 
   // Keep a valid item selected on wide master-detail view.
   useEffect(() => {
@@ -1009,6 +1267,21 @@ export function BriefInboxScreen({
               })
             }
           />
+        ) : entry.type === "qa" ? (
+          <DevQaHandoffCard
+            qa={entry.item.qa}
+            theme={theme}
+            busy={resolveQaMutation.isPending}
+            onResolve={(status: QaHandoffStatus, note?: string) =>
+              resolveQaMutation.mutate({
+                workspaceId: entry.workspaceId,
+                briefId: entry.briefId,
+                status,
+                note,
+                notifyAgent: true,
+              })
+            }
+          />
         ) : entry.type === "grill" ? (
           <GrillBanner
             session={entry.item.grill}
@@ -1200,13 +1473,17 @@ export function BriefInboxScreen({
                 {
                   id: "waiting",
                   label: "Needs you",
-                  countText: String(allEntries.length),
-                  dotColor: allEntries.length > 0 ? theme.colors.statusWarning : undefined,
+                  countText: hasActiveFilters
+                    ? `${allEntries.length}/${totalWaitingCount}`
+                    : String(totalWaitingCount),
+                  dotColor: totalWaitingCount > 0 ? theme.colors.statusWarning : undefined,
                 },
                 {
                   id: "projects",
                   label: "Projects",
-                  countText: String(projects.length),
+                  countText: hasActiveFilters
+                    ? `${filteredProjects.length}/${rawProjects.length}`
+                    : String(rawProjects.length),
                 },
                 {
                   id: "health",
@@ -1309,16 +1586,335 @@ export function BriefInboxScreen({
         onRefresh={() => refreshMonitorsMutation.mutate()}
       />
 
+      {/* Computer, Workspace/Project, and Dev QA filters (mirrors Paseo sidebar filters) */}
+      {(segment === "waiting" || segment === "projects") &&
+      (availableHosts.length > 0 || availableProjects.length > 1 || totalQaReadyCount > 0) ? (
+        <View
+          style={{
+            paddingHorizontal: SPACE.lg,
+            paddingVertical: SPACE.sm,
+            gap: SPACE.xs,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: SPACE.xs,
+            }}
+          >
+            {/* Computer filter pills */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginRight: 4 }}>
+              <Icon name="Monitor" size={12} color={theme.colors.foregroundMuted} />
+              <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                Computer
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setHostFilter("all")}
+              style={({ pressed }) => ({
+                paddingHorizontal: SPACE.sm,
+                paddingVertical: 3,
+                borderRadius: RADIUS.sm,
+                backgroundColor:
+                  hostFilter === "all" ? theme.colors.surface2 : "transparent",
+                borderWidth: 1,
+                borderColor:
+                  hostFilter === "all" ? theme.colors.accent : theme.colors.border,
+                opacity: pressed ? 0.72 : 1,
+              })}
+            >
+              <Text
+                style={{
+                  fontSize: TYPE.meta,
+                  fontWeight: hostFilter === "all" ? "600" : "500",
+                  color:
+                    hostFilter === "all"
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                }}
+              >
+                All
+              </Text>
+            </Pressable>
+            {availableHosts.map((h) => {
+              const active = hostFilter === h.id;
+              const online = h.status === "online";
+              return (
+                <Pressable
+                  key={h.id}
+                  accessibilityRole="button"
+                  onPress={() => setHostFilter(active ? "all" : h.id)}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: SPACE.sm,
+                    paddingVertical: 3,
+                    borderRadius: RADIUS.sm,
+                    backgroundColor: active ? theme.colors.surface2 : "transparent",
+                    borderWidth: 1,
+                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                    opacity: pressed ? 0.72 : 1,
+                  })}
+                >
+                  <StatusDot
+                    color={online ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+                    size={6}
+                  />
+                  <Text
+                    style={{
+                      fontSize: TYPE.meta,
+                      fontWeight: active ? "600" : "500",
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {h.label}
+                    {h.count > 0 ? ` (${h.count})` : ""}
+                  </Text>
+                </Pressable>
+              );
+            })}
+
+            {/* Dev QA quick filter */}
+            {totalQaReadyCount > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setQaOnly((v) => !v)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: SPACE.sm,
+                  paddingVertical: 3,
+                  marginLeft: SPACE.sm,
+                  borderRadius: RADIUS.sm,
+                  backgroundColor: qaOnly ? theme.colors.accent : theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: qaOnly ? theme.colors.accent : theme.colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Icon
+                  name="FlaskConical"
+                  size={12}
+                  color={qaOnly ? theme.colors.accentForeground : theme.colors.accent}
+                />
+                <Text
+                  style={{
+                    fontSize: TYPE.meta,
+                    fontWeight: "600",
+                    color: qaOnly ? theme.colors.accentForeground : theme.colors.accent,
+                  }}
+                >
+                  Dev QA ({totalQaReadyCount})
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {hasActiveFilters ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={clearFilters}
+                style={({ pressed }) => ({
+                  paddingHorizontal: SPACE.xs,
+                  paddingVertical: 3,
+                  marginLeft: "auto",
+                  opacity: pressed ? 0.7 : 1,
+                })}
+              >
+                <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
+                  Clear filters
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {/* Workspace / Project filter pills */}
+          {availableProjects.length > 0 ? (
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: SPACE.xs,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginRight: 4 }}>
+                <Icon name="FolderGit2" size={12} color={theme.colors.foregroundMuted} />
+                <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                  Workspace
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setProjectFilter("all");
+                  setWorkspaceFilter("all");
+                }}
+                style={({ pressed }) => ({
+                  paddingHorizontal: SPACE.sm,
+                  paddingVertical: 3,
+                  borderRadius: RADIUS.sm,
+                  backgroundColor:
+                    projectFilter === "all" ? theme.colors.surface2 : "transparent",
+                  borderWidth: 1,
+                  borderColor:
+                    projectFilter === "all" ? theme.colors.accent : theme.colors.border,
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    fontSize: TYPE.meta,
+                    fontWeight: projectFilter === "all" ? "600" : "500",
+                    color:
+                      projectFilter === "all"
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                  }}
+                >
+                  All
+                </Text>
+              </Pressable>
+              {availableProjects.map((proj) => {
+                const active = projectFilter === proj.name;
+                return (
+                  <Pressable
+                    key={proj.name}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      if (active) {
+                        setProjectFilter("all");
+                        setWorkspaceFilter("all");
+                      } else {
+                        setProjectFilter(proj.name);
+                        setWorkspaceFilter("all");
+                      }
+                    }}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: SPACE.sm,
+                      paddingVertical: 3,
+                      borderRadius: RADIUS.sm,
+                      backgroundColor: active ? theme.colors.surface2 : "transparent",
+                      borderWidth: 1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                      opacity: pressed ? 0.72 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        fontSize: TYPE.meta,
+                        fontWeight: active ? "600" : "500",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {proj.name} ({proj.count})
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {/* Worktree / session sub-filter when a project has multiple workspaces */}
+          {availableWorkspaces.length > 1 ? (
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: SPACE.xs,
+                paddingLeft: 16,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setWorkspaceFilter("all")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: SPACE.xs,
+                  paddingVertical: 2,
+                  borderRadius: RADIUS.sm,
+                  backgroundColor:
+                    workspaceFilter === "all" ? theme.colors.surface2 : "transparent",
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    fontSize: TYPE.meta,
+                    fontWeight: workspaceFilter === "all" ? "600" : "400",
+                    color:
+                      workspaceFilter === "all"
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                  }}
+                >
+                  All in {projectFilter}
+                </Text>
+              </Pressable>
+              {availableWorkspaces.slice(0, 12).map((ws) => {
+                const active = workspaceFilter === ws.id;
+                return (
+                  <Pressable
+                    key={ws.id}
+                    accessibilityRole="button"
+                    onPress={() => setWorkspaceFilter(active ? "all" : ws.id)}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: SPACE.xs,
+                      paddingVertical: 2,
+                      borderRadius: RADIUS.sm,
+                      backgroundColor: active ? theme.colors.surface2 : "transparent",
+                      opacity: pressed ? 0.72 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        fontSize: TYPE.meta,
+                        fontWeight: active ? "600" : "400",
+                        color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {ws.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       {/* Segment 1: Needs you (master-detail on wide, single list on compact) */}
       {segment === "waiting" ? (
         allEntries.length === 0 ? (
           <View style={{ flex: 1, padding: SPACE.xl, gap: SPACE.sm }}>
             <Text style={{ fontSize: TYPE.heading, fontWeight: "600", color: theme.colors.foreground }}>
-              All clear
+              {hasActiveFilters ? "No matching items" : "All clear"}
             </Text>
             <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
-              No questions, plans ready to lock, or decisions waiting on you.
+              {hasActiveFilters
+                ? hostFilter !== "all" && hostFilter !== currentHostId
+                  ? `This Brief Inbox is hosted on ${currentHostLabel}. Switch to the selected computer in Paseo or clear filters to view ${currentHostLabel}'s briefs.`
+                  : "No open questions, plans ready to lock, or Dev QA items match the current filters."
+                : "No questions, plans ready to lock, Dev QA handoffs, or decisions waiting on you."}
             </Text>
+            {hasActiveFilters ? (
+              <View style={{ alignItems: "flex-start", paddingTop: SPACE.xs }}>
+                <ActionButton
+                  label="Clear filters"
+                  variant="text"
+                  theme={theme}
+                  onPress={clearFilters}
+                />
+              </View>
+            ) : null}
           </View>
         ) : isMasterDetail ? (
           <View style={{ flex: 1, flexDirection: "row" }}>
@@ -1676,17 +2272,33 @@ export function BriefInboxScreen({
             paddingBottom: 48,
           }}
         >
-          {projects.length === 0 ? (
-            <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
-              No active Shared Briefs yet.
-            </Text>
+          {filteredProjects.length === 0 ? (
+            <View style={{ gap: SPACE.sm }}>
+              <Text style={{ fontSize: TYPE.body, color: theme.colors.foregroundMuted }}>
+                {hasActiveFilters
+                  ? hostFilter !== "all" && hostFilter !== currentHostId
+                    ? `No briefs from that computer on ${currentHostLabel}. Switch to that computer in Paseo or clear filters.`
+                    : "No Shared Briefs match the current filters."
+                  : "No active Shared Briefs yet."}
+              </Text>
+              {hasActiveFilters ? (
+                <View style={{ alignItems: "flex-start" }}>
+                  <ActionButton
+                    label="Clear filters"
+                    variant="text"
+                    theme={theme}
+                    onPress={clearFilters}
+                  />
+                </View>
+              ) : null}
+            </View>
           ) : (
-            projects.map((proj, idx) => (
+            filteredProjects.map((proj, idx) => (
               <ProjectDenseRow
                 key={makeGroupKey(proj.workspaceId, proj.briefId)}
                 project={proj}
                 theme={theme}
-                isLast={idx === projects.length - 1}
+                isLast={idx === filteredProjects.length - 1}
                 onOpenBrief={() => {
                   navigation?.openWorkspace({ workspaceId: proj.workspaceId, focusHost: true });
                   openBriefForWorkspace(
@@ -1761,7 +2373,8 @@ function ProjectDenseRow({
   const waiting =
     project.summary.openQuestions +
     project.summary.needsCallDecisions +
-    (project.grillStatus === "ready_to_lock" ? 1 : 0);
+    (project.grillStatus === "ready_to_lock" ? 1 : 0) +
+    (project.summary.qaReady ? 1 : 0);
   const dotColor =
     waiting > 0
       ? theme.colors.statusWarning
@@ -1828,10 +2441,18 @@ function ProjectDenseRow({
               numberOfLines={1}
             >
               {project.repoName}/{project.branchName}
+              {project.hostLabel ? ` · ${project.hostLabel}` : ""}
             </Text>
           </Pressable>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.sm, flexShrink: 0 }}>
+            {project.summary.qaReady ? (
+              <BadgePill
+                label={`${(project.summary.qaEnv || "dev").toUpperCase()} QA`}
+                color={theme.colors.accent}
+                backgroundColor={theme.colors.surface2}
+              />
+            ) : null}
             <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
               {pct}% · {project.statusLabel || stageLabel(project.explicitStage ?? undefined)}
               {waiting > 0 ? ` · ${waiting} waiting` : ""}
