@@ -37,10 +37,62 @@ export function splitSentences(text: string): string[] {
     .filter(Boolean);
 }
 
+const URL_RE = /https?:\/\/\S+/g;
+const METHOD_CALL_RE =
+  /(?<![A-Za-z0-9_/-])\b[a-z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\([^()\n]{0,40}\)/g;
+const SOURCE_PATH_RE =
+  /(?:^|[\s(`"'])(?:src|app|packages|server|client|lib|scripts|migrations|db)\/[A-Za-z0-9_./-]+/g;
+const CODE_FILE_RE =
+  /\b[A-Za-z0-9_-]+\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|sql)\b/gi;
+const SNAKE_SYMBOL_RE = /(?<![A-Za-z0-9_/:-])\b[a-z][a-z0-9]*_[a-z0-9_]+\b/g;
+const MIGRATION_NUM_RE = /\b(?:migration\s+)?0\d{3}\b/gi;
+const SQL_MAINT_CMD_RE = /\b(?:VACUUM(?:\s+FULL)?|REINDEX|ANALYZE)\b/g;
+
+/**
+ * Deterministic Software-Architect presentation guard.
+ * Blocks methods/function calls, source file paths, raw snake_case DB/code symbols,
+ * sequential migration numbers, and low-level SQL commands from leaking into
+ * architect-facing plans, briefs, decisions, and options.
+ */
+export function validateNoImplementationJargon(
+  field: string,
+  text: string,
+  options?: { allowSnakeCase?: boolean },
+): string[] {
+  const sanitized = text.replace(URL_RE, " ");
+  const found: string[] = [];
+
+  const collect = (re: RegExp, kind: string) => {
+    re.lastIndex = 0;
+    const matches = sanitized.match(re);
+    if (matches && matches.length > 0) {
+      const sample = matches
+        .slice(0, 2)
+        .map((m) => m.trim().replace(/^[(`"']+/, ""))
+        .join(", ");
+      found.push(`${kind} (${sample})`);
+    }
+  };
+
+  collect(METHOD_CALL_RE, "function/method call");
+  collect(SOURCE_PATH_RE, "source file path");
+  collect(CODE_FILE_RE, "code file name");
+  if (!options?.allowSnakeCase) {
+    collect(SNAKE_SYMBOL_RE, "raw code/column symbol");
+  }
+  collect(MIGRATION_NUM_RE, "migration number");
+  collect(SQL_MAINT_CMD_RE, "low-level SQL command");
+
+  if (found.length === 0) return [];
+  return [
+    `${field}: contains implementation jargon — ${found.join("; ")}. Write for a Software Architect in terms of data models, data structures, and design paradigms (keep methods, file paths, and migration numbers in proof[] or files[]).`,
+  ];
+}
+
 export function validateSteText(
   field: string,
   text: string,
-  options: { maxSentences: number; maxWordsPerSentence: number },
+  options: { maxSentences: number; maxWordsPerSentence: number; allowImplementationJargon?: boolean },
 ): string[] {
   const errors: string[] = [];
   const sentences = splitSentences(text);
@@ -57,6 +109,9 @@ export function validateSteText(
       );
     }
   }
+  if (!options.allowImplementationJargon) {
+    errors.push(...validateNoImplementationJargon(field, text));
+  }
   return errors;
 }
 
@@ -65,6 +120,7 @@ export function validateShortLabel(
   text: string,
   maxWords: number,
   maxChars: number,
+  options?: { allowImplementationJargon?: boolean },
 ): string[] {
   const errors: string[] = [];
   const words = countWords(text);
@@ -73,6 +129,9 @@ export function validateShortLabel(
   }
   if (text.trim().length > maxChars) {
     errors.push(`${field}: ${text.trim().length} chars exceeds max ${maxChars}: "${text}"`);
+  }
+  if (!options?.allowImplementationJargon) {
+    errors.push(...validateNoImplementationJargon(field, text));
   }
   return errors;
 }
@@ -111,6 +170,7 @@ export function validateArchitecture(
         ...validateSteText(`node "${node.id}" verifiedSummary`, node.verifiedSummary, {
           maxSentences: 2,
           maxWordsPerSentence: 25,
+          allowImplementationJargon: true,
         }),
       );
     }
@@ -187,6 +247,7 @@ export function validateResultCards(
   cards: readonly ResultCard[],
   validNodeIds: ReadonlySet<string>,
   maxCards = 12,
+  options?: { enforceArchitectLanguage?: boolean },
 ): string[] {
   const errors: string[] = [];
   if (cards.length > maxCards) {
@@ -204,6 +265,10 @@ export function validateResultCards(
     if (card.summary.trim().length > 320) {
       errors.push(`${label}: summary exceeds 320 chars (keep it concise).`);
     }
+    if (options?.enforceArchitectLanguage) {
+      errors.push(...validateNoImplementationJargon(`${label} title`, card.title));
+      errors.push(...validateNoImplementationJargon(`${label} summary`, card.summary));
+    }
     if (card.nodeId && validNodeIds.size > 0 && !validNodeIds.has(card.nodeId)) {
       errors.push(`${label}: unknown nodeId "${card.nodeId}".`);
     }
@@ -215,6 +280,7 @@ export function validateQuestion(
   question: Pick<
     OpenQuestion,
     | "id"
+    | "kind"
     | "title"
     | "prompt"
     | "whyNow"
@@ -223,29 +289,35 @@ export function validateQuestion(
     | "options"
     | "cards"
     | "visual"
+    | "diagram"
   >,
   validDecisionIds: ReadonlySet<string>,
   validNodeIds: ReadonlySet<string>,
 ): string[] {
   const errors: string[] = [];
+  const isOperationalCard = question.kind === "action" || question.kind === "approval";
+
   errors.push(
     ...validateShortLabel(
       `question "${question.id}" title`,
       question.title,
       STE_LIMITS.maxTitleWords,
       STE_LIMITS.maxTitleChars,
+      { allowImplementationJargon: isOperationalCard },
     ),
   );
   errors.push(
     ...validateSteText(`question "${question.id}" whyNow`, question.whyNow, {
       maxSentences: 2,
       maxWordsPerSentence: STE_LIMITS.maxSentenceWords,
+      allowImplementationJargon: isOperationalCard,
     }),
   );
   errors.push(
     ...validateSteText(`question "${question.id}" prompt`, question.prompt, {
       maxSentences: STE_LIMITS.maxPromptSentences,
       maxWordsPerSentence: STE_LIMITS.maxSentenceWords,
+      allowImplementationJargon: isOperationalCard,
     }),
   );
 
@@ -264,12 +336,15 @@ export function validateQuestion(
 
   for (const opt of question.options) {
     errors.push(
-      ...validateShortLabel(`option "${opt.id}" label`, opt.label, 8, 60),
+      ...validateShortLabel(`option "${opt.id}" label`, opt.label, 8, 60, {
+        allowImplementationJargon: isOperationalCard,
+      }),
     );
     errors.push(
       ...validateSteText(`option "${opt.id}" summary`, opt.summary, {
         maxSentences: 2,
         maxWordsPerSentence: STE_LIMITS.maxSentenceWords,
+        allowImplementationJargon: isOperationalCard,
       }),
     );
     if (opt.impact) {
@@ -277,6 +352,7 @@ export function validateQuestion(
         ...validateSteText(`option "${opt.id}" impact`, opt.impact, {
           maxSentences: 2,
           maxWordsPerSentence: STE_LIMITS.maxSentenceWords,
+          allowImplementationJargon: isOperationalCard,
         }),
       );
     }
@@ -284,12 +360,24 @@ export function validateQuestion(
 
   if (question.cards && question.cards.length > 0) {
     errors.push(
-      ...validateResultCards(`question "${question.id}" cards`, question.cards, validNodeIds, 8),
+      ...validateResultCards(`question "${question.id}" cards`, question.cards, validNodeIds, 8, {
+        enforceArchitectLanguage: !isOperationalCard,
+      }),
+    );
+  }
+
+  if (!isOperationalCard && !question.visual && !question.diagram?.trim()) {
+    errors.push(
+      `question "${question.id}": architectural decision cards must include a structured visual showing the data model or mechanics (kind: "entities" | "states" | "sequence" | "map" | "table").`,
     );
   }
 
   if (question.visual) {
-    errors.push(...validateVisual(`question "${question.id}" visual`, question.visual, validNodeIds));
+    errors.push(
+      ...validateVisual(`question "${question.id}" visual`, question.visual, validNodeIds, {
+        enforceArchitectLanguage: !isOperationalCard,
+      }),
+    );
   }
 
   return errors;
@@ -344,11 +432,17 @@ export function validateVisual(
   field: string,
   visual: BriefVisual,
   validNodeIds: ReadonlySet<string>,
+  options?: { enforceArchitectLanguage?: boolean },
 ): string[] {
   const errors: string[] = [];
   const checkPartId = (label: string, partId?: string) => {
     if (partId && validNodeIds.size > 0 && !validNodeIds.has(partId)) {
       errors.push(`${label}: unknown partId "${partId}".`);
+    }
+  };
+  const checkJargon = (label: string, text?: string, allowSnakeCase = false) => {
+    if (options?.enforceArchitectLanguage && text) {
+      errors.push(...validateNoImplementationJargon(label, text, { allowSnakeCase }));
     }
   };
 
@@ -358,6 +452,8 @@ export function validateVisual(
   if (visual.caption && visual.caption.trim().length > 220) {
     errors.push(`${field}: caption exceeds 220 chars.`);
   }
+  checkJargon(`${field} title`, visual.title);
+  checkJargon(`${field} caption`, visual.caption);
 
   switch (visual.kind) {
     case "map": {
@@ -435,6 +531,9 @@ export function validateVisual(
             `${field} row[${i}]: ${row.cells.length} cells does not match ${visual.columns.length} columns.`,
           );
         }
+        for (let c = 0; c < row.cells.length; c += 1) {
+          checkJargon(`${field} row[${i}] col[${c}]`, row.cells[c]);
+        }
         checkPartId(`${field} row[${i}]`, row.partId);
       }
       break;
@@ -449,6 +548,7 @@ export function validateVisual(
       const actorIds = new Set<string>();
       for (const actor of visual.actors) {
         actorIds.add(actor.id);
+        checkJargon(`${field} actor "${actor.id}"`, actor.label);
         checkPartId(`${field} actor "${actor.id}"`, actor.partId);
       }
       for (const msg of visual.messages) {
@@ -458,6 +558,7 @@ export function validateVisual(
         if (!actorIds.has(msg.to)) {
           errors.push(`${field}: message references unknown actor "${msg.to}".`);
         }
+        checkJargon(`${field} message "${msg.label}"`, msg.label);
         checkPartId(`${field} message "${msg.label}"`, msg.partId);
       }
       break;
@@ -472,6 +573,7 @@ export function validateVisual(
       const stateIds = new Set<string>();
       for (const st of visual.states) {
         stateIds.add(st.id);
+        checkJargon(`${field} state "${st.id}"`, st.label);
         checkPartId(`${field} state "${st.id}"`, st.partId);
       }
       if (visual.initial && !stateIds.has(visual.initial)) {
@@ -484,6 +586,7 @@ export function validateVisual(
         if (tr.to !== "[*]" && !stateIds.has(tr.to)) {
           errors.push(`${field}: transition references unknown state "${tr.to}".`);
         }
+        checkJargon(`${field} transition "${tr.from}->${tr.to}"`, tr.label);
         checkPartId(`${field} transition "${tr.from}->${tr.to}"`, tr.partId);
       }
       break;
@@ -498,6 +601,10 @@ export function validateVisual(
       const entityIds = new Set<string>();
       for (const ent of visual.entities) {
         entityIds.add(ent.id);
+        checkJargon(`${field} entity "${ent.id}"`, ent.label);
+        for (const f of ent.fields) {
+          checkJargon(`${field} entity "${ent.id}" field`, f, true);
+        }
         checkPartId(`${field} entity "${ent.id}"`, ent.partId);
       }
       for (const rel of visual.relations) {
@@ -507,6 +614,7 @@ export function validateVisual(
         if (!entityIds.has(rel.to)) {
           errors.push(`${field}: relation references unknown entity "${rel.to}".`);
         }
+        checkJargon(`${field} relation "${rel.from}->${rel.to}"`, rel.label);
       }
       break;
     }
@@ -535,7 +643,11 @@ export function validateVisuals(
     errors.push(`visuals: ${visuals.length} visuals exceeds max 4.`);
   }
   for (let i = 0; i < visuals.length; i += 1) {
-    errors.push(...validateVisual(`visuals[${i}]`, visuals[i], validNodeIds));
+    errors.push(
+      ...validateVisual(`visuals[${i}]`, visuals[i], validNodeIds, {
+        enforceArchitectLanguage: true,
+      }),
+    );
   }
   return errors;
 }

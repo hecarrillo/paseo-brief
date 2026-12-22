@@ -16,7 +16,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "verify:schemas": "npx --yes tsx scripts/verify-tool-schemas.ts"
+    "verify:schemas": "npx --yes tsx scripts/verify-tool-schemas.ts",
+    "verify:validation": "npx --yes tsx scripts/verify-validation.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "^0.19.1",

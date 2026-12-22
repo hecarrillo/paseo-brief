@@ -292,6 +292,7 @@ const visualMetaFields = {
   id: z.string().min(1).optional(),
   title: z.string().min(1).optional(),
   caption: z.string().min(1).optional(),
+  paradigm: z.string().min(1).optional(),
 };
 
 export const mapVisualItemSchema = z.object({
@@ -426,6 +427,8 @@ export type StatesVisual = z.infer<typeof statesVisualSchema>;
 export const entityNodeSchema = z.object({
   id: z.string().min(1),
   label: z.string().optional(),
+  structure: z.string().min(1).optional(),
+  owner: z.string().min(1).optional(),
   fields: z.array(z.string().min(1)).default([]),
   partId: z.string().min(1).optional(),
 });
@@ -473,6 +476,8 @@ export const questionOptionSchema = z.object({
   label: z.string().min(1),
   summary: z.string().min(1),
   impact: z.string().optional(),
+  paradigm: z.string().min(1).optional(),
+  dataStructure: z.string().min(1).optional(),
   recommended: z.boolean().default(false),
 });
 export type QuestionOption = z.infer<typeof questionOptionSchema>;

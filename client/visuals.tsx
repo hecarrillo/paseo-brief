@@ -10,12 +10,16 @@ import {
 import type {
   ArchitectureNode,
   BriefVisual,
+  BriefVisualKind,
+  EntitiesVisual,
   MapVisual,
+  SequenceVisual,
+  StatesVisual,
   StepsVisual,
   TableVisual,
   TreeVisual,
 } from "../shared/schema";
-import { HairlineDivider, StatusDot } from "./primitives";
+import { BadgePill, HairlineDivider, StatusDot } from "./primitives";
 import { nodeStatusColor, RADIUS, SPACE, toneColor, TYPE, type Theme } from "./tokens";
 import { FlowDiagram } from "./flow-diagram";
 
@@ -522,6 +526,694 @@ function NativeTableVisual({
   );
 }
 
+function splitEntityField(raw: string): { name: string; typeText: string | null } {
+  const trimmed = raw.trim();
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    return {
+      name: trimmed.slice(0, colonIdx).trim(),
+      typeText: trimmed.slice(colonIdx + 1).trim() || null,
+    };
+  }
+  const parts = trimmed.split(/\s+/);
+  if (parts.length === 2) {
+    return { name: parts[1], typeText: parts[0] };
+  }
+  return { name: trimmed, typeText: null };
+}
+
+function visualKindIcon(kind: BriefVisualKind): string {
+  switch (kind) {
+    case "entities":
+      return "Database";
+    case "states":
+      return "GitBranch";
+    case "sequence":
+      return "ArrowLeftRight";
+    case "map":
+      return "Network";
+    case "steps":
+      return "ListOrdered";
+    case "table":
+      return "Table";
+    case "tree":
+      return "GitFork";
+    default:
+      return "Compass";
+  }
+}
+
+function NativeEntitiesVisual({
+  visual,
+  partsById,
+  selectedPartId,
+  onSelectPart,
+  theme,
+}: {
+  visual: EntitiesVisual;
+  partsById?: ReadonlyMap<string, PartVisualMeta>;
+  selectedPartId?: string | null;
+  onSelectPart?: (partId: string) => void;
+  theme: Theme;
+}) {
+  const [mermaidMode, setMermaidMode] = useState(false);
+  const mermaidMd = useMemo(() => buildVisualMermaidMarkdown(visual), [visual]);
+  const linkedPartIds = useMemo(() => extractVisualPartIds(visual), [visual]);
+  const labelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of visual.entities) map.set(e.id, e.label?.trim() || e.id);
+    return map;
+  }, [visual.entities]);
+
+  return (
+    <View style={{ gap: SPACE.sm }}>
+      {mermaidMode && mermaidMd ? (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderRadius: RADIUS.md,
+            padding: SPACE.sm,
+          }}
+        >
+          <Markdown>{mermaidMd}</Markdown>
+        </View>
+      ) : (
+        <View style={{ gap: SPACE.md }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.sm }}>
+            {visual.entities.map((ent) => {
+              const selected = Boolean(ent.partId && selectedPartId === ent.partId);
+              const partMeta = ent.partId ? partsById?.get(ent.partId) : undefined;
+              const title = ent.label?.trim() || ent.id;
+              return (
+                <Pressable
+                  key={ent.id}
+                  disabled={!ent.partId || !onSelectPart}
+                  onPress={() => {
+                    if (ent.partId && onSelectPart) onSelectPart(ent.partId);
+                  }}
+                  style={({ pressed }) => ({
+                    flexGrow: 1,
+                    flexBasis: 190,
+                    backgroundColor: theme.colors.surface1,
+                    borderRadius: RADIUS.md,
+                    borderWidth: selected ? 1.5 : 1,
+                    borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    padding: SPACE.sm,
+                    gap: SPACE.xs,
+                    opacity: pressed && ent.partId ? 0.8 : 1,
+                  })}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: SPACE.xs,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Icon
+                        name="Database"
+                        size={13}
+                        color={partMeta?.hasOpenQuestion ? theme.colors.statusWarning : theme.colors.accent}
+                      />
+                      <Text
+                        style={{
+                          fontSize: TYPE.body,
+                          fontWeight: "600",
+                          color: theme.colors.foreground,
+                          flexShrink: 1,
+                        }}
+                        numberOfLines={1}
+                      >
+                        {title}
+                      </Text>
+                    </View>
+                    {ent.structure ? (
+                      <BadgePill
+                        label={ent.structure}
+                        color={theme.colors.accent}
+                        backgroundColor={theme.colors.surface2}
+                      />
+                    ) : null}
+                  </View>
+
+                  {ent.owner ? (
+                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                      {ent.owner}
+                    </Text>
+                  ) : null}
+
+                  {ent.fields.length > 0 ? (
+                    <>
+                      <HairlineDivider theme={theme} />
+                      <View style={{ gap: 4 }}>
+                        {ent.fields.map((field, idx) => {
+                          const { name, typeText } = splitEntityField(field);
+                          return (
+                            <View
+                              key={`${ent.id}-f-${idx}`}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: SPACE.sm,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: TYPE.meta,
+                                  color: theme.colors.foreground,
+                                  flexShrink: 1,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {name}
+                              </Text>
+                              {typeText ? (
+                                <Text
+                                  style={{
+                                    fontSize: TYPE.meta,
+                                    color: theme.colors.foregroundMuted,
+                                    flexShrink: 0,
+                                  }}
+                                  numberOfLines={1}
+                                >
+                                  {typeText}
+                                </Text>
+                              ) : null}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    </>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {visual.relations.length > 0 ? (
+            <View
+              style={{
+                backgroundColor: theme.colors.surface1,
+                borderRadius: RADIUS.sm,
+                padding: SPACE.sm,
+                gap: 6,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: TYPE.meta,
+                  fontWeight: "600",
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                Relationships
+              </Text>
+              {visual.relations.map((rel, idx) => (
+                <View
+                  key={`${rel.from}-${rel.to}-${idx}`}
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foreground }}>
+                    {labelById.get(rel.from) ?? rel.from}
+                  </Text>
+                  <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                    ──
+                  </Text>
+                  {rel.cardinality ? (
+                    <BadgePill
+                      label={rel.cardinality}
+                      color={theme.colors.accent}
+                      backgroundColor={theme.colors.surface2}
+                    />
+                  ) : null}
+                  {rel.label ? (
+                    <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                      {rel.label}
+                    </Text>
+                  ) : null}
+                  <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                    ──▶
+                  </Text>
+                  <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foreground }}>
+                    {labelById.get(rel.to) ?? rel.to}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      )}
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: SPACE.sm,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <LinkedPartsStrip
+            partIds={linkedPartIds}
+            partsById={partsById}
+            selectedPartId={selectedPartId}
+            onSelectPart={onSelectPart}
+            theme={theme}
+          />
+        </View>
+        {mermaidMd ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setMermaidMode((v) => !v)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              opacity: pressed ? 0.7 : 1,
+            })}
+          >
+            <Icon
+              name={mermaidMode ? "LayoutGrid" : "GitFork"}
+              size={12}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              {mermaidMode ? "Model cards" : "ER diagram"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function NativeStatesVisual({
+  visual,
+  partsById,
+  selectedPartId,
+  onSelectPart,
+  theme,
+}: {
+  visual: StatesVisual;
+  partsById?: ReadonlyMap<string, PartVisualMeta>;
+  selectedPartId?: string | null;
+  onSelectPart?: (partId: string) => void;
+  theme: Theme;
+}) {
+  const [mermaidMode, setMermaidMode] = useState(false);
+  const [focusedStateId, setFocusedStateId] = useState<string | null>(null);
+  const mermaidMd = useMemo(() => buildVisualMermaidMarkdown(visual), [visual]);
+  const linkedPartIds = useMemo(() => extractVisualPartIds(visual), [visual]);
+
+  const labelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of visual.states) map.set(s.id, s.label?.trim() || s.id);
+    return map;
+  }, [visual.states]);
+
+  const transitionsByFrom = useMemo(() => {
+    const map = new Map<string, StatesVisual["transitions"]>();
+    for (const tr of visual.transitions) {
+      if (tr.from === "[*]") continue;
+      const list = map.get(tr.from) ?? [];
+      list.push(tr);
+      map.set(tr.from, list);
+    }
+    return map;
+  }, [visual.transitions]);
+
+  return (
+    <View style={{ gap: SPACE.sm }}>
+      {mermaidMode && mermaidMd ? (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderRadius: RADIUS.md,
+            padding: SPACE.sm,
+          }}
+        >
+          <Markdown>{mermaidMd}</Markdown>
+        </View>
+      ) : (
+        <View style={{ gap: SPACE.sm }}>
+          {visual.states.map((st) => {
+            const isInitial = visual.initial === st.id;
+            const outgoing = transitionsByFrom.get(st.id) ?? [];
+            const isTerminal =
+              outgoing.length === 0 || outgoing.some((tr) => tr.to === "[*]");
+            const isFocused = focusedStateId === st.id;
+            const selected = Boolean(st.partId && selectedPartId === st.partId);
+            const title = st.label?.trim() || st.id;
+
+            return (
+              <Pressable
+                key={st.id}
+                onPress={() => {
+                  setFocusedStateId((prev) => (prev === st.id ? null : st.id));
+                  if (st.partId && onSelectPart) onSelectPart(st.partId);
+                }}
+                style={({ pressed }) => ({
+                  backgroundColor: theme.colors.surface1,
+                  borderRadius: RADIUS.md,
+                  borderWidth: selected || isFocused ? 1.5 : 1,
+                  borderColor:
+                    selected || isFocused ? theme.colors.accent : theme.colors.border,
+                  padding: SPACE.sm,
+                  gap: SPACE.xs,
+                  opacity: pressed ? 0.84 : 1,
+                })}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: SPACE.sm,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+                    <StatusDot
+                      color={
+                        isInitial
+                          ? theme.colors.accent
+                          : isTerminal
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      style={{
+                        fontSize: TYPE.body,
+                        fontWeight: "600",
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      {title}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                    {isInitial ? (
+                      <BadgePill
+                        label="Initial"
+                        color={theme.colors.accent}
+                        backgroundColor={theme.colors.surface2}
+                      />
+                    ) : null}
+                    {isTerminal ? (
+                      <BadgePill
+                        label="Terminal"
+                        color={theme.colors.statusSuccess}
+                        backgroundColor={theme.colors.surface2}
+                      />
+                    ) : null}
+                  </View>
+                </View>
+
+                {outgoing.length > 0 ? (
+                  <View style={{ gap: 4, paddingLeft: 14 }}>
+                    {outgoing.map((tr, idx) => (
+                      <View
+                        key={`${st.id}-tr-${idx}`}
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                          ──▶
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: TYPE.meta,
+                            fontWeight: "600",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {tr.to === "[*]" ? "End" : (labelById.get(tr.to) ?? tr.to)}
+                        </Text>
+                        {tr.label ? (
+                          <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                            on {tr.label}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: SPACE.sm,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <LinkedPartsStrip
+            partIds={linkedPartIds}
+            partsById={partsById}
+            selectedPartId={selectedPartId}
+            onSelectPart={onSelectPart}
+            theme={theme}
+          />
+        </View>
+        {mermaidMd ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setMermaidMode((v) => !v)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              opacity: pressed ? 0.7 : 1,
+            })}
+          >
+            <Icon
+              name={mermaidMode ? "List" : "GitBranch"}
+              size={12}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              {mermaidMode ? "State cards" : "Statechart"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function NativeSequenceVisual({
+  visual,
+  partsById,
+  selectedPartId,
+  onSelectPart,
+  theme,
+}: {
+  visual: SequenceVisual;
+  partsById?: ReadonlyMap<string, PartVisualMeta>;
+  selectedPartId?: string | null;
+  onSelectPart?: (partId: string) => void;
+  theme: Theme;
+}) {
+  const [mermaidMode, setMermaidMode] = useState(false);
+  const [focusedActorId, setFocusedActorId] = useState<string | null>(null);
+  const mermaidMd = useMemo(() => buildVisualMermaidMarkdown(visual), [visual]);
+  const linkedPartIds = useMemo(() => extractVisualPartIds(visual), [visual]);
+
+  const actorById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of visual.actors) map.set(a.id, a.label);
+    return map;
+  }, [visual.actors]);
+
+  return (
+    <View style={{ gap: SPACE.sm }}>
+      {mermaidMode && mermaidMd ? (
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderRadius: RADIUS.md,
+            padding: SPACE.sm,
+          }}
+        >
+          <Markdown>{mermaidMd}</Markdown>
+        </View>
+      ) : (
+        <View style={{ gap: SPACE.sm }}>
+          {/* Actors / boundaries strip */}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs }}>
+            {visual.actors.map((actor) => {
+              const active = focusedActorId === actor.id;
+              return (
+                <Pressable
+                  key={actor.id}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setFocusedActorId((prev) => (prev === actor.id ? null : actor.id));
+                    if (actor.partId && onSelectPart) onSelectPart(actor.partId);
+                  }}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: SPACE.sm,
+                    paddingVertical: 4,
+                    borderRadius: RADIUS.sm,
+                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                    borderWidth: 1,
+                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      fontSize: TYPE.meta,
+                      fontWeight: "600",
+                      color: active ? theme.colors.accent : theme.colors.foreground,
+                    }}
+                  >
+                    {actor.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {/* Numbered mechanics flow steps */}
+          <View
+            style={{
+              backgroundColor: theme.colors.surface1,
+              borderRadius: RADIUS.md,
+              padding: SPACE.sm,
+              gap: 0,
+            }}
+          >
+            {visual.messages.map((msg, idx) => {
+              const dimmed =
+                Boolean(focusedActorId) &&
+                msg.from !== focusedActorId &&
+                msg.to !== focusedActorId;
+              return (
+                <View key={`${msg.from}-${msg.to}-${idx}`} style={{ opacity: dimmed ? 0.42 : 1 }}>
+                  <View style={{ paddingVertical: SPACE.xs, gap: 3 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: TYPE.meta,
+                          fontWeight: "700",
+                          color: theme.colors.accent,
+                          width: 18,
+                        }}
+                      >
+                        {idx + 1}.
+                      </Text>
+                      <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foreground }}>
+                        {actorById.get(msg.from) ?? msg.from}
+                      </Text>
+                      <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+                        {msg.dashed ? "──⇢" : "──▶"}
+                      </Text>
+                      <Text style={{ fontSize: TYPE.meta, fontWeight: "600", color: theme.colors.foreground }}>
+                        {actorById.get(msg.to) ?? msg.to}
+                      </Text>
+                      {msg.dashed ? (
+                        <BadgePill
+                          label="Async / return"
+                          color={theme.colors.foregroundMuted}
+                          backgroundColor={theme.colors.surface2}
+                        />
+                      ) : null}
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: TYPE.body,
+                        color: theme.colors.foreground,
+                        paddingLeft: 24,
+                      }}
+                    >
+                      {msg.label}
+                    </Text>
+                  </View>
+                  {idx < visual.messages.length - 1 ? <HairlineDivider theme={theme} /> : null}
+                </View>
+              );
+            })}
+          </View>
+        </View>
+      )}
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: SPACE.sm,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <LinkedPartsStrip
+            partIds={linkedPartIds}
+            partsById={partsById}
+            selectedPartId={selectedPartId}
+            onSelectPart={onSelectPart}
+            theme={theme}
+          />
+        </View>
+        {mermaidMd ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setMermaidMode((v) => !v)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              opacity: pressed ? 0.7 : 1,
+            })}
+          >
+            <Icon
+              name={mermaidMode ? "ListOrdered" : "ArrowLeftRight"}
+              size={12}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
+              {mermaidMode ? "Flow steps" : "Sequence diagram"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 function GeneratedMermaidVisual({
   visual,
   partsById,
@@ -626,13 +1318,29 @@ export function SingleVisualRenderer({
 }) {
   return (
     <View style={{ gap: SPACE.sm }}>
-      {visual.title || visual.caption ? (
-        <View style={{ gap: 2 }}>
-          {visual.title ? (
-            <Text style={{ fontSize: TYPE.body, fontWeight: "600", color: theme.colors.foreground }}>
-              {visual.title}
-            </Text>
-          ) : null}
+      {visual.title || visual.caption || visual.paradigm ? (
+        <View style={{ gap: 4 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: SPACE.sm,
+            }}
+          >
+            {visual.title ? (
+              <Text style={{ fontSize: TYPE.body, fontWeight: "600", color: theme.colors.foreground }}>
+                {visual.title}
+              </Text>
+            ) : null}
+            {visual.paradigm ? (
+              <BadgePill
+                label={visual.paradigm}
+                color={theme.colors.accent}
+                backgroundColor={theme.colors.surface2}
+              />
+            ) : null}
+          </View>
           {visual.caption ? (
             <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
               {visual.caption}
@@ -650,6 +1358,30 @@ export function SingleVisualRenderer({
           onSelectPart={onSelectPart}
           panelWidth={panelWidth}
           dense={dense}
+          theme={theme}
+        />
+      ) : visual.kind === "entities" ? (
+        <NativeEntitiesVisual
+          visual={visual}
+          partsById={partsById}
+          selectedPartId={selectedPartId}
+          onSelectPart={onSelectPart}
+          theme={theme}
+        />
+      ) : visual.kind === "states" ? (
+        <NativeStatesVisual
+          visual={visual}
+          partsById={partsById}
+          selectedPartId={selectedPartId}
+          onSelectPart={onSelectPart}
+          theme={theme}
+        />
+      ) : visual.kind === "sequence" ? (
+        <NativeSequenceVisual
+          visual={visual}
+          partsById={partsById}
+          selectedPartId={selectedPartId}
+          onSelectPart={onSelectPart}
           theme={theme}
         />
       ) : visual.kind === "steps" ? (
@@ -731,11 +1463,19 @@ export function VisualSection({
                 accessibilityRole="button"
                 onPress={() => setActiveIndex(idx)}
                 style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
                   paddingBottom: 4,
                   borderBottomWidth: active ? 2 : 0,
                   borderBottomColor: theme.colors.accent,
                 }}
               >
+                <Icon
+                  name={visualKindIcon(vis.kind)}
+                  size={12}
+                  color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
                 <Text
                   style={{
                     fontSize: TYPE.meta,

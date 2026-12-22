@@ -12,13 +12,13 @@ import type {
 } from "./schema";
 
 export const VISUAL_KIND_LABEL: Record<BriefVisualKind, string> = {
-  map: "Map",
-  steps: "Steps",
-  tree: "Tree",
-  table: "Table",
-  sequence: "Sequence",
-  states: "States",
-  entities: "Entities",
+  map: "Topology",
+  steps: "Lifecycle",
+  tree: "Breakdown",
+  table: "Tradeoffs",
+  sequence: "Flow Mechanics",
+  states: "State Machine",
+  entities: "Data Model",
   mermaid: "Diagram",
 };
 

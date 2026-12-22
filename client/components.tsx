@@ -985,7 +985,19 @@ export function QuestionCard({
                         backgroundColor={theme.colors.surface2}
                       />
                     ) : null}
+                    {opt.paradigm ? (
+                      <BadgePill
+                        label={opt.paradigm}
+                        color={theme.colors.foreground}
+                        backgroundColor={theme.colors.surface2}
+                      />
+                    ) : null}
                   </View>
+                  {opt.dataStructure ? (
+                    <Text style={{ fontSize: TYPE.meta, fontWeight: "500", color: theme.colors.accent }}>
+                      Data structure: {opt.dataStructure}
+                    </Text>
+                  ) : null}
                   <Text style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}>
                     {opt.summary}
                   </Text>
