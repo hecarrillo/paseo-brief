@@ -47,6 +47,7 @@ import {
   STE_LIMITS,
   validateArchitecture,
   validateDecisions,
+  validateE2eVerificationGate,
   validateQuestion,
   validateResultCards,
   validateShortLabel,
@@ -75,13 +76,13 @@ export const SHARED_BRIEF_SYSTEM_PROMPT = [
   "- Update the Shared Brief (`brief_update_branch`, `brief_update_decision`, `brief_update_repo_baseline`) so tracked work parts (`architecture.nodes`), visuals (`visuals[]`), per-part completion %, proof, results cards, impact summary, and stage (`planning` | `building` | `ready_to_test` | `done`) stay true.",
   "- The first screen is the purpose `summary` plus the architecture visuals. Use 3–9 conceptual parts, connect every part with labeled edges (1–3 word verb labels), and include structured `visuals[]` showing the Data Model (`entities` with `structure`/`owner`/`fields`/`relations`) and Mechanics (`states` for lifecycles, `sequence` for read/write/async flows, `map` for component topology, `table` for design-paradigm tradeoffs). Set `paradigm` on visuals and options.",
   "- Keep `oneLiner` (one crisp sentence telling teammates what you are doing) and `releaseBlurb` (ready-to-paste product/team pitch of what users notice, before vs now, and any user action needed — plain words, no file paths or code jargon, never claim more than shipped) updated on `brief_update_branch`.",
-  "- TESTING AND VALIDATION IS PRIORITY #1 WHEN IMPLEMENTING A PLAN. Never claim work is done or move stage to `ready_to_test` without proving it works. Populate the isolated Report tab via `brief_update_branch({ verification: { status, summary, checks[], statecharts[], tables[], screenshots[] } })` with every test command run, expected vs actual output, `/statechart` TLA+/Lean 4 or UI property-based statecharts (mermaid, invariants, shortest bug paths, bounds, regenerate command), result tables (before/after metrics, row counts, evals), and `.brief/proofs/*.png` screenshots for UI or visual changes so the user can verify correctness at a glance without asking.",
+  "- VALIDATION IS YOUR PRIMARY TOKEN EXPENDITURE (enforced deterministically by tools): Spend the majority of your token budget proving the system works end-to-end yourself — drive the real UI/browser (Paseo browser tools, Playwright), execute real file uploads, live API/MCP/DB flows, error paths, and formal `/statechart` checks. Populate the isolated Report tab via `brief_update_branch({ verification: { status, summary, checks[], statecharts[], tables[], screenshots[] } })` with real observed `actual` output and `.brief/proofs/*.png` screenshots. The tool REJECTS moving to `stage: \"ready_to_test\"`, `stage: \"done\"`, or `qaHandoff.status: \"ready\"` without passing E2E/runtime proof (`scope: \"e2e\" | \"live\" | \"integration\" | \"db\"` with `actual` or screenshot, and 0 failing checks). NEVER ask the human to run manual checks, smoke tests, clicks, uploads, or browser verification — those cards are deterministically rejected.",
   "- On every changed/added architecture part (`architecture.upsertNodes`), set `deliveryStage` (`planned`=0% | `implementing`=25% | `implemented`=50% | `tested_dev`=75% | `prod_gated`=90% | `shipped_prod`=100%), `verifiedSummary` (1 crisp sentence proving what works), and real `proof[]` items (tests, checks, dry-run output, or `.brief/proofs/*.png` screenshots). NEVER report 100% unless live in prod and working for real users with no gates (implementation done = 50%, tested in dev = 75%). Use `results[]` cards for benchmark scores, eval findings, or concrete bug examples.",
-  "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` once built and verified for user QA, and `stage: \"done\"` when confirmed complete.",
-  "- When code is verified and deployed/merged to dev (gated for the user's account) for functional QA, flag the brief with `qaHandoff: { status: \"ready\", env: \"dev\", branch: \"dev\", featureFlag?, gatedTo?, url?, prUrl?, testSteps?: [...] }` and `stage: \"ready_to_test\"` so it surfaces in Brief Inbox -> Needs you.",
+  "- Set `stage: \"building\"` while implementing or running subagents, `stage: \"ready_to_test\"` only after you have proven E2E passes and deployed to dev for product acceptance, and `stage: \"done\"` when confirmed complete.",
+  "- When E2E verification has passed and code is deployed/merged to dev (gated for the user's account) for product/UX acceptance, flag the brief with `qaHandoff: { status: \"ready\", env: \"dev\", branch: \"dev\", featureFlag?, gatedTo?, url?, prUrl?, testSteps?: [...] }` and `stage: \"ready_to_test\"` so it surfaces in Brief Inbox -> Needs you.",
   "- When running a grill-me session, run `/grill-with-docs` (`grilling` + `domain-modeling`) through the Shared Brief so the user stays on the visual view AND ADRs/glossary are preserved: read existing `docs/adr/` and `GLOSSARY.md` first, map parts + Data Model/Mechanics visuals via `brief_update_branch` (`stage: \"planning\"`, `grillSession: { status: \"active\", round: 1, goal, frontierSummary }`), post the entire frontier with `brief_ask_question` (every `kind: \"decision\"` card MUST include a `visual` + `paradigm`/`dataStructure` on options, anchored to `affectedNodeIds`), update visuals + `agreed` decisions + `GLOSSARY.md` + `docs/adr/` ADRs after each round, and set `grillSession.status: \"ready_to_lock\"` when the frontier is empty.",
   "- Never rewrite locked decision title, text, or rationale directly. Call `brief_ask_question` to propose a change (answering unlocks one rewrite), or mark the old decision `superseded` and add a new decision after user approval.",
-  "- Whenever you are waiting on the human OR finishing work that leaves manual follow-up steps for the human (design/schema fork, PR merge approval, deploy/flag/migration sign-off, backfill/--apply commands, or manual QA/actions), you MUST call `brief_ask_question` first (for `kind: \"decision\"`, attach a structured `visual` showing the data model or mechanics + `paradigm`/`dataStructure` on options; for `kind: \"approval\"` or `\"action\"`, attach runnable snippets in `commands[]`). NEVER write \"Waiting on you\" or dump follow-up commands only in chat without an open card on the Shared Brief. Keep the chat reply to one short line.",
+  "- Whenever you are waiting on the human for an architectural decision OR a genuinely human-only action an agent cannot run (prod DB migration apply, secret rotation, billing/OAuth consent, PR merge or prod release approval after E2E passes), you MUST call `brief_ask_question` first (for `kind: \"decision\"`, attach a structured `visual` + `paradigm`/`dataStructure` on options; for `kind: \"approval\"` or `\"action\"`, attach runnable snippets in `commands[]`). NEVER ask the human to run manual checks or browser QA, and NEVER write \"Waiting on you\" only in chat without an open card. Keep the chat reply to one short line.",
   "- If the user answers an open question in chat or the fork disappears, call `brief_close_question` so the card closes.",
   `- ASD-STE100 standard (enforced by tools): active voice, simple tenses, one idea per sentence, max ${STE_LIMITS.maxSentenceWords} words per sentence, max ${STE_LIMITS.maxNodeRoleWords} words per part role, max ${STE_LIMITS.maxSummarySentences} sentences for summary/decision, max ${STE_LIMITS.maxNodes} parts, no invented shorthand labels.`,
 ].join("\n");
@@ -859,6 +860,23 @@ export function createBriefTools(server: PluginServerContext): BriefToolSet {
             screenshots: nextShots,
             statecharts: mergedStatecharts,
           };
+        }
+
+        // Deterministic E2E verification gate when transitioning to ready_to_test, done, or qaHandoff ready.
+        const requestedStageTransition =
+          input.stage === "ready_to_test" || input.stage === "done" ? input.stage : null;
+        const requestedQaReady = input.qaHandoff?.status === "ready";
+        if (requestedStageTransition || requestedQaReady) {
+          const targetLabel = requestedQaReady
+            ? 'qaHandoff.status="ready"'
+            : `stage="${requestedStageTransition}"`;
+          const e2eGateErrors = validateE2eVerificationGate(nextVerification, targetLabel);
+          if (e2eGateErrors.length > 0) {
+            return {
+              isError: true,
+              text: `E2E verification gate failed:\n- ${e2eGateErrors.join("\n- ")}`,
+            };
+          }
         }
 
         let nextQaHandoff: QaHandoff | undefined = existing?.qaHandoff;

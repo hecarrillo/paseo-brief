@@ -1,9 +1,10 @@
 import {
+  validateE2eVerificationGate,
   validateNoImplementationJargon,
   validateQuestion,
   validateVisual,
 } from "../shared/validation";
-import type { BriefVisual } from "../shared/schema";
+import type { BriefVisual, VerificationReport } from "../shared/schema";
 
 interface CaseResult {
   name: string;
@@ -243,6 +244,201 @@ expectPass(
     new Set(),
     new Set(),
   ),
+);
+
+// 5. E2E ownership guard: block agents from punting manual checks / browser QA to the human
+expectFail(
+  "blocks action card asking human to run manual checks in web app",
+  validateQuestion(
+    {
+      id: "q5",
+      kind: "action",
+      title: "Run five manual checks on the web fix",
+      prompt: "No record shows that a person ran its five manual checks. Run them once in the web app.",
+      whyNow: "Only a real upload proves it works.",
+      affectedDecisionIds: [],
+      affectedNodeIds: [],
+      cards: [],
+      options: [
+        {
+          id: "ran",
+          label: "I ran them; all work",
+          summary: "You run the five checks in the web app and confirm the result.",
+          recommended: true,
+        },
+        {
+          id: "fail",
+          label: "One check failed",
+          summary: "Report which check failed.",
+          recommended: false,
+        },
+      ],
+    },
+    new Set(),
+    new Set(),
+  ),
+  "manual checks",
+);
+
+expectFail(
+  "blocks action card asking human to verify upload flow in browser",
+  validateQuestion(
+    {
+      id: "q6",
+      kind: "action",
+      title: "Verify upload flow in browser",
+      prompt: "Please test the upload flow in the browser after deploy.",
+      whyNow: "Image handling changed in this release.",
+      affectedDecisionIds: [],
+      affectedNodeIds: [],
+      cards: [],
+      options: [
+        { id: "ok", label: "Works", summary: "Upload succeeded.", recommended: true },
+        { id: "broken", label: "Broken", summary: "Upload failed.", recommended: false },
+      ],
+    },
+    new Set(),
+    new Set(),
+  ),
+  "Agents must NOT ask the human to run manual checks",
+);
+
+expectPass(
+  "allows genuine human-only secret rotation action card",
+  validateQuestion(
+    {
+      id: "q7",
+      kind: "action",
+      title: "Rotate eight plaintext worker secrets",
+      prompt: "Replace the legacy tokens in the cloud vault and confirm once rotated.",
+      whyNow: "Secret rotation requires account owner privileges.",
+      affectedDecisionIds: [],
+      affectedNodeIds: [],
+      cards: [],
+      options: [
+        { id: "done", label: "Rotated", summary: "All eight secrets rotated in vault.", recommended: true },
+        { id: "later", label: "Defer", summary: "Schedule rotation for next window.", recommended: false },
+      ],
+    },
+    new Set(),
+    new Set(),
+  ),
+);
+
+expectPass(
+  "allows genuine human-only production merge approval card",
+  validateQuestion(
+    {
+      id: "q8",
+      kind: "approval",
+      title: "Merge PR #169 to production?",
+      prompt: "E2E checks passed on staging. Approve merging the runtime upgrade into production.",
+      whyNow: "Production releases require owner sign-off.",
+      affectedDecisionIds: [],
+      affectedNodeIds: [],
+      cards: [],
+      options: [
+        { id: "merge", label: "Approve merge", summary: "Merge PR #169 to production.", recommended: true },
+        { id: "hold", label: "Hold", summary: "Keep on staging for now.", recommended: false },
+      ],
+    },
+    new Set(),
+    new Set(),
+  ),
+);
+
+// 6. E2E verification gate before ready_to_test / done / qaHandoff.status = ready
+expectFail(
+  "blocks ready_to_test when verification report is missing",
+  validateE2eVerificationGate(undefined, 'stage="ready_to_test"'),
+  "without passing E2E/runtime verification proof",
+);
+
+const buildOnlyReport: VerificationReport = {
+  status: "verified",
+  checks: [
+    { id: "c1", name: "Typecheck", scope: "build", env: "local", status: "pass", actual: "0 errors" },
+    { id: "c2", name: "Unit tests", scope: "unit", env: "local", status: "pass", actual: "12 passed" },
+  ],
+  tables: [],
+  screenshots: [],
+  statecharts: [],
+};
+
+expectFail(
+  "blocks ready_to_test when only build/unit checks exist (no E2E/runtime proof)",
+  validateE2eVerificationGate(buildOnlyReport, 'stage="ready_to_test"'),
+  "Typecheck, build, unit tests, or manual checklists alone do not satisfy",
+);
+
+const e2eWithoutEvidence: VerificationReport = {
+  status: "verified",
+  checks: [{ id: "c1", name: "Browser upload flow", scope: "e2e", env: "dev", status: "pass" }],
+  tables: [],
+  screenshots: [],
+  statecharts: [],
+};
+
+expectFail(
+  "blocks ready_to_test when e2e check lacks actual output and screenshot",
+  validateE2eVerificationGate(e2eWithoutEvidence, 'qaHandoff.status="ready"'),
+  "without passing E2E/runtime verification proof",
+);
+
+const reportWithFailure: VerificationReport = {
+  status: "failed",
+  checks: [
+    {
+      id: "c1",
+      name: "Avatar SVG upload E2E",
+      scope: "e2e",
+      env: "dev",
+      status: "pass",
+      actual: "HTTP 200 and rendered SVG",
+    },
+    {
+      id: "c2",
+      name: "AVIF upload E2E",
+      scope: "e2e",
+      env: "dev",
+      status: "fail",
+      actual: "HTTP 500 decoder error",
+    },
+  ],
+  tables: [],
+  screenshots: [],
+  statecharts: [],
+};
+
+expectFail(
+  "blocks ready_to_test when any check is failing",
+  validateE2eVerificationGate(reportWithFailure, 'stage="ready_to_test"'),
+  "1 failing check(s)",
+);
+
+const passingE2eReport: VerificationReport = {
+  status: "verified",
+  checks: [
+    {
+      id: "c1",
+      name: "Avatar SVG and AVIF upload E2E",
+      scope: "e2e",
+      env: "dev",
+      status: "pass",
+      command: "playwright test avatar-upload.spec.ts",
+      expected: "SVG and AVIF uploads return 200 and render",
+      actual: "Both uploads returned HTTP 200 and rendered cleanly",
+      screenshotPath: ".brief/proofs/avatar-upload.png",
+    },
+  ],
+  tables: [],
+  screenshots: [],
+  statecharts: [],
+};
+
+expectPass(
+  "allows ready_to_test when passing E2E check has real observed evidence",
+  validateE2eVerificationGate(passingE2eReport, 'stage="ready_to_test"'),
 );
 
 let failures = 0;

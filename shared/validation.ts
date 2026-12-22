@@ -7,6 +7,7 @@ import {
   type MapVisual,
   type OpenQuestion,
   type ResultCard,
+  type VerificationReport,
 } from "./schema";
 import { isAllowedMermaidHeader } from "./diagram";
 
@@ -276,6 +277,101 @@ export function validateResultCards(
   return errors;
 }
 
+const HUMAN_VERIFICATION_PUNT_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /\bmanual\s+(?:checks?|tests?|qa|testing|verification|smoke\s*tests?)\b/i,
+    reason: "asking the human to perform manual checks/QA",
+  },
+  {
+    re: /\b(?:run|perform|execute)\s+(?:these|the|its|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:manual\s+)?(?:checks?|tests?|smoke\s*tests?)\b/i,
+    reason: "asking the human to run verification checks",
+  },
+  {
+    re: /\b(?:run|test|verify|check)\s+(?:them|it|this|once|the\s+[a-z0-9_-]+\s+(?:flow|page|screen|upload|ui|feature))\s+in\s+(?:the\s+)?(?:web\s+app|browser|ui|app)\b/i,
+    reason: "asking the human to test inside the app/browser",
+  },
+  {
+    re: /\b(?:i|we)\s+ran\s+(?:them|the\s+checks?|all\s+checks?|the\s+tests?)\b/i,
+    reason: "option expecting the human to run agent checks",
+  },
+  {
+    re: /\b(?:you|please)\s+(?:run|test|verify|check)\s+(?:the\s+(?:[a-z0-9_-]+\s+)?(?:checks?|tests?|smoke\s*tests?|fix|flow|feature|page|app)|them|it|this)\b/i,
+    reason: "delegating verification execution to the human",
+  },
+  {
+    re: /\bno\s+record\s+shows\s+that\s+a\s+person\s+ran\b/i,
+    reason: "demanding human confirmation instead of running E2E validation",
+  },
+];
+
+/**
+ * Deterministic E2E ownership guard.
+ * Blocks agents from punting browser clicks, file uploads, smoke tests, or manual checks
+ * onto the human as an Action/Approval card instead of executing E2E validation themselves.
+ */
+export function validateNoHumanVerificationPunt(
+  question: Pick<OpenQuestion, "id" | "title" | "prompt" | "whyNow" | "options">,
+): string[] {
+  const texts = [
+    question.title,
+    question.prompt,
+    question.whyNow,
+    ...question.options.flatMap((opt) => [opt.label, opt.summary]),
+  ];
+  const matched = new Set<string>();
+  for (const text of texts) {
+    if (!text) continue;
+    for (const { re, reason } of HUMAN_VERIFICATION_PUNT_PATTERNS) {
+      if (re.test(text)) {
+        matched.add(reason);
+      }
+    }
+  }
+  if (matched.size === 0) return [];
+  return [
+    `question "${question.id}": blocked — ${[...matched].join("; ")}. Agents must NOT ask the human to run manual checks or browser/app tests. Spend the majority of your token budget running E2E validation yourself (browser automation, Playwright, live HTTP/API/MCP probes, or CLI runs), save screenshots in .brief/proofs/, and record proof in verification.checks[]. Only post action/approval cards for steps an agent genuinely cannot execute (prod migrations, secret rotation, billing/OAuth consent, or final prod release approval after E2E passes).`,
+  ];
+}
+
+const RUNTIME_E2E_SCOPES = new Set(["e2e", "live", "integration", "db"]);
+
+/**
+ * Deterministic E2E verification gate before moving a brief to ready_to_test, done,
+ * or flagging qaHandoff ready. Requires real passing runtime/E2E evidence (not just
+ * build/typecheck/unit tests or manual checklists) and zero failing checks.
+ */
+export function validateE2eVerificationGate(
+  verification: VerificationReport | undefined,
+  targetLabel: string,
+): string[] {
+  const checks = verification?.checks ?? [];
+  const statecharts = verification?.statecharts ?? [];
+
+  const failingChecks = checks.filter((c) => c.status === "fail");
+  const failingCharts = statecharts.filter((sc) => sc.status === "fail");
+  if (failingChecks.length > 0 || failingCharts.length > 0) {
+    return [
+      `Cannot set ${targetLabel} while verification has ${failingChecks.length} failing check(s) and ${failingCharts.length} failing statechart(s). Fix every failure and re-run E2E validation first.`,
+    ];
+  }
+
+  const hasPassingRuntimeCheck = checks.some(
+    (c) =>
+      c.status === "pass" &&
+      RUNTIME_E2E_SCOPES.has(c.scope) &&
+      Boolean(c.actual?.trim() || c.screenshotPath?.trim()),
+  );
+  const hasPassingStatechart = statecharts.some((sc) => sc.status === "pass");
+
+  if (!hasPassingRuntimeCheck && !hasPassingStatechart) {
+    return [
+      `Cannot set ${targetLabel} without passing E2E/runtime verification proof in the Report tab (verification.checks[]). Spend the majority of your token budget validating end-to-end yourself (scope: "e2e" | "live" | "integration" | "db" with concrete "actual" output or a .brief/proofs/*.png screenshot, or a passing formal statechart). Typecheck, build, unit tests, or manual checklists alone do not satisfy E2E verification.`,
+    ];
+  }
+
+  return [];
+}
+
 export function validateQuestion(
   question: Pick<
     OpenQuestion,
@@ -371,6 +467,8 @@ export function validateQuestion(
       `question "${question.id}": architectural decision cards must include a structured visual showing the data model or mechanics (kind: "entities" | "states" | "sequence" | "map" | "table").`,
     );
   }
+
+  errors.push(...validateNoHumanVerificationPunt(question));
 
   if (question.visual) {
     errors.push(
