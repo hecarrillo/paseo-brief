@@ -20,6 +20,7 @@ import {
   exportProofPdfRpc,
   getBriefRpc,
   markSeenRpc,
+  openExportedReportRpc,
   openHtmlRpc,
   requestRefreshRpc,
   resolveQaRpc,
@@ -72,7 +73,10 @@ import {
   SurfaceCard,
 } from "./primitives";
 import { ProofImageLightbox, type ProofLightboxImage } from "./proof-gallery";
-import { VerificationReportView } from "./report-view";
+import {
+  VerificationReportView,
+  type ExportedPdfArtifact,
+} from "./report-view";
 import { useCompanionAgentId } from "./split-controller";
 import {
   questionKindColor,
@@ -83,7 +87,11 @@ import {
   TYPE,
 } from "./tokens";
 import { VisualSection, type PartVisualMeta } from "./visuals";
-import type { AttachedImageDraft } from "./web";
+import {
+  downloadBase64File,
+  openBase64InNewTab,
+  type AttachedImageDraft,
+} from "./web";
 
 const tabStateSchema = z.object({
   view: z.enum(["branch", "repo"]).default("branch"),
@@ -146,6 +154,11 @@ function BriefPanelCore({
   const [expandedPartId, setExpandedPartId] = useState<string | null>(null);
   const [expandedDecisionId, setExpandedDecisionId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ProofLightboxImage | null>(null);
+  const [exportedPdf, setExportedPdf] = useState<ExportedPdfArtifact | null>(null);
+
+  useEffect(() => {
+    setExportedPdf(null);
+  }, [workspaceId, pinnedAgentId, tabState.briefId]);
 
   // Active expanded item in "Needs you" (first waiting item by default).
   const [activeWaitingKey, setActiveWaitingKey] = useState<string | null>(null);
@@ -198,6 +211,7 @@ function BriefPanelCore({
   const submitBatch = useRpc(submitBatchRpc);
   const openHtml = useRpc(openHtmlRpc);
   const exportProofPdf = useRpc(exportProofPdfRpc);
+  const openExportedReport = useRpc(openExportedReportRpc);
   const requestRefresh = useRpc(requestRefreshRpc);
 
   const briefQuery = useQuery({
@@ -457,6 +471,19 @@ function BriefPanelCore({
       toast.show("Generating PDF proof report...", { variant: "info", durationMs: 2500 });
     },
     onSuccess: (res) => {
+      const artifact: ExportedPdfArtifact = {
+        fileName: res.fileName,
+        pdfPath: res.pdfPath,
+        pdfBase64: res.pdfBase64,
+        htmlPath: res.htmlPath,
+        includedScreenshots: res.includedScreenshots,
+        includedChecks: res.includedChecks,
+        excludedChecks: res.excludedChecks,
+      };
+      setExportedPdf(artifact);
+      if (!res.opened && res.pdfBase64) {
+        downloadBase64File(res.pdfBase64, res.fileName, "application/pdf");
+      }
       toast.show(res.message, {
         variant: res.pdfPath ? "success" : "info",
         durationMs: 5000,
@@ -464,6 +491,18 @@ function BriefPanelCore({
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Could not export PDF report");
+    },
+  });
+
+  const openExportedReportMutation = useMutation({
+    mutationFn: openExportedReport,
+    onSuccess: (res) => {
+      if (!res.opened) {
+        toast.show(res.message, { variant: "warning" });
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Could not open exported report");
     },
   });
 
@@ -1349,6 +1388,7 @@ function BriefPanelCore({
                 compact={layout.compact}
                 requestingProof={refreshMutation.isPending}
                 exportingPdf={exportPdfMutation.isPending}
+                exportedPdf={exportedPdf}
                 onRequestProof={() =>
                   refreshMutation.mutate({
                     workspaceId,
@@ -1363,6 +1403,44 @@ function BriefPanelCore({
                     openAfterExport: true,
                   })
                 }
+                onOpenExportedPdf={(artifact) => {
+                  const target = artifact.pdfPath ?? artifact.htmlPath;
+                  openExportedReportMutation.mutate(
+                    { workspaceId, filePath: target, reveal: false },
+                    {
+                      onSuccess: (res) => {
+                        if (!res.opened && artifact.pdfBase64) {
+                          openBase64InNewTab(artifact.pdfBase64, "application/pdf");
+                        }
+                      },
+                      onError: () => {
+                        if (artifact.pdfBase64) {
+                          openBase64InNewTab(artifact.pdfBase64, "application/pdf");
+                        }
+                      },
+                    },
+                  );
+                }}
+                onDownloadExportedPdf={(artifact) => {
+                  if (artifact.pdfBase64) {
+                    const ok = downloadBase64File(
+                      artifact.pdfBase64,
+                      artifact.fileName,
+                      "application/pdf",
+                    );
+                    if (ok) {
+                      toast.show(`Downloading ${artifact.fileName}`, { variant: "success" });
+                      return;
+                    }
+                  }
+                  const target = artifact.pdfPath ?? artifact.htmlPath;
+                  openExportedReportMutation.mutate({ workspaceId, filePath: target, reveal: true });
+                }}
+                onRevealExportedPdf={(artifact) => {
+                  const target = artifact.pdfPath ?? artifact.htmlPath;
+                  openExportedReportMutation.mutate({ workspaceId, filePath: target, reveal: true });
+                }}
+                onDismissExportedPdf={() => setExportedPdf(null)}
                 onPreviewImage={setLightboxImage}
                 onInspectPart={(partId) => {
                   setSelectedPartId(partId);

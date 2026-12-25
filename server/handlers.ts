@@ -24,6 +24,7 @@ import type {
   InboxReadyGrill,
   listBriefSummariesRpc,
   markSeenRpc,
+  openExportedReportRpc,
   openHtmlRpc,
   ProjectDeliveryStatus,
   ProjectSubagentRef,
@@ -45,7 +46,7 @@ import {
 } from "../shared/schema";
 import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import { renderBriefHtml } from "./html";
-import { exportPrintableProofPdf } from "./pdf-report";
+import { exportPrintableProofPdf, openExportedReportOnHost } from "./pdf-report";
 import {
   buildProofDataUrlMap,
   computeGitBriefState,
@@ -2642,6 +2643,21 @@ export async function handleExportProofPdf(
     branch,
     proofDataUrls,
     openAfterExport: openAfterExport ?? true,
+    signal,
+  });
+}
+
+export async function handleOpenExportedReport(
+  { workspaceId, filePath, reveal }: RpcInput<typeof openExportedReportRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof openExportedReportRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal);
+  return openExportedReportOnHost({
+    briefRoot: paths.briefRoot,
+    filePath,
+    reveal,
     signal,
   });
 }

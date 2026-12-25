@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1063,7 +1063,9 @@ export async function findChromiumExecutable(): Promise<string | null> {
 
 export interface ExportPdfReportResult {
   ok: boolean;
+  fileName: string;
   pdfPath: string | null;
+  pdfBase64: string | null;
   htmlPath: string;
   opened: boolean;
   includedScreenshots: number;
@@ -1071,6 +1073,8 @@ export interface ExportPdfReportResult {
   excludedChecks: number;
   message: string;
 }
+
+const MAX_INLINE_PDF_BYTES = 25 * 1024 * 1024; // 25 MB cap for client download payload
 
 export async function exportPrintableProofPdf(params: {
   briefRoot: string;
@@ -1148,6 +1152,20 @@ export async function exportPrintableProofPdf(params: {
     }
   }
 
+  const fileName = path.basename(pdfPath ?? targetPdfPath);
+  let pdfBase64: string | null = null;
+  if (pdfPath) {
+    try {
+      const info = await stat(pdfPath);
+      if (info.isFile() && info.size <= MAX_INLINE_PDF_BYTES) {
+        const bytes = await readFile(pdfPath);
+        pdfBase64 = bytes.toString("base64");
+      }
+    } catch {
+      pdfBase64 = null;
+    }
+  }
+
   let opened = false;
   const pathToOpen = pdfPath ?? htmlPath;
   if (openAfterExport) {
@@ -1174,26 +1192,91 @@ export async function exportPrintableProofPdf(params: {
   if (pdfPath) {
     return {
       ok: true,
+      fileName,
       pdfPath,
+      pdfBase64,
       htmlPath,
       opened,
       includedScreenshots,
       includedChecks,
       excludedChecks,
-      message: `Exported PDF to ${pdfPath} — ${includedScreenshots} visual proof${includedScreenshots === 1 ? "" : "s"}, ${includedChecks} E2E/live check${includedChecks === 1 ? "" : "s"}${filterNote}.`,
+      message: `Exported ${fileName} — ${includedScreenshots} visual proof${includedScreenshots === 1 ? "" : "s"}, ${includedChecks} E2E/live check${includedChecks === 1 ? "" : "s"}${filterNote}.`,
     };
   }
 
   return {
     ok: true,
+    fileName: path.basename(htmlPath),
     pdfPath: null,
+    pdfBase64: null,
     htmlPath,
     opened,
     includedScreenshots,
     includedChecks,
     excludedChecks,
     message: chromeBin
-      ? `Opened printable HTML (${htmlPath}); headless PDF export failed: ${pdfError ?? "unknown error"}`
-      : `Opened printable HTML (${htmlPath}) — click "Print / Save PDF" (no headless Chrome binary found on host).`,
+      ? `Saved printable HTML (${htmlPath}); headless PDF export failed: ${pdfError ?? "unknown error"}`
+      : `Saved printable HTML (${htmlPath}) — click "Print / Save PDF" (no headless Chrome binary found on host).`,
   };
+}
+
+/**
+ * Safely opens or reveals an exported proof report (.pdf / .html) on the host OS.
+ * Only permits files inside `<briefRoot>/.brief/reports` or `~/Downloads`.
+ */
+export async function openExportedReportOnHost(params: {
+  briefRoot: string;
+  filePath: string;
+  reveal?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ opened: boolean; message: string }> {
+  const resolved = path.resolve(params.filePath);
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext !== ".pdf" && ext !== ".html") {
+    throw new Error("Only exported .pdf and .html reports can be opened.");
+  }
+
+  const allowedRoots = [
+    path.resolve(params.briefRoot, ".brief", "reports"),
+    path.resolve(os.homedir(), "Downloads"),
+  ];
+  const isAllowed = allowedRoots.some(
+    (root) => resolved === root || resolved.startsWith(`${root}${path.sep}`),
+  );
+  if (!isAllowed) {
+    throw new Error("Refusing to open file outside the reports or Downloads folder.");
+  }
+
+  if (!(await fileIsExecutable(resolved))) {
+    return { opened: false, message: `Report file not found at ${resolved}.` };
+  }
+
+  let cmd: string;
+  let args: string[];
+  if (process.platform === "darwin") {
+    cmd = "open";
+    args = params.reveal ? ["-R", resolved] : [resolved];
+  } else if (process.platform === "win32") {
+    if (params.reveal) {
+      cmd = "explorer";
+      args = [`/select,${resolved}`];
+    } else {
+      cmd = "cmd";
+      args = ["/c", "start", "", resolved];
+    }
+  } else {
+    cmd = "xdg-open";
+    args = [params.reveal ? path.dirname(resolved) : resolved];
+  }
+
+  try {
+    await execFileAsync(cmd, args, { timeout: 5_000, signal: params.signal });
+    return {
+      opened: true,
+      message: params.reveal ? `Revealed ${path.basename(resolved)}` : `Opened ${path.basename(resolved)}`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { opened: false, message: `Could not open report on host: ${msg}` };
+  }
 }

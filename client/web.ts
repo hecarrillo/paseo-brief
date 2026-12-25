@@ -89,8 +89,35 @@ declare const window: {
   ): void;
 };
 
-declare const document: {
-  createElement(tag: string): DomInputLike;
+interface DomAnchorLike {
+  href: string;
+  download: string;
+  rel?: string;
+  style?: { display?: string };
+  click(): void;
+  remove?(): void;
+}
+
+interface DomDocumentLike {
+  createElement(tag: "input"): DomInputLike;
+  createElement(tag: "a"): DomAnchorLike;
+  body?: {
+    appendChild(node: unknown): void;
+    removeChild(node: unknown): void;
+  };
+}
+
+declare const document: DomDocumentLike;
+
+declare const atob: (data: string) => string;
+
+declare const Blob: {
+  new (parts: Array<Uint8Array | string>, options?: { type?: string }): unknown;
+};
+
+declare const URL: {
+  createObjectURL(blob: unknown): string;
+  revokeObjectURL(url: string): void;
 };
 
 declare const FileReader: {
@@ -367,4 +394,76 @@ export function subscribeLightboxGestures(
     window.removeEventListener("gesturestart", preventGesture as (event: never) => void);
     window.removeEventListener("gesturechange", preventGesture as (event: never) => void);
   };
+}
+
+function base64ToBlobUrl(base64: string, mimeType: string): string | null {
+  if (
+    Platform.OS !== "web" ||
+    typeof atob !== "function" ||
+    typeof Blob === "undefined" ||
+    typeof URL === "undefined"
+  ) {
+    return null;
+  }
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType });
+  return URL.createObjectURL(blob);
+}
+
+/** Triggers a native browser/app file download from a base64 payload on web/desktop. */
+export function downloadBase64File(base64: string, fileName: string, mimeType: string): boolean {
+  if (Platform.OS !== "web" || typeof document === "undefined") {
+    return false;
+  }
+  const url = base64ToBlobUrl(base64, mimeType);
+  if (!url) return false;
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    if (link.style) link.style.display = "none";
+    document.body?.appendChild(link);
+    link.click();
+    if (typeof link.remove === "function") {
+      link.remove();
+    } else {
+      document.body?.removeChild(link);
+    }
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }, 30_000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Opens a base64 PDF or document in a new browser tab/window on web/desktop. */
+export function openBase64InNewTab(base64: string, mimeType: string): boolean {
+  if (Platform.OS !== "web" || typeof window === "undefined") {
+    return false;
+  }
+  const url = base64ToBlobUrl(base64, mimeType);
+  if (!url) return false;
+  try {
+    window.open(url, "_blank", "noopener,noreferrer");
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }, 120_000);
+    return true;
+  } catch {
+    return false;
+  }
 }

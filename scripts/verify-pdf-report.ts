@@ -198,6 +198,8 @@ async function main() {
       openAfterExport: false,
     });
     assert(res.ok && res.pdfPath === outPdf, `generated PDF at ${res.pdfPath}`);
+    assert(res.fileName === "proof-report.pdf", `returned fileName (${res.fileName})`);
+    assert(Boolean(res.pdfBase64 && res.pdfBase64.length > 5000), `returned inline base64 PDF payload (${res.pdfBase64?.length ?? 0} chars)`);
     assert(res.includedScreenshots === 1 && res.includedChecks === 2 && res.excludedChecks === 3, "counts match expected proof totals");
     const pdfBytes = await readFile(outPdf);
     const header = pdfBytes.subarray(0, 5).toString("ascii");

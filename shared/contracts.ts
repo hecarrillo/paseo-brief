@@ -424,12 +424,27 @@ export const exportProofPdfRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    fileName: z.string(),
     pdfPath: z.string().nullable(),
+    pdfBase64: z.string().nullable(),
     htmlPath: z.string(),
     opened: z.boolean(),
     includedScreenshots: z.number().int().nonnegative(),
     includedChecks: z.number().int().nonnegative(),
     excludedChecks: z.number().int().nonnegative(),
+    message: z.string(),
+  }),
+});
+
+export const openExportedReportRpc = defineRpc({
+  name: "brief.open-exported-report",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    filePath: z.string().min(1),
+    reveal: z.boolean().optional(),
+  }),
+  output: z.object({
+    opened: z.boolean(),
     message: z.string(),
   }),
 });

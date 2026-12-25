@@ -662,6 +662,16 @@ function StatechartCard({
   );
 }
 
+export interface ExportedPdfArtifact {
+  fileName: string;
+  pdfPath: string | null;
+  pdfBase64: string | null;
+  htmlPath: string;
+  includedScreenshots: number;
+  includedChecks: number;
+  excludedChecks: number;
+}
+
 export function VerificationReportView({
   branch,
   workspaceId,
@@ -670,8 +680,13 @@ export function VerificationReportView({
   compact,
   requestingProof,
   exportingPdf,
+  exportedPdf,
   onRequestProof,
   onExportPdf,
+  onOpenExportedPdf,
+  onDownloadExportedPdf,
+  onRevealExportedPdf,
+  onDismissExportedPdf,
   onPreviewImage,
   onInspectPart,
 }: {
@@ -682,11 +697,17 @@ export function VerificationReportView({
   compact: boolean;
   requestingProof?: boolean;
   exportingPdf?: boolean;
+  exportedPdf?: ExportedPdfArtifact | null;
   onRequestProof: () => void;
   onExportPdf?: () => void;
+  onOpenExportedPdf?: (artifact: ExportedPdfArtifact) => void;
+  onDownloadExportedPdf?: (artifact: ExportedPdfArtifact) => void;
+  onRevealExportedPdf?: (artifact: ExportedPdfArtifact) => void;
+  onDismissExportedPdf?: () => void;
   onPreviewImage?: (img: ProofLightboxImage) => void;
   onInspectPart?: (partId: string) => void;
 }) {
+  const toast = useToast();
   const [checkFilter, setCheckFilter] = useState<"all" | "fail" | "pass">("all");
   const summary = useMemo(() => computeVerificationSummary(branch), [branch]);
   const verdict = reportStatusTone(summary.status, theme);
@@ -942,6 +963,108 @@ export function VerificationReportView({
           ) : null}
         </View>
       </SurfaceCard>
+
+      {/* 1.5. Exported PDF Ready Bar (Download / Open / Reveal in Finder / Copy Path) */}
+      {exportedPdf ? (
+        <View
+          style={{
+            borderWidth: 1,
+            borderColor: theme.colors.statusSuccess,
+            backgroundColor: theme.colors.surface1,
+            borderRadius: RADIUS.md,
+            padding: SPACE.md,
+            gap: SPACE.sm,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: SPACE.sm,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs, flex: 1 }}>
+              <Icon name="FileCheck" size={15} color={theme.colors.statusSuccess} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: TYPE.body,
+                  fontWeight: "700",
+                  color: theme.colors.foreground,
+                  flex: 1,
+                }}
+              >
+                {exportedPdf.fileName}
+              </Text>
+            </View>
+            {onDismissExportedPdf ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss exported PDF notice"
+                onPress={onDismissExportedPdf}
+                style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1, padding: 2 })}
+              >
+                <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          <Text
+            selectable
+            numberOfLines={2}
+            style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
+          >
+            {exportedPdf.pdfPath ?? exportedPdf.htmlPath}
+            {` · ${exportedPdf.includedScreenshots} screenshot${exportedPdf.includedScreenshots === 1 ? "" : "s"}, ${exportedPdf.includedChecks} E2E/live proof${exportedPdf.includedChecks === 1 ? "" : "s"}`}
+            {exportedPdf.excludedChecks > 0
+              ? ` (${exportedPdf.excludedChecks} internal check${exportedPdf.excludedChecks === 1 ? "" : "s"} excluded)`
+              : ""}
+          </Text>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs }}>
+            {onOpenExportedPdf ? (
+              <ActionButton
+                label="Open PDF"
+                icon="ExternalLink"
+                variant="primary"
+                theme={theme}
+                onPress={() => onOpenExportedPdf(exportedPdf)}
+              />
+            ) : null}
+            {onDownloadExportedPdf && exportedPdf.pdfBase64 ? (
+              <ActionButton
+                label="Download"
+                icon="Download"
+                variant="text"
+                theme={theme}
+                onPress={() => onDownloadExportedPdf(exportedPdf)}
+              />
+            ) : null}
+            {onRevealExportedPdf ? (
+              <ActionButton
+                label="Show in Finder"
+                icon="FolderOpen"
+                variant="text"
+                theme={theme}
+                onPress={() => onRevealExportedPdf(exportedPdf)}
+              />
+            ) : null}
+            <ActionButton
+              label="Copy path"
+              icon="Copy"
+              variant="text"
+              theme={theme}
+              onPress={() => {
+                const target = exportedPdf.pdfPath ?? exportedPdf.htmlPath;
+                copyText(target)
+                  .then(() => toast.show("Copied PDF path", { variant: "success" }))
+                  .catch(() => toast.error("Could not copy path"));
+              }}
+            />
+          </View>
+        </View>
+      ) : null}
 
       {/* 2. Unverified Gaps alert */}
       {summary.missingProofPartIds.length > 0 ? (
