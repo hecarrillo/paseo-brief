@@ -17,6 +17,7 @@ import {
   answerQuestionRpc,
   closeQuestionRpc,
   completeGrillRpc,
+  exportProofPdfRpc,
   getBriefRpc,
   markSeenRpc,
   openHtmlRpc,
@@ -196,6 +197,7 @@ function BriefPanelCore({
   const completeGrill = useRpc(completeGrillRpc);
   const submitBatch = useRpc(submitBatchRpc);
   const openHtml = useRpc(openHtmlRpc);
+  const exportProofPdf = useRpc(exportProofPdfRpc);
   const requestRefresh = useRpc(requestRefreshRpc);
 
   const briefQuery = useQuery({
@@ -446,6 +448,22 @@ function BriefPanelCore({
     onError: (err, _vars, ctx) => {
       if (ctx?.prev) queryClient.setQueryData(briefQueryKey, ctx.prev);
       toast.error(err instanceof Error ? err.message : "Could not send batch");
+    },
+  });
+
+  const exportPdfMutation = useMutation({
+    mutationFn: exportProofPdf,
+    onMutate: () => {
+      toast.show("Generating PDF proof report...", { variant: "info", durationMs: 2500 });
+    },
+    onSuccess: (res) => {
+      toast.show(res.message, {
+        variant: res.pdfPath ? "success" : "info",
+        durationMs: 5000,
+      });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Could not export PDF report");
     },
   });
 
@@ -1330,11 +1348,19 @@ function BriefPanelCore({
                 theme={theme}
                 compact={layout.compact}
                 requestingProof={refreshMutation.isPending}
+                exportingPdf={exportPdfMutation.isPending}
                 onRequestProof={() =>
                   refreshMutation.mutate({
                     workspaceId,
                     briefId: activeBriefId,
                     focus: "proof",
+                  })
+                }
+                onExportPdf={() =>
+                  exportPdfMutation.mutate({
+                    workspaceId,
+                    briefId: activeBriefId,
+                    openAfterExport: true,
                   })
                 }
                 onPreviewImage={setLightboxImage}

@@ -11,6 +11,7 @@ import type {
   BriefTabOption,
   closeQuestionRpc,
   completeGrillRpc,
+  exportProofPdfRpc,
   getBriefRpc,
   getInboxRpc,
   InboxAgentRef,
@@ -44,6 +45,7 @@ import {
 } from "../shared/schema";
 import { buildProjectShareCopy, resolveBriefPurpose } from "../shared/share-copy";
 import { renderBriefHtml } from "./html";
+import { exportPrintableProofPdf } from "./pdf-report";
 import {
   buildProofDataUrlMap,
   computeGitBriefState,
@@ -2617,6 +2619,31 @@ export async function handleOpenHtml(
       message: `Saved HTML at ${paths.htmlPath}, but host open failed: ${message}`,
     };
   }
+}
+
+export async function handleExportProofPdf(
+  { workspaceId, briefId, openAfterExport }: RpcInput<typeof exportProofPdfRpc>,
+  paseo: PaseoServerApi,
+  signal?: AbortSignal,
+): Promise<RpcOutput<typeof exportProofPdfRpc>> {
+  const cwd = await resolveWorkspaceDirectory(paseo, workspaceId);
+  const paths = await resolveBriefPaths(cwd, signal, briefId);
+  const [branchRes, repo] = await Promise.all([
+    readBranchBriefSafe(paths),
+    readRepoBaseline(paths),
+  ]);
+  const branch = branchRes.brief;
+  if (!branch) {
+    throw new Error("No Shared Brief found for this workspace.");
+  }
+  const proofDataUrls = await buildProofDataUrlMap(paths.briefRoot, branch, repo);
+  return exportPrintableProofPdf({
+    briefRoot: paths.briefRoot,
+    branch,
+    proofDataUrls,
+    openAfterExport: openAfterExport ?? true,
+    signal,
+  });
 }
 
 export async function handleSubmitBatch(

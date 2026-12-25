@@ -669,7 +669,9 @@ export function VerificationReportView({
   theme,
   compact,
   requestingProof,
+  exportingPdf,
   onRequestProof,
+  onExportPdf,
   onPreviewImage,
   onInspectPart,
 }: {
@@ -679,7 +681,9 @@ export function VerificationReportView({
   theme: Theme;
   compact: boolean;
   requestingProof?: boolean;
+  exportingPdf?: boolean;
   onRequestProof: () => void;
+  onExportPdf?: () => void;
   onPreviewImage?: (img: ProofLightboxImage) => void;
   onInspectPart?: (partId: string) => void;
 }) {
@@ -846,14 +850,26 @@ export function VerificationReportView({
               </Text>
             ) : null}
           </View>
-          <ActionButton
-            label={requestingProof ? "Requesting..." : "Request proof"}
-            icon="ShieldCheck"
-            variant="primary"
-            theme={theme}
-            disabled={requestingProof}
-            onPress={onRequestProof}
-          />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: SPACE.xs, flexWrap: "wrap" }}>
+            {onExportPdf ? (
+              <ActionButton
+                label={exportingPdf ? "Exporting PDF..." : "Export PDF"}
+                icon="FileDown"
+                variant="text"
+                theme={theme}
+                disabled={exportingPdf}
+                onPress={onExportPdf}
+              />
+            ) : null}
+            <ActionButton
+              label={requestingProof ? "Requesting..." : "Request proof"}
+              icon="ShieldCheck"
+              variant="primary"
+              theme={theme}
+              disabled={requestingProof}
+              onPress={onRequestProof}
+            />
+          </View>
         </View>
 
         {summary.summary ? (

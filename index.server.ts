@@ -4,6 +4,7 @@ import {
   askInboxRpc,
   closeQuestionRpc,
   completeGrillRpc,
+  exportProofPdfRpc,
   getBriefRpc,
   getInboxIndexSummaryRpc,
   getInboxRpc,
@@ -25,6 +26,7 @@ import {
   handleAnswerQuestion,
   handleCloseQuestion,
   handleCompleteGrill,
+  handleExportProofPdf,
   handleGetBrief,
   handleGetInbox,
   handleListSummaries,
@@ -107,6 +109,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setProjectStageRpc, (input, { paseo }) => handleSetProjectStage(input, paseo));
   server.handle(resolveQaRpc, (input, { paseo }) => handleResolveQa(input, paseo));
   server.handle(openHtmlRpc, (input, { paseo }) => handleOpenHtml(input, paseo));
+  server.handle(exportProofPdfRpc, (input, { paseo }) => handleExportProofPdf(input, paseo));
   server.handle(readProofImageRpc, (input, { paseo }) => handleReadProofImage(input, paseo));
   server.handle(submitBatchRpc, (input, { paseo }) => handleSubmitBatch(input, paseo));
   server.handle(startGrillRpc, (input, { paseo }) => handleStartGrill(input, paseo));

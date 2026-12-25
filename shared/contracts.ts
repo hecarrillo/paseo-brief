@@ -415,6 +415,25 @@ export const openHtmlRpc = defineRpc({
   }),
 });
 
+export const exportProofPdfRpc = defineRpc({
+  name: "brief.export-proof-pdf",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    briefId: z.string().optional(),
+    openAfterExport: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    pdfPath: z.string().nullable(),
+    htmlPath: z.string(),
+    opened: z.boolean(),
+    includedScreenshots: z.number().int().nonnegative(),
+    includedChecks: z.number().int().nonnegative(),
+    excludedChecks: z.number().int().nonnegative(),
+    message: z.string(),
+  }),
+});
+
 export const requestRefreshRpc = defineRpc({
   name: "brief.request-refresh",
   input: z.object({
