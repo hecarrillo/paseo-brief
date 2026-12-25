@@ -18,6 +18,7 @@ import {
   type VerificationStatechart,
   type VerificationTable,
 } from "../shared/schema";
+import { publishExportedReport } from "./report-server";
 
 const execFileAsync = promisify(execFile);
 
@@ -1067,6 +1068,8 @@ export interface ExportPdfReportResult {
   pdfPath: string | null;
   pdfBase64: string | null;
   htmlPath: string;
+  localUrl: string | null;
+  tailscaleUrl: string | null;
   opened: boolean;
   includedScreenshots: number;
   includedChecks: number;
@@ -1166,6 +1169,23 @@ export async function exportPrintableProofPdf(params: {
     }
   }
 
+  const publishedFile = pdfPath ?? htmlPath;
+  const publishedName = path.basename(publishedFile);
+  const publishedContentType = pdfPath ? "application/pdf" : "text/html; charset=utf-8";
+  let localUrl: string | null = null;
+  let tailscaleUrl: string | null = null;
+  try {
+    const urls = await publishExportedReport({
+      filePath: publishedFile,
+      fileName: publishedName,
+      contentType: publishedContentType,
+    });
+    localUrl = urls.localUrl;
+    tailscaleUrl = urls.tailscaleUrl;
+  } catch {
+    // Non-fatal: local file & base64 download still work.
+  }
+
   let opened = false;
   const pathToOpen = pdfPath ?? htmlPath;
   if (openAfterExport) {
@@ -1196,6 +1216,8 @@ export async function exportPrintableProofPdf(params: {
       pdfPath,
       pdfBase64,
       htmlPath,
+      localUrl,
+      tailscaleUrl,
       opened,
       includedScreenshots,
       includedChecks,
@@ -1210,6 +1232,8 @@ export async function exportPrintableProofPdf(params: {
     pdfPath: null,
     pdfBase64: null,
     htmlPath,
+    localUrl,
+    tailscaleUrl,
     opened,
     includedScreenshots,
     includedChecks,

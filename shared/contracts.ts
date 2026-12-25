@@ -428,6 +428,8 @@ export const exportProofPdfRpc = defineRpc({
     pdfPath: z.string().nullable(),
     pdfBase64: z.string().nullable(),
     htmlPath: z.string(),
+    localUrl: z.string().nullable(),
+    tailscaleUrl: z.string().nullable(),
     opened: z.boolean(),
     includedScreenshots: z.number().int().nonnegative(),
     includedChecks: z.number().int().nonnegative(),

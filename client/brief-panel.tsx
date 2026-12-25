@@ -90,6 +90,7 @@ import { VisualSection, type PartVisualMeta } from "./visuals";
 import {
   downloadBase64File,
   openBase64InNewTab,
+  openExternal,
   type AttachedImageDraft,
 } from "./web";
 
@@ -476,17 +477,16 @@ function BriefPanelCore({
         pdfPath: res.pdfPath,
         pdfBase64: res.pdfBase64,
         htmlPath: res.htmlPath,
+        localUrl: res.localUrl,
+        tailscaleUrl: res.tailscaleUrl,
         includedScreenshots: res.includedScreenshots,
         includedChecks: res.includedChecks,
         excludedChecks: res.excludedChecks,
       };
       setExportedPdf(artifact);
-      if (!res.opened && res.pdfBase64) {
-        downloadBase64File(res.pdfBase64, res.fileName, "application/pdf");
-      }
       toast.show(res.message, {
         variant: res.pdfPath ? "success" : "info",
-        durationMs: 5000,
+        durationMs: 4500,
       });
     },
     onError: (err) => {
@@ -1400,21 +1400,35 @@ function BriefPanelCore({
                   exportPdfMutation.mutate({
                     workspaceId,
                     briefId: activeBriefId,
-                    openAfterExport: true,
+                    openAfterExport: false,
                   })
                 }
+                onOpenTailscalePdf={(artifact) => {
+                  const url = artifact.tailscaleUrl ?? artifact.localUrl;
+                  if (url) {
+                    void openExternal(url);
+                  } else if (artifact.pdfBase64) {
+                    openBase64InNewTab(artifact.pdfBase64, "application/pdf");
+                  }
+                }}
                 onOpenExportedPdf={(artifact) => {
                   const target = artifact.pdfPath ?? artifact.htmlPath;
                   openExportedReportMutation.mutate(
                     { workspaceId, filePath: target, reveal: false },
                     {
                       onSuccess: (res) => {
-                        if (!res.opened && artifact.pdfBase64) {
-                          openBase64InNewTab(artifact.pdfBase64, "application/pdf");
+                        if (!res.opened) {
+                          if (artifact.tailscaleUrl) {
+                            void openExternal(artifact.tailscaleUrl);
+                          } else if (artifact.pdfBase64) {
+                            openBase64InNewTab(artifact.pdfBase64, "application/pdf");
+                          }
                         }
                       },
                       onError: () => {
-                        if (artifact.pdfBase64) {
+                        if (artifact.tailscaleUrl) {
+                          void openExternal(artifact.tailscaleUrl);
+                        } else if (artifact.pdfBase64) {
                           openBase64InNewTab(artifact.pdfBase64, "application/pdf");
                         }
                       },
@@ -1432,6 +1446,11 @@ function BriefPanelCore({
                       toast.show(`Downloading ${artifact.fileName}`, { variant: "success" });
                       return;
                     }
+                  }
+                  if (artifact.tailscaleUrl) {
+                    const sep = artifact.tailscaleUrl.includes("?") ? "&" : "?";
+                    void openExternal(`${artifact.tailscaleUrl}${sep}download=1`);
+                    return;
                   }
                   const target = artifact.pdfPath ?? artifact.htmlPath;
                   openExportedReportMutation.mutate({ workspaceId, filePath: target, reveal: true });

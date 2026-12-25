@@ -7,6 +7,7 @@ import {
   exportPrintableProofPdf,
   renderPrintableProofReportHtml,
 } from "../server/pdf-report";
+import { closeReportServer } from "../server/report-server";
 
 // Minimal valid 1x1 emerald PNG as base64 for deterministic E2E PDF rendering test.
 const SAMPLE_PNG_DATA_URL =
@@ -206,7 +207,34 @@ async function main() {
     const info = await stat(outPdf);
     assert(header === "%PDF-", `valid PDF magic header (${header}), ${info.size} bytes`);
     assert(info.size > 5000, `non-trivial rendered PDF size (${info.size} bytes)`);
+
+    // Verify real HTTP serving over localhost (and Tailscale HTTPS when available on host)
+    assert(Boolean(res.localUrl), `published local URL (${res.localUrl})`);
+    if (res.localUrl) {
+      const localResp = await fetch(res.localUrl);
+      assert(localResp.status === 200, `local URL returned HTTP ${localResp.status}`);
+      assert(
+        localResp.headers.get("content-type")?.includes("application/pdf"),
+        `local URL Content-Type is ${localResp.headers.get("content-type")}`,
+      );
+      const buf = Buffer.from(await localResp.arrayBuffer());
+      assert(buf.subarray(0, 5).toString("ascii") === "%PDF-", "local HTTP body starts with %PDF-");
+
+      const dlResp = await fetch(`${res.localUrl}?download=1`, { method: "HEAD" });
+      assert(
+        dlResp.headers.get("content-disposition")?.startsWith("attachment;"),
+        `?download=1 sets Content-Disposition: ${dlResp.headers.get("content-disposition")}`,
+      );
+    }
+
+    if (res.tailscaleUrl) {
+      const tsResp = await fetch(res.tailscaleUrl);
+      assert(tsResp.status === 200, `Tailscale URL returned HTTP ${tsResp.status} (${res.tailscaleUrl})`);
+      const tsBuf = Buffer.from(await tsResp.arrayBuffer());
+      assert(tsBuf.subarray(0, 5).toString("ascii") === "%PDF-", "Tailscale HTTPS body starts with %PDF-");
+    }
   } finally {
+    closeReportServer();
     await rm(tmpDir, { recursive: true, force: true });
   }
 

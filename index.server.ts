@@ -45,6 +45,7 @@ import {
 } from "./server/handlers";
 import { handleAskInbox, handleGetInboxIndexSummary } from "./server/inbox-index";
 import { handleGetMonitors } from "./server/monitors";
+import { closeReportServer } from "./server/report-server";
 import {
   closeAllWatchers,
   emitBriefChange,
@@ -232,6 +233,7 @@ export default function contribute(server: PluginServerContext) {
     removeArchiveHook();
     removePermBeforeHook();
     removePermAfterHook();
+    closeReportServer();
     closeAllWatchers();
   };
 }

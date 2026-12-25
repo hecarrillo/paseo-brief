@@ -667,6 +667,8 @@ export interface ExportedPdfArtifact {
   pdfPath: string | null;
   pdfBase64: string | null;
   htmlPath: string;
+  localUrl: string | null;
+  tailscaleUrl: string | null;
   includedScreenshots: number;
   includedChecks: number;
   excludedChecks: number;
@@ -683,6 +685,7 @@ export function VerificationReportView({
   exportedPdf,
   onRequestProof,
   onExportPdf,
+  onOpenTailscalePdf,
   onOpenExportedPdf,
   onDownloadExportedPdf,
   onRevealExportedPdf,
@@ -700,6 +703,7 @@ export function VerificationReportView({
   exportedPdf?: ExportedPdfArtifact | null;
   onRequestProof: () => void;
   onExportPdf?: () => void;
+  onOpenTailscalePdf?: (artifact: ExportedPdfArtifact) => void;
   onOpenExportedPdf?: (artifact: ExportedPdfArtifact) => void;
   onDownloadExportedPdf?: (artifact: ExportedPdfArtifact) => void;
   onRevealExportedPdf?: (artifact: ExportedPdfArtifact) => void;
@@ -1015,7 +1019,7 @@ export function VerificationReportView({
             numberOfLines={2}
             style={{ fontSize: TYPE.meta, color: theme.colors.foregroundMuted }}
           >
-            {exportedPdf.pdfPath ?? exportedPdf.htmlPath}
+            {exportedPdf.tailscaleUrl ?? exportedPdf.pdfPath ?? exportedPdf.htmlPath}
             {` · ${exportedPdf.includedScreenshots} screenshot${exportedPdf.includedScreenshots === 1 ? "" : "s"}, ${exportedPdf.includedChecks} E2E/live proof${exportedPdf.includedChecks === 1 ? "" : "s"}`}
             {exportedPdf.excludedChecks > 0
               ? ` (${exportedPdf.excludedChecks} internal check${exportedPdf.excludedChecks === 1 ? "" : "s"} excluded)`
@@ -1023,22 +1027,44 @@ export function VerificationReportView({
           </Text>
 
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs }}>
+            {exportedPdf.tailscaleUrl && onOpenTailscalePdf ? (
+              <ActionButton
+                label="Open via Tailscale"
+                icon="Globe"
+                variant="primary"
+                theme={theme}
+                onPress={() => onOpenTailscalePdf(exportedPdf)}
+              />
+            ) : null}
             {onOpenExportedPdf ? (
               <ActionButton
-                label="Open PDF"
+                label="Open locally"
                 icon="ExternalLink"
-                variant="primary"
+                variant={exportedPdf.tailscaleUrl ? "text" : "primary"}
                 theme={theme}
                 onPress={() => onOpenExportedPdf(exportedPdf)}
               />
             ) : null}
-            {onDownloadExportedPdf && exportedPdf.pdfBase64 ? (
+            {onDownloadExportedPdf && (exportedPdf.pdfBase64 || exportedPdf.tailscaleUrl) ? (
               <ActionButton
                 label="Download"
                 icon="Download"
                 variant="text"
                 theme={theme}
                 onPress={() => onDownloadExportedPdf(exportedPdf)}
+              />
+            ) : null}
+            {exportedPdf.tailscaleUrl ? (
+              <ActionButton
+                label="Copy Tailscale URL"
+                icon="Link"
+                variant="text"
+                theme={theme}
+                onPress={() => {
+                  copyText(exportedPdf.tailscaleUrl!)
+                    .then(() => toast.show("Copied Tailscale URL", { variant: "success" }))
+                    .catch(() => toast.error("Could not copy URL"));
+                }}
               />
             ) : null}
             {onRevealExportedPdf ? (
@@ -1050,18 +1076,6 @@ export function VerificationReportView({
                 onPress={() => onRevealExportedPdf(exportedPdf)}
               />
             ) : null}
-            <ActionButton
-              label="Copy path"
-              icon="Copy"
-              variant="text"
-              theme={theme}
-              onPress={() => {
-                const target = exportedPdf.pdfPath ?? exportedPdf.htmlPath;
-                copyText(target)
-                  .then(() => toast.show("Copied PDF path", { variant: "success" }))
-                  .catch(() => toast.error("Could not copy path"));
-              }}
-            />
           </View>
         </View>
       ) : null}
