@@ -44,11 +44,49 @@ interface DomPasteEventLike {
   preventDefault(): void;
 }
 
+interface DomWheelEventLike {
+  deltaX: number;
+  deltaY: number;
+  deltaMode?: number;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  clientX: number;
+  clientY: number;
+  preventDefault(): void;
+}
+
+interface DomKeyboardEventLike {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  preventDefault(): void;
+}
+
+interface DomPointerEventLike {
+  button: number;
+  clientX: number;
+  clientY: number;
+  preventDefault(): void;
+}
+
+interface DomEventListenerOptionsLike {
+  passive?: boolean;
+}
+
 declare const window: {
   innerWidth?: number;
+  innerHeight?: number;
   open(url: string, target: string, features: string): unknown;
-  addEventListener(type: string, listener: (event: DomPasteEventLike) => void): void;
-  removeEventListener(type: string, listener: (event: DomPasteEventLike) => void): void;
+  addEventListener(
+    type: string,
+    listener: (event: never) => void,
+    options?: DomEventListenerOptionsLike | boolean,
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: (event: never) => void,
+    options?: DomEventListenerOptionsLike | boolean,
+  ): void;
 };
 
 declare const document: {
@@ -186,8 +224,147 @@ export function subscribeImagePaste(
     });
   };
 
-  window.addEventListener("paste", handler);
+  window.addEventListener("paste", handler as (event: never) => void);
   return () => {
-    window.removeEventListener("paste", handler);
+    window.removeEventListener("paste", handler as (event: never) => void);
+  };
+}
+
+export interface LightboxGestureBounds {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+export interface LightboxGestureCallbacks {
+  getBounds(): LightboxGestureBounds | null;
+  onPinchZoom(factor: number, clientX: number, clientY: number): void;
+  onPan(deltaX: number, deltaY: number): void;
+  onDoubleClick(clientX: number, clientY: number): void;
+  onEscape(): void;
+  onPrev(): void;
+  onNext(): void;
+  onResetZoom(): void;
+  onStepZoom(direction: 1 | -1): void;
+}
+
+/**
+ * Captures trackpad pinch-to-zoom (wheel + ctrlKey), two-finger pan (wheel),
+ * click-and-drag pan, double-click zoom, and Esc/Arrow keyboard shortcuts
+ * while the full-screen proof lightbox is open on desktop/web. No-op on native.
+ */
+export function subscribeLightboxGestures(
+  active: boolean,
+  callbacks: LightboxGestureCallbacks,
+): () => void {
+  if (!active || Platform.OS !== "web" || typeof window === "undefined") {
+    return () => {};
+  }
+
+  const isInsideCanvas = (clientX: number, clientY: number): boolean => {
+    const b = callbacks.getBounds();
+    if (!b) return true;
+    return clientX >= b.left && clientX <= b.right && clientY >= b.top && clientY <= b.bottom;
+  };
+
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+
+  const onWheel = (event: DomWheelEventLike) => {
+    // Always prevent default while full-screen lightbox is open so the host app
+    // never zooms chrome or scrolls behind the overlay.
+    event.preventDefault();
+
+    const modeScale = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 320 : 1;
+    const dx = event.deltaX * modeScale;
+    const dy = event.deltaY * modeScale;
+
+    if (event.ctrlKey || event.metaKey) {
+      // macOS Electron/Chromium fires wheel with ctrlKey=true for trackpad pinch gestures.
+      const clampedDy = Math.max(-80, Math.min(80, dy));
+      const factor = Math.exp(-clampedDy * 0.012);
+      callbacks.onPinchZoom(factor, event.clientX, event.clientY);
+    } else {
+      callbacks.onPan(-dx, -dy);
+    }
+  };
+
+  const onPointerDown = (event: DomPointerEventLike) => {
+    if (event.button !== 0) return;
+    if (!isInsideCanvas(event.clientX, event.clientY)) return;
+    dragging = true;
+    lastX = event.clientX;
+    lastY = event.clientY;
+  };
+
+  const onPointerMove = (event: DomPointerEventLike) => {
+    if (!dragging) return;
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    if (dx !== 0 || dy !== 0) {
+      callbacks.onPan(dx, dy);
+    }
+  };
+
+  const onPointerUp = () => {
+    dragging = false;
+  };
+
+  const onDoubleClick = (event: DomPointerEventLike) => {
+    if (!isInsideCanvas(event.clientX, event.clientY)) return;
+    event.preventDefault();
+    callbacks.onDoubleClick(event.clientX, event.clientY);
+  };
+
+  const onKeyDown = (event: DomKeyboardEventLike) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      callbacks.onEscape();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      callbacks.onPrev();
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      callbacks.onNext();
+    } else if (event.key === "0") {
+      event.preventDefault();
+      callbacks.onResetZoom();
+    } else if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      callbacks.onStepZoom(1);
+    } else if (event.key === "-") {
+      event.preventDefault();
+      callbacks.onStepZoom(-1);
+    }
+  };
+
+  const preventGesture = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+  };
+
+  window.addEventListener("wheel", onWheel as (event: never) => void, { passive: false });
+  window.addEventListener("pointerdown", onPointerDown as (event: never) => void);
+  window.addEventListener("pointermove", onPointerMove as (event: never) => void);
+  window.addEventListener("pointerup", onPointerUp as (event: never) => void);
+  window.addEventListener("pointercancel", onPointerUp as (event: never) => void);
+  window.addEventListener("dblclick", onDoubleClick as (event: never) => void);
+  window.addEventListener("keydown", onKeyDown as (event: never) => void);
+  window.addEventListener("gesturestart", preventGesture as (event: never) => void);
+  window.addEventListener("gesturechange", preventGesture as (event: never) => void);
+
+  return () => {
+    window.removeEventListener("wheel", onWheel as (event: never) => void, { passive: false });
+    window.removeEventListener("pointerdown", onPointerDown as (event: never) => void);
+    window.removeEventListener("pointermove", onPointerMove as (event: never) => void);
+    window.removeEventListener("pointerup", onPointerUp as (event: never) => void);
+    window.removeEventListener("pointercancel", onPointerUp as (event: never) => void);
+    window.removeEventListener("dblclick", onDoubleClick as (event: never) => void);
+    window.removeEventListener("keydown", onKeyDown as (event: never) => void);
+    window.removeEventListener("gesturestart", preventGesture as (event: never) => void);
+    window.removeEventListener("gesturechange", preventGesture as (event: never) => void);
   };
 }

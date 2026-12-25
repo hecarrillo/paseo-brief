@@ -1,8 +1,16 @@
 import { type PluginHostProps, useRpc } from "@getpaseo/plugin/client";
-import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Image,
+  Modal as RNModal,
+  Platform,
+  Pressable,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import { readProofImageRpc } from "../shared/contracts";
 import {
   getProofScreenshotPath,
@@ -11,6 +19,7 @@ import {
   type VerificationCheckStatus,
   type VerificationReportStatus,
 } from "../shared/schema";
+import { subscribeLightboxGestures } from "./web";
 
 type Theme = PluginHostProps["theme"];
 
@@ -527,10 +536,15 @@ export function ProofGallery({
   );
 }
 
-type ZoomMode = "fit" | "actual" | number;
-const ZOOM_STEPS: Array<"fit" | number> = ["fit", 1.5, 2, 3, 4];
+interface TransformState {
+  scale: number;
+  tx: number;
+  ty: number;
+}
 
-/** Interactive zoomable & pannable screenshot viewer modal with explicit validation verdict. */
+const IDENTITY_TRANSFORM: TransformState = { scale: 1, tx: 0, ty: 0 };
+
+/** Full-screen edge-to-edge proof viewer with trackpad pinch-to-zoom, two-finger pan, and validation status. */
 export function ProofImageLightbox({
   image,
   theme,
@@ -542,6 +556,7 @@ export function ProofImageLightbox({
 }) {
   const toast = useToast();
   const readProofImage = useRpc(readProofImageRpc);
+  const windowDims = useWindowDimensions();
 
   const gallery = useMemo(() => {
     if (!image) return [] as ProofLightboxImage[];
@@ -550,12 +565,14 @@ export function ProofImageLightbox({
   }, [image]);
 
   const [activeIndex, setActiveIndex] = useState(0);
-  const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
-  const [viewport, setViewport] = useState<{ width: number; height: number }>({
-    width: 560,
-    height: 480,
+  const [transform, setTransform] = useState<TransformState>(IDENTITY_TRANSFORM);
+  const [headerHeight, setHeaderHeight] = useState(52);
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
+    width: Math.max(320, windowDims.width),
+    height: Math.max(320, windowDims.height - 120),
   });
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
 
   useEffect(() => {
     if (!image) return;
@@ -566,8 +583,9 @@ export function ProofImageLightbox({
         ? image.galleryIndex
         : 0;
     setActiveIndex(initialIdx);
-    setZoomMode("fit");
+    setTransform(IDENTITY_TRANSFORM);
     setNaturalSize(null);
+    setShowDetails(false);
   }, [image, gallery.length]);
 
   const activeItem: ProofLightboxImage | null = image
@@ -606,13 +624,131 @@ export function ProofImageLightbox({
         }
       },
       () => {
-        // Fallback: onLoad handler below or default aspect ratio handles sizing.
+        // Fallback: onLoad handler or default aspect handles sizing.
       },
     );
     return () => {
       cancelled = true;
     };
   }, [activeDataUrl]);
+
+  // Compute aspect-preserving fit dimensions inside the full-bleed canvas.
+  const pad = 16;
+  const availW = Math.max(200, canvasSize.width - pad * 2);
+  const availH = Math.max(200, canvasSize.height - pad * 2);
+  const aspect =
+    naturalSize && naturalSize.height > 0 ? naturalSize.width / naturalSize.height : 16 / 10;
+  let fitW = availW;
+  let fitH = fitW / aspect;
+  if (fitH > availH) {
+    fitH = availH;
+    fitW = fitH * aspect;
+  }
+
+  // Keep latest geometry & navigation callbacks in a ref so the wheel/pointer listener stays stable.
+  const stateRef = useRef({
+    headerHeight,
+    canvasSize,
+    fitW,
+    fitH,
+    activeIndex,
+    galleryLength: gallery.length,
+    onClose,
+  });
+  stateRef.current = {
+    headerHeight,
+    canvasSize,
+    fitW,
+    fitH,
+    activeIndex,
+    galleryLength: gallery.length,
+    onClose,
+  };
+
+  useEffect(() => {
+    if (!image) return;
+
+    const clamp = (scale: number, tx: number, ty: number): TransformState => {
+      const nextScale = Math.max(1, Math.min(8, scale));
+      if (nextScale <= 1.01) return IDENTITY_TRANSFORM;
+      const { canvasSize: cs, fitW: fw, fitH: fh } = stateRef.current;
+      const maxTx = Math.max(40, (fw * nextScale - cs.width) / 2 + 40);
+      const maxTy = Math.max(40, (fh * nextScale - cs.height) / 2 + 40);
+      return {
+        scale: nextScale,
+        tx: Math.max(-maxTx, Math.min(maxTx, tx)),
+        ty: Math.max(-maxTy, Math.min(maxTy, ty)),
+      };
+    };
+
+    const zoomAtPoint = (targetScaleFn: (prevScale: number) => number, clientX: number, clientY: number) => {
+      const { headerHeight: hh, canvasSize: cs } = stateRef.current;
+      const centerX = cs.width / 2;
+      const centerY = hh + cs.height / 2;
+      const dx = clientX - centerX;
+      const dy = clientY - centerY;
+      setTransform((prev) => {
+        const nextScale = Math.max(1, Math.min(8, targetScaleFn(prev.scale)));
+        if (nextScale <= 1.01) return IDENTITY_TRANSFORM;
+        const ratio = nextScale / prev.scale;
+        const nextTx = dx - (dx - prev.tx) * ratio;
+        const nextTy = dy - (dy - prev.ty) * ratio;
+        return clamp(nextScale, nextTx, nextTy);
+      });
+    };
+
+    return subscribeLightboxGestures(true, {
+      getBounds: () => {
+        const { headerHeight: hh, canvasSize: cs } = stateRef.current;
+        return {
+          left: 0,
+          right: cs.width,
+          top: hh,
+          bottom: hh + cs.height,
+        };
+      },
+      onPinchZoom: (factor, clientX, clientY) => {
+        zoomAtPoint((prevScale) => prevScale * factor, clientX, clientY);
+      },
+      onPan: (deltaX, deltaY) => {
+        setTransform((prev) => {
+          if (prev.scale <= 1.01) return prev;
+          return clamp(prev.scale, prev.tx + deltaX, prev.ty + deltaY);
+        });
+      },
+      onDoubleClick: (clientX, clientY) => {
+        zoomAtPoint((prevScale) => (prevScale > 1.25 ? 1 : 2.5), clientX, clientY);
+      },
+      onEscape: () => {
+        stateRef.current.onClose();
+      },
+      onPrev: () => {
+        setActiveIndex((idx) => {
+          if (idx <= 0) return idx;
+          setTransform(IDENTITY_TRANSFORM);
+          return idx - 1;
+        });
+      },
+      onNext: () => {
+        setActiveIndex((idx) => {
+          if (idx >= stateRef.current.galleryLength - 1) return idx;
+          setTransform(IDENTITY_TRANSFORM);
+          return idx + 1;
+        });
+      },
+      onResetZoom: () => {
+        setTransform(IDENTITY_TRANSFORM);
+      },
+      onStepZoom: (direction) => {
+        const { headerHeight: hh, canvasSize: cs } = stateRef.current;
+        zoomAtPoint(
+          (prevScale) => (direction > 0 ? prevScale * 1.35 : prevScale / 1.35),
+          cs.width / 2,
+          hh + cs.height / 2,
+        );
+      },
+    });
+  }, [image]);
 
   if (!image || !activeItem) return null;
 
@@ -621,249 +757,136 @@ export function ProofImageLightbox({
     (Boolean(imgQuery.data) && !imgQuery.data?.ok);
   const verdict = resolveValidationDisplay(activeItem.validation, missingOnDisk, theme);
   const ranLabel = formatProofTimestamp(activeItem.validation?.ranAt ?? activeItem.capturedAt);
-
-  // Compute aspect-preserving fit dimensions and zoomed pixel dimensions.
-  const innerW = Math.max(240, viewport.width - 12);
-  const innerH = Math.max(240, viewport.height - 12);
-  const aspect =
-    naturalSize && naturalSize.height > 0 ? naturalSize.width / naturalSize.height : 16 / 10;
-  let fitW = innerW;
-  let fitH = fitW / aspect;
-  if (fitH > innerH) {
-    fitH = innerH;
-    fitW = fitH * aspect;
-  }
-
-  let renderW = Math.round(fitW);
-  let renderH = Math.round(fitH);
-  if (zoomMode === "actual") {
-    renderW = naturalSize ? naturalSize.width : Math.round(fitW * 2);
-    renderH = naturalSize ? naturalSize.height : Math.round(fitH * 2);
-  } else if (typeof zoomMode === "number") {
-    renderW = Math.round(fitW * zoomMode);
-    renderH = Math.round(fitH * zoomMode);
-  }
-
-  const isZoomed = zoomMode !== "fit";
-  const effectiveMultiplier =
-    zoomMode === "fit"
-      ? 1
-      : zoomMode === "actual"
-        ? Math.max(1, renderW / Math.max(1, fitW))
-        : zoomMode;
-
-  const stepZoom = (delta: 1 | -1) => {
-    if (zoomMode === "actual") {
-      setZoomMode(delta > 0 ? 3 : 1.5);
-      return;
-    }
-    const curIdx = ZOOM_STEPS.findIndex((s) => s === zoomMode);
-    const nextIdx = Math.max(0, Math.min(ZOOM_STEPS.length - 1, (curIdx < 0 ? 0 : curIdx) + delta));
-    setZoomMode(ZOOM_STEPS[nextIdx]);
-  };
-
-  const toggleQuickZoom = () => {
-    setZoomMode((prev) => (prev === "fit" ? 2.5 : "fit"));
-  };
+  const isZoomed = transform.scale > 1.02;
 
   const goToIndex = (nextIdx: number) => {
     if (nextIdx < 0 || nextIdx >= gallery.length) return;
     setActiveIndex(nextIdx);
-    setZoomMode("fit");
+    setTransform(IDENTITY_TRANSFORM);
   };
 
-  const canShowActual = Boolean(naturalSize && (naturalSize.width > innerW || naturalSize.height > innerH));
+  const hasExtraDetails = Boolean(
+    activeItem.validation?.expected || activeItem.validation?.command || activeItem.detail,
+  );
 
   return (
-    <Modal
-      title={activeItem.title}
-      open={Boolean(image)}
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
+    <RNModal
+      visible={Boolean(image)}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
     >
-      <Modal.Content contentContainerStyle={{ padding: 14, gap: 10 }}>
-        {/* 1. Explicit Validation Verdict Strip */}
+      <View
+        style={{
+          flex: 1,
+          width: "100%",
+          height: "100%",
+          backgroundColor: theme.colors.surface0,
+        }}
+      >
+        {/* 1. Slim Full-Width Top Bar: Validation Verdict + Full Title + Gallery Counter + Close */}
         <View
+          onLayout={(e) => {
+            const h = e.nativeEvent.layout.height;
+            if (h > 20) setHeaderHeight(h);
+          }}
           style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
             backgroundColor: theme.colors.surface1,
-            borderColor: verdict.color,
-            borderWidth: 1,
-            borderRadius: 8,
-            paddingHorizontal: 10,
-            paddingVertical: 8,
-            gap: 4,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
           }}
         >
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "space-between",
               gap: 8,
-              flexWrap: "wrap",
+              flex: 1,
+              minWidth: 0,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-              <Icon name={verdict.icon} size={15} color={verdict.color} />
-              <Text style={{ color: verdict.color, fontSize: 12, fontWeight: "700", flexShrink: 1 }}>
+            {/* Unmistakable validation pill */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 4,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: verdict.color,
+                backgroundColor: theme.colors.surface0,
+              }}
+            >
+              <Icon name={verdict.icon} size={13} color={verdict.color} />
+              <Text style={{ color: verdict.color, fontSize: 11, fontWeight: "700" }}>
                 {verdict.bannerTitle}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {!missingOnDisk ? (
-                <View
-                  style={{
-                    backgroundColor: theme.colors.surface2,
-                    borderRadius: 999,
-                    paddingHorizontal: 7,
-                    paddingVertical: 2,
-                  }}
+
+            {!missingOnDisk ? (
+              <View
+                style={{
+                  backgroundColor: theme.colors.surface2,
+                  borderRadius: 999,
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                }}
+              >
+                <Text
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}
                 >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
-                    Verified on disk
-                  </Text>
-                </View>
-              ) : null}
-              {ranLabel ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                  {ranLabel}
+                  Verified on disk
                 </Text>
-              ) : null}
-            </View>
+              </View>
+            ) : null}
+
+            <Text
+              numberOfLines={1}
+              style={{
+                color: theme.colors.foreground,
+                fontSize: 13,
+                fontWeight: "600",
+                flex: 1,
+              }}
+            >
+              {activeItem.title}
+            </Text>
           </View>
 
-          {verdict.bannerSubtext ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
-              {verdict.bannerSubtext}
-            </Text>
-          ) : null}
-
-          {activeItem.validation?.actual ? (
-            <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17 }}>
-              Observed: {activeItem.validation.actual}
-            </Text>
-          ) : null}
-          {activeItem.validation?.expected ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
-              Expected: {activeItem.validation.expected}
-            </Text>
-          ) : null}
-        </View>
-
-        {/* 2. Zoom + Gallery Navigation Toolbar */}
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            flexWrap: "wrap",
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Zoom out"
-              disabled={zoomMode === "fit"}
-              onPress={() => stepZoom(-1)}
-              style={({ pressed }) => ({
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                opacity: zoomMode === "fit" ? 0.4 : pressed ? 0.7 : 1,
-              })}
-            >
-              <Icon name="ZoomOut" size={13} color={theme.colors.foreground} />
-            </Pressable>
-
-            {(["fit", 1.5, 2, 3, 4] as const).map((preset) => {
-              const active = zoomMode === preset;
-              const label = preset === "fit" ? "Fit" : `${preset}×`;
-              return (
-                <Pressable
-                  key={String(preset)}
-                  accessibilityRole="button"
-                  onPress={() => setZoomMode(preset)}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: 8,
-                    paddingVertical: 4,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: active ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                    opacity: pressed ? 0.75 : 1,
-                  })}
-                >
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      fontWeight: active ? "700" : "500",
-                      color: active ? theme.colors.accent : theme.colors.foreground,
-                    }}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-
-            {canShowActual ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {isZoomed ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setZoomMode("actual")}
+                accessibilityLabel="Reset zoom"
+                onPress={() => setTransform(IDENTITY_TRANSFORM)}
                 style={({ pressed }) => ({
                   paddingHorizontal: 8,
                   paddingVertical: 4,
-                  borderRadius: 6,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.surface2,
                   borderWidth: 1,
-                  borderColor: zoomMode === "actual" ? theme.colors.accent : theme.colors.border,
-                  backgroundColor:
-                    zoomMode === "actual" ? theme.colors.surface2 : theme.colors.surface1,
+                  borderColor: theme.colors.accent,
                   opacity: pressed ? 0.75 : 1,
                 })}
               >
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: zoomMode === "actual" ? "700" : "500",
-                    color: zoomMode === "actual" ? theme.colors.accent : theme.colors.foreground,
-                  }}
-                >
-                  1:1
+                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
+                  {Math.round(transform.scale * 100)}% · Reset
                 </Text>
               </Pressable>
-            ) : null}
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Zoom in"
-              disabled={zoomMode === 4}
-              onPress={() => stepZoom(1)}
-              style={({ pressed }) => ({
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                opacity: zoomMode === 4 ? 0.4 : pressed ? 0.7 : 1,
-              })}
-            >
-              <Icon name="ZoomIn" size={13} color={theme.colors.foreground} />
-            </Pressable>
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {naturalSize ? (
-              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+            ) : naturalSize ? (
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                 {naturalSize.width}×{naturalSize.height}
-                {isZoomed ? ` · ${Math.round(effectiveMultiplier * 100)}%` : ""}
               </Text>
             ) : null}
+
             {gallery.length > 1 ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <Pressable
@@ -872,27 +895,27 @@ export function ProofImageLightbox({
                   disabled={activeIndex <= 0}
                   onPress={() => goToIndex(activeIndex - 1)}
                   style={({ pressed }) => ({
-                    paddingHorizontal: 7,
+                    paddingHorizontal: 6,
                     paddingVertical: 4,
                     borderRadius: 6,
                     borderWidth: 1,
                     borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
+                    backgroundColor: theme.colors.surface0,
                     opacity: activeIndex <= 0 ? 0.35 : pressed ? 0.7 : 1,
                   })}
                 >
-                  <Icon name="ChevronLeft" size={13} color={theme.colors.foreground} />
+                  <Icon name="ChevronLeft" size={14} color={theme.colors.foreground} />
                 </Pressable>
                 <Text
                   style={{
                     fontSize: 11,
                     fontWeight: "600",
                     color: theme.colors.foregroundMuted,
-                    minWidth: 32,
+                    minWidth: 34,
                     textAlign: "center",
                   }}
                 >
-                  {activeIndex + 1}/{gallery.length}
+                  {activeIndex + 1} / {gallery.length}
                 </Text>
                 <Pressable
                   accessibilityRole="button"
@@ -900,28 +923,47 @@ export function ProofImageLightbox({
                   disabled={activeIndex >= gallery.length - 1}
                   onPress={() => goToIndex(activeIndex + 1)}
                   style={({ pressed }) => ({
-                    paddingHorizontal: 7,
+                    paddingHorizontal: 6,
                     paddingVertical: 4,
                     borderRadius: 6,
                     borderWidth: 1,
                     borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
+                    backgroundColor: theme.colors.surface0,
                     opacity: activeIndex >= gallery.length - 1 ? 0.35 : pressed ? 0.7 : 1,
                   })}
                 >
-                  <Icon name="ChevronRight" size={13} color={theme.colors.foreground} />
+                  <Icon name="ChevronRight" size={14} color={theme.colors.foreground} />
                 </Pressable>
               </View>
             ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close full-screen viewer"
+              onPress={onClose}
+              style={({ pressed }) => ({
+                width: 30,
+                height: 30,
+                borderRadius: 999,
+                alignItems: "center",
+                justifyContent: "center",
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+                opacity: pressed ? 0.7 : 1,
+              })}
+            >
+              <Icon name="X" size={15} color={theme.colors.foreground} />
+            </Pressable>
           </View>
         </View>
 
-        {/* 3. Zoomable & 2D-Pannable Image Canvas */}
+        {/* 2. Full-Bleed Edge-to-Edge Interactive Photo Canvas */}
         <View
           onLayout={(e) => {
             const { width, height } = e.nativeEvent.layout;
             if (width > 100 && height > 100) {
-              setViewport((prev) =>
+              setCanvasSize((prev) =>
                 Math.abs(prev.width - width) > 2 || Math.abs(prev.height - height) > 2
                   ? { width, height }
                   : prev,
@@ -929,91 +971,57 @@ export function ProofImageLightbox({
             }
           }}
           style={{
-            backgroundColor: theme.colors.surface2,
-            borderColor: theme.colors.border,
-            borderWidth: 1,
-            borderRadius: 10,
-            height: 500,
+            flex: 1,
+            backgroundColor: theme.colors.surface0,
             overflow: "hidden",
+            alignItems: "center",
+            justifyContent: "center",
           }}
         >
           {activeDataUrl ? (
-            isZoomed ? (
-              <ScrollView
-                horizontal
-                nestedScrollEnabled
-                showsHorizontalScrollIndicator
-                style={{ flex: 1 }}
-                contentContainerStyle={{
-                  minWidth: innerW,
-                  alignItems: "flex-start",
+            <Pressable
+              disabled={Platform.OS === "web"}
+              onPress={() => {
+                // Native touch fallback: tap toggles 1x <-> 2.5x zoom.
+                setTransform((prev) =>
+                  prev.scale > 1.25 ? IDENTITY_TRANSFORM : { scale: 2.5, tx: 0, ty: 0 },
+                );
+              }}
+              style={{
+                width: "100%",
+                height: "100%",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Image
+                source={{ uri: activeDataUrl }}
+                resizeMode="contain"
+                onLoad={(e) => {
+                  const src = e.nativeEvent?.source;
+                  if (src?.width && src?.height) {
+                    setNaturalSize((prev) => prev ?? { width: src.width, height: src.height });
+                  }
                 }}
-              >
-                <ScrollView
-                  nestedScrollEnabled
-                  showsVerticalScrollIndicator
-                  style={{ flex: 1 }}
-                  contentContainerStyle={{
-                    minHeight: innerH,
-                    padding: 6,
-                    alignItems: "flex-start",
-                    justifyContent: "flex-start",
-                  }}
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Reset zoom to fit"
-                    onPress={toggleQuickZoom}
-                  >
-                    <Image
-                      source={{ uri: activeDataUrl }}
-                      resizeMode="contain"
-                      onLoad={(e) => {
-                        const src = e.nativeEvent?.source;
-                        if (src?.width && src?.height) {
-                          setNaturalSize((prev) => prev ?? { width: src.width, height: src.height });
-                        }
-                      }}
-                      style={{ width: renderW, height: renderH }}
-                    />
-                  </Pressable>
-                </ScrollView>
-              </ScrollView>
-            ) : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Zoom in on screenshot"
-                onPress={toggleQuickZoom}
                 style={{
-                  flex: 1,
-                  padding: 6,
-                  alignItems: "center",
-                  justifyContent: "center",
+                  width: Math.round(fitW),
+                  height: Math.round(fitH),
+                  transform: [
+                    { translateX: transform.tx },
+                    { translateY: transform.ty },
+                    { scale: transform.scale },
+                  ],
                 }}
-              >
-                <Image
-                  source={{ uri: activeDataUrl }}
-                  resizeMode="contain"
-                  onLoad={(e) => {
-                    const src = e.nativeEvent?.source;
-                    if (src?.width && src?.height) {
-                      setNaturalSize((prev) => prev ?? { width: src.width, height: src.height });
-                    }
-                  }}
-                  style={{ width: "100%", height: "100%" }}
-                />
-              </Pressable>
-            )
+              />
+            </Pressable>
           ) : imgQuery.isPending ? (
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                Loading screenshot...
-              </Text>
-            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              Loading screenshot...
+            </Text>
           ) : (
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 6 }}>
-              <Icon name="ImageOff" size={22} color={theme.colors.statusWarning} />
-              <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+            <View style={{ alignItems: "center", gap: 8 }}>
+              <Icon name="ImageOff" size={28} color={theme.colors.statusWarning} />
+              <Text style={{ color: theme.colors.statusWarning, fontSize: 13 }}>
                 {imgQuery.data && !imgQuery.data.ok
                   ? (imgQuery.data.error ?? "Screenshot missing on disk.")
                   : "Could not load screenshot."}
@@ -1022,52 +1030,98 @@ export function ProofImageLightbox({
           )}
         </View>
 
-        {/* 4. Full Title, Detail, Command, and Copyable Path Footer */}
-        <View style={{ gap: 4 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            {activeItem.title}
-          </Text>
-          {activeItem.detail ? (
-            <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
-              {activeItem.detail}
-            </Text>
-          ) : null}
-          {activeItem.validation?.command ? (
+        {/* 3. Slim Bottom Proof Strip (Observed result + Path + Copy + Gesture hint) */}
+        <View
+          style={{
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+            backgroundColor: theme.colors.surface1,
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+            gap: 4,
+          }}
+        >
+          {activeItem.validation?.actual || verdict.bannerSubtext ? (
             <View
               style={{
-                backgroundColor: theme.colors.surface1,
-                borderRadius: 6,
-                paddingHorizontal: 8,
-                paddingVertical: 4,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
               }}
             >
               <Text
-                selectable
-                style={{
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                  color: theme.colors.foregroundMuted,
-                }}
+                numberOfLines={showDetails ? undefined : 1}
+                style={{ color: theme.colors.foreground, fontSize: 12, flex: 1, lineHeight: 17 }}
               >
-                $ {activeItem.validation.command}
+                {activeItem.validation?.actual
+                  ? `Observed: ${activeItem.validation.actual}`
+                  : verdict.bannerSubtext}
               </Text>
+              {hasExtraDetails ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setShowDetails((v) => !v)}
+                  style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
+                    {showDetails ? "Less" : "Details"}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
+
+          {showDetails ? (
+            <View style={{ gap: 3, paddingTop: 2 }}>
+              {activeItem.validation?.checkName ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  Check: {activeItem.validation.checkName}
+                </Text>
+              ) : null}
+              {activeItem.validation?.expected ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+                  Expected: {activeItem.validation.expected}
+                </Text>
+              ) : null}
+              {activeItem.detail ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+                  {activeItem.detail}
+                </Text>
+              ) : null}
+              {activeItem.validation?.command ? (
+                <Text
+                  selectable
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: 11,
+                    fontFamily: "monospace",
+                  }}
+                >
+                  $ {activeItem.validation.command}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 8,
+              gap: 10,
             }}
           >
             <Text
               selectable
-              style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}
               numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}
             >
               {activeItem.path}
-              {isZoomed ? " · Scroll to pan · Click photo to fit" : " · Click photo to zoom 2.5×"}
+              {ranLabel ? ` · ${ranLabel}` : ""}
+              {Platform.OS === "web"
+                ? " · Pinch to zoom · Two-finger scroll or drag to pan · Double-click to zoom · Esc to close"
+                : " · Tap photo to zoom"}
             </Text>
             <Pressable
               accessibilityRole="button"
@@ -1085,7 +1139,7 @@ export function ProofImageLightbox({
                 borderRadius: 6,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
+                backgroundColor: theme.colors.surface0,
                 opacity: pressed ? 0.7 : 1,
               })}
             >
@@ -1096,7 +1150,7 @@ export function ProofImageLightbox({
             </Pressable>
           </View>
         </View>
-      </Modal.Content>
-    </Modal>
+      </View>
+    </RNModal>
   );
 }
