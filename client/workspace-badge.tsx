@@ -67,16 +67,33 @@ export function BriefWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItem
     );
   }
 
-  if (summary.qaReady) {
+  if ((summary.failingChecksCount ?? 0) > 0 || summary.verificationStatus === "failed") {
     return (
       <WorkspaceRowBadge
-        icon="FlaskConical"
-        label={`${(summary.qaEnv || "dev").toUpperCase()} QA`}
-        tone="info"
+        icon="ShieldAlert"
+        label={`${summary.failingChecksCount ?? 1} fail`}
+        tone="danger"
+        accessibilityLabel={`${summary.failingChecksCount ?? 1} failing verification check(s)`}
+      />
+    );
+  }
+
+  if (summary.qaReady) {
+    const isVerified =
+      summary.verificationStatus === "verified" && (summary.passingChecksCount ?? 0) > 0;
+    return (
+      <WorkspaceRowBadge
+        icon={isVerified ? "ShieldCheck" : "FlaskConical"}
+        label={
+          isVerified
+            ? `${(summary.qaEnv || "dev").toUpperCase()} QA ✓`
+            : `${(summary.qaEnv || "dev").toUpperCase()} QA`
+        }
+        tone={isVerified ? "success" : "info"}
         accessibilityLabel={
           summary.qaGatedTo
-            ? `Ready for ${summary.qaEnv || "dev"} QA (enabled for ${summary.qaGatedTo})`
-            : `Ready for ${summary.qaEnv || "dev"} QA`
+            ? `${isVerified ? "Verified and ready" : "Ready"} for ${summary.qaEnv || "dev"} QA (enabled for ${summary.qaGatedTo})`
+            : `${isVerified ? "Verified and ready" : "Ready"} for ${summary.qaEnv || "dev"} QA`
         }
       />
     );
@@ -117,12 +134,25 @@ export function BriefWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItem
 
   if (summary.totalActiveDecisions > 0) {
     const allBuilt = summary.builtDecisions === summary.totalActiveDecisions;
+    const isVerified =
+      summary.verificationStatus === "verified" && (summary.passingChecksCount ?? 0) > 0;
     return (
       <WorkspaceRowBadge
-        icon="Compass"
-        label={`${summary.builtDecisions}/${summary.totalActiveDecisions}`}
-        tone={allBuilt ? "success" : "muted"}
-        accessibilityLabel={`${summary.builtDecisions} of ${summary.totalActiveDecisions} locked decisions built`}
+        icon={isVerified ? "ShieldCheck" : "Compass"}
+        label={`${summary.builtDecisions}/${summary.totalActiveDecisions}${isVerified ? " ✓" : ""}`}
+        tone={allBuilt || isVerified ? "success" : "muted"}
+        accessibilityLabel={`${summary.builtDecisions} of ${summary.totalActiveDecisions} locked decisions built${isVerified ? ", verified" : ""}`}
+      />
+    );
+  }
+
+  if (summary.verificationStatus === "verified" && (summary.passingChecksCount ?? 0) > 0) {
+    return (
+      <WorkspaceRowBadge
+        icon="ShieldCheck"
+        label={`${summary.passingChecksCount} pass`}
+        tone="success"
+        accessibilityLabel={`${summary.passingChecksCount} passing verification check(s)`}
       />
     );
   }

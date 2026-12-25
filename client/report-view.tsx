@@ -4,6 +4,7 @@ import { Pressable, Text, View } from "react-native";
 import {
   computeNodeProgress,
   computeVerificationSummary,
+  getProofScreenshotPath,
   NODE_DELIVERY_LABEL,
   type BranchBrief,
   type Decision,
@@ -25,7 +26,11 @@ import {
   StatusDot,
   SurfaceCard,
 } from "./primitives";
-import { ProofGallery, type ProofLightboxImage } from "./proof-gallery";
+import {
+  ProofGallery,
+  type ProofLightboxImage,
+  type ProofValidationInfo,
+} from "./proof-gallery";
 import { SingleVisualRenderer } from "./visuals";
 import { RADIUS, SPACE, TYPE, type Theme } from "./tokens";
 
@@ -737,6 +742,86 @@ export function VerificationReportView({
     [summary.screenshots],
   );
 
+  const validationByPath = useMemo(() => {
+    const checkByExactPath = new Map<string, VerificationCheck>();
+    const checkByBasename = new Map<string, VerificationCheck>();
+    for (const chk of summary.checks) {
+      const raw = chk.screenshotPath?.trim();
+      if (!raw) continue;
+      checkByExactPath.set(raw, chk);
+      const base = raw.split("/").pop();
+      if (base && !checkByBasename.has(base)) {
+        checkByBasename.set(base, chk);
+      }
+    }
+
+    const pickPartCheck = (partId?: string): VerificationCheck | undefined => {
+      if (!partId) return undefined;
+      const list = checksByPart.get(partId) ?? [];
+      if (list.length === 0) return undefined;
+      return (
+        list.find((c) => c.status === "fail") ??
+        list.find((c) => c.status === "warn") ??
+        list.find((c) => c.status === "pass" && (c.scope === "e2e" || c.scope === "live")) ??
+        list.find((c) => c.status === "pass") ??
+        list[0]
+      );
+    };
+
+    const map = new Map<string, ProofValidationInfo>();
+    for (const entry of summary.screenshots) {
+      const imgPath = getProofScreenshotPath(entry.item);
+      if (!imgPath) continue;
+      const base = imgPath.split("/").pop();
+      const matchedCheck =
+        checkByExactPath.get(imgPath) ??
+        (base ? checkByBasename.get(base) : undefined) ??
+        pickPartCheck(entry.partId);
+
+      if (matchedCheck) {
+        map.set(imgPath, {
+          fileVerified: entry.item.imageVerifiedExists,
+          checkStatus: matchedCheck.status,
+          scope: matchedCheck.scope,
+          env: matchedCheck.env,
+          checkName: matchedCheck.name,
+          expected: matchedCheck.expected,
+          actual: matchedCheck.actual,
+          command: matchedCheck.command,
+          ranAt: matchedCheck.ranAt ?? entry.item.capturedAt,
+          source: entry.sourceLabel,
+          briefVerificationStatus: summary.status,
+        });
+      } else {
+        map.set(imgPath, {
+          fileVerified: entry.item.imageVerifiedExists,
+          checkStatus: "unlinked",
+          ranAt: entry.item.capturedAt,
+          source: entry.sourceLabel,
+          briefVerificationStatus: summary.status,
+        });
+      }
+    }
+    return map;
+  }, [summary.screenshots, summary.checks, summary.status, checksByPart]);
+
+  const galleryLightboxItems = useMemo<ProofLightboxImage[]>(() => {
+    const items: ProofLightboxImage[] = [];
+    for (const entry of summary.screenshots) {
+      const imgPath = getProofScreenshotPath(entry.item);
+      if (!imgPath) continue;
+      items.push({
+        title: entry.item.label,
+        detail: entry.item.detail,
+        path: imgPath,
+        workspaceId,
+        capturedAt: entry.item.capturedAt,
+        validation: validationByPath.get(imgPath),
+      });
+    }
+    return items;
+  }, [summary.screenshots, workspaceId, validationByPath]);
+
   return (
     <View style={{ gap: SPACE.lg }}>
       {/* 1. Verdict banner */}
@@ -1067,19 +1152,85 @@ export function VerificationReportView({
                       </View>
                     ) : null}
 
-                    {partLabel && chk.partId ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() => onInspectPart?.(chk.partId!)}
-                        style={({ pressed }) => ({
-                          alignSelf: "flex-start",
-                          opacity: pressed ? 0.7 : 1,
-                        })}
+                    {(partLabel && chk.partId) || chk.screenshotPath ? (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: SPACE.md,
+                          flexWrap: "wrap",
+                        }}
                       >
-                        <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
-                          Part: {partLabel}
-                        </Text>
-                      </Pressable>
+                        {partLabel && chk.partId ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => onInspectPart?.(chk.partId!)}
+                            style={({ pressed }) => ({
+                              alignSelf: "flex-start",
+                              opacity: pressed ? 0.7 : 1,
+                            })}
+                          >
+                            <Text style={{ fontSize: TYPE.meta, color: theme.colors.accent }}>
+                              Part: {partLabel}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {chk.screenshotPath && onPreviewImage ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              const shotPath = chk.screenshotPath!.trim();
+                              const gIdx = galleryLightboxItems.findIndex(
+                                (item) => item.path === shotPath,
+                              );
+                              onPreviewImage({
+                                title: chk.name,
+                                detail: chk.actual || chk.expected,
+                                path: shotPath,
+                                workspaceId,
+                                capturedAt: chk.ranAt,
+                                validation: {
+                                  fileVerified: chk.screenshotVerifiedExists,
+                                  checkStatus: chk.status,
+                                  scope: chk.scope,
+                                  env: chk.env,
+                                  checkName: chk.name,
+                                  expected: chk.expected,
+                                  actual: chk.actual,
+                                  command: chk.command,
+                                  ranAt: chk.ranAt,
+                                  briefVerificationStatus: summary.status,
+                                },
+                                gallery: gIdx >= 0 ? galleryLightboxItems : undefined,
+                                galleryIndex: gIdx >= 0 ? gIdx : undefined,
+                              });
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              paddingHorizontal: 7,
+                              paddingVertical: 2,
+                              borderRadius: RADIUS.full,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface0,
+                              opacity: pressed ? 0.7 : 1,
+                            })}
+                          >
+                            <Icon name="ZoomIn" size={11} color={theme.colors.accent} />
+                            <Text
+                              style={{
+                                fontSize: TYPE.meta,
+                                color: theme.colors.accent,
+                                fontWeight: "500",
+                              }}
+                            >
+                              View proof screenshot
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
                     ) : null}
                   </View>
                   {idx < filteredChecks.length - 1 ? <HairlineDivider theme={theme} /> : null}
@@ -1129,6 +1280,8 @@ export function VerificationReportView({
             proofs={allProofImages}
             theme={theme}
             compact={compact}
+            validationByPath={validationByPath}
+            briefVerificationStatus={summary.status}
             onPreviewImage={onPreviewImage}
           />
         ) : (
